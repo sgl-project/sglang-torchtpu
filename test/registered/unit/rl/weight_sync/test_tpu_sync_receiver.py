@@ -195,7 +195,7 @@ def _gloo_install_worker(
                         "release_staging_hbm": release_staging_hbm,
                     },
                 )
-                receiver = ctx.state[handlers._RECEIVER_KEY]
+                receiver = ctx.state[handlers._RECEIVER_KEY]["engine-0"]
                 assert receiver.tp_gathered_count == 2, receiver.tp_gathered_count
             else:
                 receiver = None
@@ -659,7 +659,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             self.assertEqual(reg_vars[1]["mesh_shape"], [1])
             self.assertEqual(reg_vars[1]["sharding_spec"], [""])
 
-            receiver = ctx.state[handlers._RECEIVER_KEY]
+            receiver = ctx.state[handlers._RECEIVER_KEY]["engine-0"]
             receiver._staging[0].copy_(full_weight[512:])
             receiver._staging[1].copy_(tiny_bias)
             weights = dict(handlers.install(context=ctx, payload={"sync_uuid": 1}))
@@ -1169,19 +1169,35 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             ws = created[0]
 
             # Sync #1: staging already bound by init_receiver -> h2d -> unbind.
-            weights = handlers.install(context=ctx, payload={"sync_uuid": 1})
+            weights = handlers.install(
+                context=ctx,
+                payload={
+                    "job_name": "engine-0",
+                    "sync_uuid": 1,
+                },
+            )
             self.assertEqual(len(weights), 1)
             self.assertEqual(ws.events, ["wait:1", "h2d", "unbind"])
 
             # Calling install after release without prepare_receive must fail loudly.
             with self.assertRaisesRegex(RuntimeError, "prepare_receive"):
-                handlers.install(context=ctx, payload={"sync_uuid": 2})
+                handlers.install(
+                    context=ctx, payload={"job_name": "engine-0", "sync_uuid": 2}
+                )
 
             # Sync #2: prepare_receive rebinds staging before transfer; install unbinds again.
-            handlers.prepare_receive(context=ctx, payload={"sync_uuid": 2})
+            handlers.prepare_receive(
+                context=ctx, payload={"job_name": "engine-0", "sync_uuid": 2}
+            )
             self.assertEqual(ws.events[-1], "bind")
-            handlers.install(context=ctx, payload={"sync_uuid": 2})
+            handlers.install(
+                context=ctx, payload={"job_name": "engine-0", "sync_uuid": 2}
+            )
             self.assertEqual(ws.events[-3:], ["wait:2", "h2d", "unbind"])
+
+            # A legacy single-job trainer can omit the job name.
+            handlers.prepare_receive(context=ctx, payload={})
+            self.assertEqual(ws.events[-1], "bind")
 
             # Re-initializing replaces the previous receiver.
             handlers.init_receiver(
@@ -1197,7 +1213,74 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             )
             self.assertIn("shutdown", ws.events)
             self.assertEqual(len(created), 2)
-            self.assertIsNot(ctx.state[handlers._RECEIVER_KEY], ws)
+            self.assertIsNot(ctx.state[handlers._RECEIVER_KEY]["engine-0"], ws)
+
+    def test_transfer_groups_keep_separate_receivers(self) -> None:
+        """Each transfer group of one sync stages only its own weights; installing one leaves the other bound."""
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", SimpleNamespace(model=model))],
+            tp_rank=0,
+            tp_size=1,
+            state={},
+        )
+        created: dict[str, _FakeSynchronizer] = {}
+
+        def _make_ws(tensors, *, parallelism, bind_ip):
+            ws = _FakeSynchronizer(
+                [[t] for t in tensors], parallelism=parallelism, bind_ip=bind_ip
+            )
+            created[f"g{len(created)}"] = ws
+            return ws
+
+        with (
+            patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+            patch.object(
+                tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
+            ),
+            patch.object(
+                tpu_sync_receiver,
+                "_controller_client",
+                return_value=_FakeControllerClient(),
+            ),
+            patch.object(
+                tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"
+            ),
+            patch.object(
+                tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
+            ),
+        ):
+            for group, name in (("g0", "layers.0.weight"), ("g1", "layers.1.weight")):
+                handlers.init_receiver(
+                    context=ctx,
+                    payload={
+                        "controller_address": "127.0.0.1:50000",
+                        "job_name": f"engine-0-{group}",
+                        "weight_shapes": {name: [4, 4]},
+                        "weight_dtypes": {name: "bfloat16"},
+                        "bind_ip": "127.0.0.1",
+                    },
+                )
+            weights = handlers.install(
+                context=ctx, payload={"job_name": "engine-0-g1", "sync_uuid": 1}
+            )
+            self.assertEqual([name for name, _ in weights], ["layers.1.weight"])
+            self.assertEqual(created["g0"].events, [])
+            self.assertEqual(created["g1"].events, ["wait:1", "h2d", "unbind"])
+            handlers.prepare_receive(context=ctx, payload={"job_name": "engine-0-g1"})
+            self.assertEqual(created["g1"].events[-1], "bind")
+            self.assertEqual(created["g0"].events, [])
+            with self.assertRaisesRegex(RuntimeError, "job_name"):
+                handlers.prepare_receive(context=ctx, payload={})
+            with self.assertRaisesRegex(RuntimeError, "string job_name"):
+                handlers.install(context=ctx, payload={"job_name": [], "sync_uuid": 1})
+            with self.assertRaisesRegex(RuntimeError, "job_name"):
+                handlers.install(context=ctx, payload={"sync_uuid": 1})
+            with self.assertRaisesRegex(RuntimeError, "engine-0-g2"):
+                handlers.install(
+                    context=ctx, payload={"job_name": "engine-0-g2", "sync_uuid": 1}
+                )
 
     def test_install_requires_positive_int_sync_uuid(self) -> None:
         """Missing or <=0 sync_uuid would skip the wait or match an older transfer
@@ -1322,7 +1405,12 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 t0 = time.monotonic()
                 with self.assertRaisesRegex(TimeoutError, "timed out.*sync_uuid=7"):
                     handlers.install(
-                        context=ctx, payload={"sync_uuid": 7, "timeout_s": 0.05}
+                        context=ctx,
+                        payload={
+                            "job_name": "engine-0",
+                            "sync_uuid": 7,
+                            "timeout_s": 0.05,
+                        },
                     )
                 elapsed = time.monotonic() - t0
                 self.assertLess(elapsed, 2.0)
@@ -1336,7 +1424,12 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 # without allocating a second staging copy.
                 with self.assertRaisesRegex(RuntimeError, "retire the engine"):
                     handlers.install(
-                        context=ctx, payload={"sync_uuid": 8, "timeout_s": 0.05}
+                        context=ctx,
+                        payload={
+                            "job_name": "engine-0",
+                            "sync_uuid": 8,
+                            "timeout_s": 0.05,
+                        },
                     )
                 with self.assertRaisesRegex(RuntimeError, "retire the engine"):
                     handlers.init_receiver(context=ctx, payload=base_payload)
@@ -1345,7 +1438,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
                 # Even if the receiver is shut down directly, the running waiter thread
                 # keeps the synchronizer alive until WaitForTransferCompletion returns.
-                ctx.state.pop(handlers._RECEIVER_KEY).shutdown()
+                ctx.state.pop(handlers._RECEIVER_KEY)["engine-0"].shutdown()
                 gc.collect()
                 self.assertIsNotNone(created_refs[0]())
         finally:
@@ -1406,7 +1499,8 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             )
             with self.assertRaisesRegex(RuntimeError, r"c\+\+ wait failed for 3"):
                 handlers.install(
-                    context=ctx, payload={"sync_uuid": 3, "timeout_s": 1.0}
+                    context=ctx,
+                    payload={"job_name": "engine-0", "sync_uuid": 3, "timeout_s": 1.0},
                 )
 
     def test_invalid_transfer_timeout_rejected(self) -> None:
@@ -1453,7 +1547,8 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             handlers.init_receiver(context=ctx, payload=base_payload)
             with self.assertRaisesRegex(ValueError, "timeout_s"):
                 handlers.install(
-                    context=ctx, payload={"sync_uuid": 1, "timeout_s": -1.0}
+                    context=ctx,
+                    payload={"job_name": "engine-0", "sync_uuid": 1, "timeout_s": -1.0},
                 )
             with self.assertRaisesRegex(ValueError, "timeout_s"):
                 handlers.install(
@@ -1560,7 +1655,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 install_out = manager.plugin_weight_update(
                     PluginWeightUpdateReqInput(
                         handler="tpu_sync.install",
-                        payload={"sync_uuid": 1},
+                        payload={"job_name": "engine-0", "sync_uuid": 1},
                     )
                 )
                 self.assertFalse(install_out.success)
