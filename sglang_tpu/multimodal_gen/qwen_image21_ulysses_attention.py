@@ -768,12 +768,12 @@ def registered() -> bool:
 def _create_op() -> None:
     global _OP
     import jax
+    import torch_tpu  # noqa: F401
     from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal.pallas import get_pallas_mesh
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    mesh = get_pallas_mesh((AXIS,), (DEVICES,))
+    mesh = torch.tpu.pallas.get_pallas_mesh((AXIS,), (DEVICES,))
     in_specs = (P(AXIS),) * 3 + (P(),) * 3
 
     def attention(

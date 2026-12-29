@@ -1644,8 +1644,8 @@ def _get_ring_op(
         op: Callable | None = None
         try:
             import jax
+            import torch_tpu  # noqa: F401
             from jax.sharding import PartitionSpec
-            from torch_tpu._internal.pallas import get_pallas_mesh
 
             from sglang_tpu.multimodal_gen.diffusion_ring_attention import (
                 ring_attention_sharded,
@@ -1653,7 +1653,7 @@ def _get_ring_op(
             from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
             axis_names = ("batch", "ring", "inner")
-            mesh = get_pallas_mesh(
+            mesh = torch.tpu.pallas.get_pallas_mesh(
                 axis_names,
                 (outer_size, ring_size, inner_size),
                 process_group=process_group,
@@ -1807,13 +1807,13 @@ def _get_short_2d_ring_op(
         op: Callable | None = None
         try:
             import jax
+            import torch_tpu  # noqa: F401
             from jax.sharding import PartitionSpec
-            from torch_tpu._internal.pallas import get_pallas_mesh
 
             from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
             axis_names = ("batch", "ring", "uly")
-            mesh = get_pallas_mesh(
+            mesh = torch.tpu.pallas.get_pallas_mesh(
                 axis_names,
                 (outer_size, ring_size // 2, 2),
                 process_group=process_group,
