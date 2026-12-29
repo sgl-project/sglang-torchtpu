@@ -170,6 +170,8 @@ class TestRaidenCarriesHiddenNotDraftKv(CustomTestCase):
             full_layer_ids=[0],
             num_draft_full=0,
             num_hidden_full=0,
+            target_seq_along_lane=False,
+            draft_seq_along_lane=None,
             swa=[],
             swa_layer_ids=[],
             num_draft_swa=0,

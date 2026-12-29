@@ -54,6 +54,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     part_req_id,
     part_spans,
     part_uuid,
+    pool_is_seq_along_lane,
     pool_kind,
     pool_kv_heads,
     ring_req_id,
@@ -112,8 +113,17 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     its own buffers (``groups.full_kinds``) keeps those names. A block-major
     bundle is one pool whose block is the whole row,
     ``<kind>.l<first>+<count>``; it pairs only with a bundle of the same
-    layers. The state pools (state_pools) follow the KV pools.
+    layers. Target and draft KV pools carry ``seq_along_lane`` when they are
+    SEQ_ALONG_LANE; the PD hidden pool is always fused. The state pools
+    (state_pools) follow the KV pools.
     """
+    target_sal = bool(getattr(groups, "target_seq_along_lane", False))
+    draft_sal = getattr(groups, "draft_seq_along_lane", None)
+    if draft_sal is not None and draft_sal != target_sal:
+        raise NotImplementedError(
+            "Raiden pipeline transfer needs the draft and target KV pools in one "
+            "page layout; they differ on SEQ_ALONG_LANE"
+        )
     pools = []
     per_head = []
     full_kinds = list(getattr(groups, "full_kinds", ()))
@@ -150,6 +160,8 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
                 if _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
                     tag += f"+{int(tensor.shape[1])}"
             pools.append(_pool(tag, tensor, index=len(pools), region="kv"))
+            if target_sal and index < num_target + num_draft:
+                pools[-1]["seq_along_lane"] = True
             if kind == "fa" and full_shards and full_shards[index] > 1:
                 # This rank holds its 1/shards of every page (a split latent or
                 # index-key cache); tpu-sync does not read it.
@@ -296,6 +308,10 @@ def layout_fingerprint(
                         "rank's share of a page in one byte range"
                     )
                 page_shape[0] *= shards
+        elif pool_is_seq_along_lane(pool):
+            # Axis 1, the per-rank 2 * kv_heads, is left out.
+            schema = "sglang-seq-along-lane-kv-v1"
+            page_shape = [int(n) for n in tensor.shape[2:]]
         elif _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
             # Axis 1, the per-rank 2 * kv_heads, is left out.
             schema = "sglang-rpa-seq-kv-v1"
@@ -835,14 +851,14 @@ class RaidenPoolTransfer:
         tp = self.head_shard[1]
         for pool, tensor in zip(self.pools, self.tensors):
             heads = pool_kv_heads(
-                pool["tag"],
+                pool,
                 tensor,
                 self._total_kv_heads(),
                 draft_total_kv_heads=self.draft_kv_heads,
                 draft_swa_total_kv_heads=self.draft_swa_kv_heads,
                 src_tp=tp,
             )
-            if splits_head_packs(tensor, heads, tp):
+            if splits_head_packs(pool, tensor, heads, tp):
                 raise NotImplementedError(
                     f"Raiden pipeline transfer moves whole 32-bit packs of KV, but "
                     f"{pool['tag']} packs two of its {heads} kv-heads into each "
@@ -1566,7 +1582,7 @@ class RaidenPoolTransfer:
         """The kv-head counts that shard this worker's per-head pools."""
         return {
             pool_kv_heads(
-                pool["tag"],
+                pool,
                 tensor,
                 self._total_kv_heads(),
                 draft_total_kv_heads=self.draft_kv_heads,

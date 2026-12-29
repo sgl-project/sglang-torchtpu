@@ -323,6 +323,8 @@ def make(w, mode, rank, tp, total, dtype):
         swa_layer_ids=[],
         num_draft_full=0,
         num_hidden_full=0,
+        target_seq_along_lane=False,
+        draft_seq_along_lane=None,
         num_draft_swa=0,
     )
     t.manager, t.producer, t.lock = mgr, producer, threading.RLock()
