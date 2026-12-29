@@ -303,7 +303,7 @@ def init_receiver(
     if disagg_mode is None:
         try:
             disagg_mode = get_disagg().disaggregation_mode
-        except RuntimeError:
+        except (RuntimeError, ValueError):
             disagg_mode = None
     if disagg_mode not in (None, "", "null"):
         raise ValueError(
