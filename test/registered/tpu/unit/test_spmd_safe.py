@@ -138,6 +138,14 @@ class TestSPMDSafe(CustomTestCase):
                             if mode.endswith("subgroups")
                             else world_size
                         )
+                        self.assertEqual(
+                            record["topology"],
+                            {
+                                "pp_size": 1,
+                                "tp_size": world_size,
+                                "attn_dp_size": world_size // group_size,
+                            },
+                        )
                         base = record["rank"] // group_size * group_size
                         self.assertEqual(
                             record["group_ranks"], list(range(base, base + group_size))
@@ -394,7 +402,10 @@ def _run_worker(mode: str) -> None:
 
         with (
             get_context().override_server_args(
-                use_spmd_compile=True, tpu_compile_tracer="direct"
+                use_spmd_compile=True,
+                tpu_compile_tracer="direct",
+                tp_size=dist.get_world_size(),
+                attn_dp_size=2 if mode == "matching-subgroups" else 1,
             ),
             envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
             envs.SGLANG_DIRECT_COMPILE_ASYNC.override(False),
