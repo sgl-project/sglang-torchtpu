@@ -371,6 +371,9 @@ class _FakeBatch:
         self.merged_from.append(other)
         self.reqs.extend(other.reqs)
 
+    def copy(self):
+        return self
+
 
 class _FakeScheduler:
     """Hashable, weak-referenceable scheduler stub for WeakKeyDictionary tests."""
@@ -1431,6 +1434,7 @@ def test_hybrid_pd_envs_excluded_from_compile_cache_key(monkeypatch):
         "SGLANG_TPU_HYBRID_DECODE_P0_SPILL_INFLIGHT": "2",
         "SGLANG_TPU_HYBRID_DECODE_T_COLD_MAX": "65536",
         "SGLANG_TPU_HYBRID_DECODE_LOG_EVERY": "10",
+        "SGLANG_TPU_DECODE_DEFER_PREALLOC": "1",
     }
     for k in env_overrides:
         monkeypatch.delenv(k, raising=False)
@@ -1441,3 +1445,413 @@ def test_hybrid_pd_envs_excluded_from_compile_cache_key(monkeypatch):
     changed_digest = tpu_kernel_inputs_digest()
 
     assert changed_digest == base_digest
+
+
+# ---------------------------------------------------------------------------
+# 6. Composition with SGLANG_TPU_DECODE_DEFER_PREALLOC + KVFreeFence
+# ---------------------------------------------------------------------------
+
+
+def test_hybrid_local_prefill_and_defer_prealloc_hook_coexistence(monkeypatch):
+    """DEFER_PREALLOC=1 and HYBRID_LOCAL_PREFILL=1 register disjoint targets,
+    compose cleanly with decode_stall_profiler, and register zero hooks when off."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.hooks import _collect_runtime_hooks
+    from sglang_tpu.hooks.decode_admission_pacing import hook_specs as pacing_hook_specs
+
+    monkeypatch.setenv("SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL", "0")
+    monkeypatch.setenv("SGLANG_TPU_DECODE_DEFER_PREALLOC", "0")
+    monkeypatch.setenv("SGLANG_TPU_DECODE_STALL_LOG_MS", "0")
+
+    off_targets = {target for target, _, _ in _collect_runtime_hooks()}
+    assert (
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue"
+        not in off_targets
+    )
+    assert (
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin._preallocate_new_requests"
+        not in off_targets
+    )
+    assert (
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run"
+        not in off_targets
+    )
+
+    monkeypatch.setenv("SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL", "1")
+    monkeypatch.setenv("SGLANG_TPU_DECODE_DEFER_PREALLOC", "1")
+
+    hybrid_specs = hook_specs()
+    defer_specs = pacing_hook_specs()
+    hybrid_targets = {target for target, _, _ in hybrid_specs}
+    defer_targets = {target for target, _, _ in defer_specs}
+    assert len(hybrid_specs) == 7
+    assert len(defer_specs) == 2
+    assert hybrid_targets.isdisjoint(defer_targets)
+
+    both_hooks = _collect_runtime_hooks()
+    both_targets = {target for target, _, _ in both_hooks}
+    assert hybrid_targets <= both_targets
+    assert defer_targets <= both_targets
+    # Every AROUND target appears at most once after _compose_around_hooks().
+    around_targets = [t for t, _, ht in both_hooks if ht is HookType.AROUND]
+    assert len(around_targets) == len(set(around_targets))
+
+    # Also composes cleanly when decode_stall_profiler wraps both outer AROUND targets.
+    monkeypatch.setenv("SGLANG_TPU_DECODE_STALL_LOG_MS", "5")
+    profiled_hooks = _collect_runtime_hooks()
+    profiled_around_targets = [
+        t for t, _, ht in profiled_hooks if ht is HookType.AROUND
+    ]
+    assert len(profiled_around_targets) == len(set(profiled_around_targets))
+    assert (hybrid_targets | defer_targets) <= {t for t, _, _ in profiled_hooks}
+
+
+def test_hybrid_local_extend_and_defer_prealloc_overlap_kv_free_fence(monkeypatch):
+    """End-to-end overlap loop check composing DEFER_PREALLOC=1 and
+    HYBRID_LOCAL_PREFILL=1 over real event_loop_overlap_disagg_decode,
+    process_decode_queue, get_next_disagg_decode_batch_hybrid, and KVFreeFence:
+    - Deferred _preallocate_new_requests runs AFTER launching a local EXTEND
+      batch (both non-chunked and chunked) with Raiden's waiting_queue restored.
+    - Fast-path eviction holds freed pages at the local EXTEND tag with 0 syncs.
+    - High-pressure eviction during a launched chunked local EXTEND batch
+      safely syncs and releases held pages via launched_pending_batch().
+    - Completed local EXTEND merges into running_batch on the following step
+      and releases its KVFreeFence tag cleanly on on_forward_done.
+    """
+    from types import MethodType
+
+    from sglang.srt import runtime_context
+    from sglang.srt.disaggregation import decode as decode_mod
+    from sglang.srt.disaggregation.decode import (
+        SchedulerDisaggregationDecodeMixin,
+        alloc_for_decode_prealloc,
+    )
+    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+    from sglang_tpu.hooks.decode_admission_pacing import (
+        make_defer_decode_prealloc_hook,
+        make_defer_prealloc_fence_hook,
+    )
+    from sglang_tpu.kv_free_fence import install_kv_free_fence
+
+    monkeypatch.setenv("SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL", "1")
+    monkeypatch.setenv("SGLANG_TPU_DECODE_DEFER_PREALLOC", "1")
+
+    fake_disagg = lambda: SimpleNamespace(
+        disaggregation_decode_host_receive_threshold=1,
+        disaggregation_decode_enable_offload_kvcache=False,
+        disaggregation_decode_polling_interval=2,
+    )
+    monkeypatch.setattr(runtime_context, "get_disagg", fake_disagg)
+    monkeypatch.setattr(decode_mod, "get_disagg", fake_disagg)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(pp_size=1, attn_tp_rank=0, attn_cp_rank=0),
+    )
+
+    page = 4
+    num_pages = 4
+    sync_log: list[str] = []
+    allocator = TpuPagedTokenToKVPoolAllocator(
+        size=num_pages * page,
+        page_size=page,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=None,
+        need_sort=False,
+    )
+    fence = install_kv_free_fence(
+        allocator,
+        synchronize_device=lambda: sync_log.append("device_sync"),
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        copies_draft_tail=False,
+    )
+    storage = kv_storage_of(
+        ReqToTokenPool(
+            size=4,
+            max_context_len=num_pages * page,
+            device="cpu",
+            enable_memory_saver=False,
+        ),
+        allocator,
+    )
+
+    def _pages_of(locs: torch.Tensor) -> set[int]:
+        return set((locs[::page] // page).tolist())
+
+    def _do_prealloc(n_pages: int) -> torch.Tensor | None:
+        return alloc_for_decode_prealloc(
+            storage,
+            allocator,
+            req=SimpleNamespace(kv=ReqKvInfo()),
+            fill_len=n_pages * page,
+            delta_len=n_pages * page,
+            prefix_len=0,
+            total_prefix_len=0,
+            prefix_indices=None,
+            uses_swa_tail=False,
+            window_tails={},
+        )
+
+    held_fast_locs = allocator.alloc(page)
+    held_pressure_locs = allocator.alloc(page)
+    assert held_fast_locs is not None and held_pressure_locs is not None
+
+    defer_hook = make_defer_decode_prealloc_hook()
+    fence_hook = make_defer_prealloc_fence_hook()
+    orig_pdq = SchedulerDisaggregationDecodeMixin.process_decode_queue
+
+    step_num = [0]
+    step_traces: dict[int, list[str]] = {}
+    orig_on_formed = fence.on_batch_formed
+    orig_on_launched = fence.on_forward_launched
+    orig_on_done = fence.on_forward_done
+
+    def _traced_on_formed():
+        step_traces[step_num[0]].append("on_batch_formed")
+        return orig_on_formed()
+
+    def _traced_on_launched(res):
+        step_traces[step_num[0]].append("on_forward_launched")
+        return orig_on_launched(res)
+
+    def _traced_on_done(res):
+        step_traces[step_num[0]].append("on_forward_done")
+        return orig_on_done(res)
+
+    fence.on_batch_formed = _traced_on_formed
+    fence.on_forward_launched = _traced_on_launched
+    fence.on_forward_done = _traced_on_done
+
+    raiden_req = _FakeReq("raiden-active", 100, bootstrap_room=42)
+    local_req = _FakeReq("local-warm", 1500)
+    chunked_local_req = _FakeReq("local-chunked", 4000)
+
+    class _OverlapHybridScheduler:
+        disaggregation_mode = DisaggregationMode.DECODE
+        attn_tp_size = 1
+        attn_cp_size = 1
+        enable_overlap = True
+        enable_hisparse = False
+        enable_decode_hicache = False
+        scheduler_stage_metrics = None
+        gracefully_exit = False
+        chunked_req = None
+        last_batch = None
+        is_mixed_chunk = True
+        max_running_requests = 16
+        processed_tokens_counter = 0
+        pause_state = SimpleNamespace(paused=False)
+        kv_free_fence = fence
+        req_to_token_pool = SimpleNamespace(size=8)
+        dp_attn_adapter = SimpleNamespace(maybe_prepare_mlp_sync_batch=lambda b: b)
+        ngram_embedding_manager = SimpleNamespace(
+            prepare_for_forward=lambda batch, chunked_req=None: batch
+        )
+        invariant_checker = SimpleNamespace(
+            expect_output=lambda _r: None,
+            run=lambda _phase, _batch: None,
+        )
+        request_retirer = SimpleNamespace(
+            retire_unadmitted=lambda _r: None,
+            abort=lambda _r, **_kw: None,
+        )
+        tree_cache = SimpleNamespace(
+            disable=False,
+            page_size=1,
+            linker=None,
+            window_reprefill_tail_tokens=lambda _req: 0,
+            extra_key_map={},
+            match_prefix=lambda _p: SimpleNamespace(
+                device_prefix_len=1000, host_hit_length=0
+            ),
+        )
+
+        def __init__(self) -> None:
+            self.waiting_queue = IndexedReqList(ListKind.WAITING)
+            self.raiden_waiting_queue = self.waiting_queue
+            self.running_reqs = IndexedReqList(ListKind.DECODING)
+            self.running_batch = _FakeBatch([raiden_req], ForwardMode.DECODE)
+            self.disagg_decode_prealloc_queue = SimpleNamespace(
+                retracted_queue=[],
+                prefetch_prefill_dp_rank_queries=lambda: None,
+                publish_pending_destinations=lambda: None,
+                move_resumed=lambda _wq: None,
+            )
+            self.disagg_decode_transfer_queue = SimpleNamespace(
+                staging_handler=None,
+                resolve_deferred_releases=lambda: None,
+                publish_pending_metadata=lambda: None,
+                move_transferred=self._move_transferred,
+            )
+            self._step2_locs = None
+
+        def _set_or_validate_priority(self, _req) -> bool:
+            return True
+
+        def stash_chunked_request(self, _req, mid_prefill: bool = True) -> None:
+            pass
+
+        def _move_transferred(self, _wq):
+            step_traces[step_num[0]].append("move_transferred")
+            return []
+
+        def increment_scheduler_iterations(self):
+            step_num[0] += 1
+            step_traces[step_num[0]] = []
+
+        def ingest_requests(self):
+            s = step_num[0]
+            if s == 2:
+                add_request_to_queue_hybrid_decode(
+                    lambda *_a, **_kw: None, self, local_req
+                )
+            elif s == 4:
+                add_request_to_queue_hybrid_decode(
+                    lambda *_a, **_kw: None, self, chunked_local_req
+                )
+
+        def should_process_last_batch_early(self, _last_batch):
+            return False
+
+        def get_new_batch_prefill(self, running_batch):
+            s = step_num[0]
+            req = list(self.waiting_queue)[0]
+            self.waiting_queue._leave([req])
+            if s == 4:
+                req.prefix_len = 1000
+                req.extend_end = 2500
+                self.chunked_req = req
+            batch = _FakeBatch([req], ForwardMode.EXTEND)
+            if s == 4:
+                batch.chunked_req = req
+            return NextBatchPlan(batch_to_run=batch, running_batch=running_batch)
+
+        def _orig_get_next_disagg_decode_batch(self, running_batch):
+            if step_num[0] == 5:
+                return NextBatchPlan(batch_to_run=None, running_batch=running_batch)
+            return NextBatchPlan(
+                batch_to_run=running_batch, running_batch=running_batch
+            )
+
+        def get_next_disagg_decode_batch_to_run(self, running_batch=None):
+            step_traces[step_num[0]].append("get_next_batch")
+            if step_num[0] == 5:
+                self.chunked_req = None
+            return get_next_disagg_decode_batch_hybrid(
+                lambda s, rb: s._orig_get_next_disagg_decode_batch(rb),
+                self,
+                running_batch,
+            )
+
+        def _flush_staging_scatters(self):
+            pass
+
+        def _apply_war_barrier(self):
+            pass
+
+        def run_batch(self, batch):
+            mode = "EXTEND" if batch.forward_mode.is_extend() else "DECODE"
+            step_traces[step_num[0]].append(f"run_batch:{mode}:{step_num[0]}")
+            return SimpleNamespace(
+                step=step_num[0],
+                copy_done=SimpleNamespace(
+                    query=lambda: False,
+                    synchronize=lambda: None,
+                ),
+            )
+
+        def _raw_preallocate(self):
+            s = step_num[0]
+            step_traces[s].append(f"preallocate:{s}")
+            # Hybrid hook MUST have restored Raiden's waiting_queue before return.
+            assert self.waiting_queue is self.raiden_waiting_queue
+            if s == 2:
+                # Fast-path deferred prealloc overlapping local EXTEND forward 2.
+                allocator.free(held_fast_locs)
+                assert allocator.held_pages.num_pages == 1
+                locs = _do_prealloc(1)
+                assert locs is not None
+                assert not (_pages_of(locs) & _pages_of(held_fast_locs))
+                assert sync_log == []
+                self._step2_locs = locs
+            elif s == 4:
+                # High-pressure deferred prealloc overlapping chunked local EXTEND
+                # forward 4 (with self.chunked_req active): launched_pending_batch()
+                # syncs and releases tag-4 pages cleanly.
+                assert self.chunked_req is chunked_local_req
+                allocator.free(self._step2_locs)
+                allocator.free(held_pressure_locs)
+                assert allocator.held_pages.num_pages >= 2
+                locs = _do_prealloc(num_pages)
+                assert locs is not None
+                assert _pages_of(held_pressure_locs) <= _pages_of(locs)
+                assert sync_log == ["device_sync"]
+                allocator.free(locs)
+
+        def _preallocate_new_requests(self):
+            return fence_hook(lambda s: s._raw_preallocate(), self)
+
+        def process_decode_queue(self, defer_prealloc: bool = False) -> bool:
+            return defer_hook(orig_pdq, self, defer_prealloc=defer_prealloc)
+
+        def process_batch_result(self, batch, result):
+            step_traces[step_num[0]].append(f"process_result:{result.step}")
+            self.kv_free_fence.on_forward_done(result)
+
+        def launch_batch_sample_if_needed(self, _res, _batch):
+            if step_num[0] >= 5:
+                self.gracefully_exit = True
+
+        def on_idle(self):
+            step_traces[step_num[0]].append("on_idle")
+
+    sched = _OverlapHybridScheduler()
+    sched.event_loop_overlap_disagg_decode = MethodType(
+        SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode,
+        sched,
+    )
+    sched.event_loop_overlap_disagg_decode()
+
+    assert step_traces[2] == [
+        "move_transferred",
+        "get_next_batch",
+        "on_batch_formed",
+        "run_batch:EXTEND:2",
+        "preallocate:2",
+        "on_forward_launched",
+        "process_result:1",
+        "on_forward_done",
+    ]
+    # Step 3 merged completed local_req into running_batch and retired forward 2.
+    assert local_req in sched.running_batch.reqs
+    assert step_traces[3] == [
+        "get_next_batch",
+        "on_batch_formed",
+        "run_batch:DECODE:3",
+        "on_forward_launched",
+        "process_result:2",
+        "on_forward_done",
+    ]
+    # Step 4 overlapped high-pressure deferred prealloc with chunked local EXTEND.
+    assert step_traces[4] == [
+        "move_transferred",
+        "get_next_batch",
+        "on_batch_formed",
+        "run_batch:EXTEND:4",
+        "preallocate:4",
+        "on_forward_launched",
+        "process_result:3",
+        "on_forward_done",
+    ]
+    assert step_traces[5] == [
+        "get_next_batch",
+        "process_result:4",
+        "on_forward_done",
+    ]
+    assert allocator.held_pages.num_pages == 0
+    assert len(fence._in_flight) == 0
