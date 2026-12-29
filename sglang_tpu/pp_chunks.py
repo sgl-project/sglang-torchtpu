@@ -8,6 +8,7 @@ Chunks are page-aligned; an optional schedule bound limits attention tasks.
 """
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median
 
@@ -31,6 +32,99 @@ def chunk_granularity(block_size: int, max_tokens: int, block_aligned: bool) -> 
 def chunk_buckets(max_tokens: int, granularity: int) -> list[int]:
     """Token buckets at every granule multiple below ``max_tokens``."""
     return list(range(granularity, max_tokens, granularity))
+
+
+def parse_skip_buckets(
+    raw: str | None, *, granularity: int, max_tokens: int
+) -> frozenset[int]:
+    """Parse ``SGLANG_TPU_PP_SKIP_BUCKETS`` into a validated set of bucket sizes.
+
+    Args:
+        raw: Comma-separated positive token counts (for example ``"7168"``), or
+            empty/None when no buckets are skipped.
+        granularity: Chunk token granularity (positive integer).
+        max_tokens: Top extend token bucket ceiling (never skippable).
+
+    Returns:
+        Validated ``frozenset[int]`` of intermediate bucket sizes to omit.
+
+    Raises:
+        ValueError: If any entry is not a positive integer, is not a multiple
+            of ``granularity``, equals ``granularity``, or is ``>= max_tokens``.
+    """
+    if raw is None or not raw.strip() or raw.strip() == "None":
+        return frozenset()
+    skipped: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            value = int(token)
+        except ValueError as exc:
+            raise ValueError(
+                f"SGLANG_TPU_PP_SKIP_BUCKETS contains non-integer entry {token!r}."
+            ) from exc
+        if value <= 0:
+            raise ValueError(
+                f"SGLANG_TPU_PP_SKIP_BUCKETS entry {value} must be positive."
+            )
+        if value >= max_tokens:
+            raise ValueError(
+                f"SGLANG_TPU_PP_SKIP_BUCKETS cannot skip top bucket or above: "
+                f"{value} >= {max_tokens}."
+            )
+        if value == granularity:
+            raise ValueError(
+                f"SGLANG_TPU_PP_SKIP_BUCKETS cannot skip the minimum granularity "
+                f"bucket {granularity}."
+            )
+        if value % granularity != 0:
+            raise ValueError(
+                f"SGLANG_TPU_PP_SKIP_BUCKETS entry {value} must be a multiple of "
+                f"granularity {granularity}."
+            )
+        skipped.add(value)
+    return frozenset(skipped)
+
+
+def filter_chunk_buckets(
+    buckets: Sequence[int], skip_buckets: frozenset[int], *, max_tokens: int
+) -> list[int]:
+    """Return sorted unique buckets with ``skip_buckets`` removed while
+    preserving the lowest bucket and the ``max_tokens`` ceiling.
+
+    Args:
+        buckets: Candidate compiled token bucket sizes.
+        skip_buckets: Validated intermediate bucket sizes to drop.
+        max_tokens: Top extend token ceiling that must remain present.
+    """
+    ordered = sorted(set(buckets))
+    if not skip_buckets or not ordered:
+        return ordered
+    protected = {ordered[0], max_tokens}
+    return [b for b in ordered if b not in skip_buckets or b in protected]
+
+
+def round_up_step_limit(buckets: Sequence[int], step_limit: int) -> int:
+    """Round a positive ``step_limit`` up to the smallest compiled bucket
+    ``>= step_limit`` (capped at ``buckets[-1]``).
+
+    When an intermediate bucket is omitted (e.g. skipping ``7168`` in
+    ``[1024..6144, 8192]``), ``_step_limit_from_pending`` can still compute a
+    granule multiple equal to the omitted bucket; rounding up avoids silently
+    clamping the step down to the previous bucket (``6144``).
+
+    Args:
+        buckets: Sorted positive compiled token buckets.
+        step_limit: Desired per-step token cap.
+    """
+    if step_limit <= 0 or not buckets:
+        return step_limit
+    for bucket in buckets:
+        if bucket >= step_limit:
+            return bucket
+    return buckets[-1]
 
 
 def chunk_pairs(schedule: tuple[int, int, int] | None, chunk: int, prefix: int) -> int:
@@ -226,6 +320,23 @@ class StepCostModel:
             token_pairs + token_squares / 2
         )
 
+    def batch_step_ms(
+        self, prefix_lens: Sequence[int], extend_lens: Sequence[int]
+    ) -> float:
+        """Modeled per-stage duration in ms for a batch's (prefix, extend) rows.
+
+        Args:
+            prefix_lens: Cached prefix lengths in tokens per sequence row.
+            extend_lens: Query/extend lengths in tokens per sequence row.
+        """
+        tokens = sum(extend_lens)
+        if tokens <= 0:
+            return 0.0
+        padded = next((b for b in self.buckets if b >= tokens), self.buckets[-1])
+        pairs = sum(p * t for p, t in zip(prefix_lens, extend_lens, strict=True))
+        squares = sum(t * t for t in extend_lens)
+        return self.step_ms(padded, pairs, squares)
+
     def chunk(
         self,
         prefix: int,
@@ -259,10 +370,16 @@ class StepCostModel:
         floor = self.buckets[-1] // 4
         if self.floor_counts_step:
             floor -= step_tokens
+        effective_bucket_limit = (
+            round_up_step_limit(self.buckets, step_limit)
+            if step_limit is not None
+            else None
+        )
         for bucket in self.buckets:
-            if step_limit is not None and bucket > step_limit:
+            if effective_bucket_limit is not None and bucket > effective_bucket_limit:
                 continue
-            room = bucket - step_tokens
+            step_cap = bucket if step_limit is None else min(bucket, step_limit)
+            room = step_cap - step_tokens
             if room <= 0:
                 continue
             spare = self.target_ms - self.step_ms(bucket, step_pairs, step_squares)
