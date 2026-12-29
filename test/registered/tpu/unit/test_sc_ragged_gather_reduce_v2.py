@@ -28,6 +28,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.compile_cache import initialize_jax_compile_cache
+from sglang_tpu.moe.pallas.sparse_core import ragged_gather_reduce_v2 as rgr_v2
 from sglang_tpu.moe.pallas.sparse_core.ragged_gather_reduce_v2 import (
     ragged_gather_reduce as ragged_gather_reduce_v2,
 )
@@ -114,6 +115,8 @@ class ScatterTest(jtu.JaxTestCase):
             actual = ragged_gather_reduce_v2(
                 x, indices, topk_weights, valid_rows_mask, reduce_group_size
             )
+            # Both the SparseCore kernel and the TensorCore fallback return x's dtype.
+            self.assertEqual(actual.dtype, x.dtype)
             np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
         except AssertionError:
             raise
@@ -241,6 +244,44 @@ class BlockBoundaryTest(jtu.JaxTestCase):
             3,
             lambda indices, _: jnp.zeros(indices.shape, jnp.bool_),
         )
+        self._assert_matches_reference(x, indices, topk_weights, valid, topk)
+
+    def test_narrow_hidden_fallback_above_vmem_threshold(self):
+        # On v7x the column-partition search stops at one partition for
+        # hidden_size=512 (two 256-wide partitions would be under its preferred
+        # 4 lane tiles each), leaving 32 row partitions for 16 SIMD lanes. Above
+        # the VMEM threshold this shape takes the TensorCore gather-reduce
+        # instead of asserting at trace time.
+        topk, hidden_size = 8, 512
+        num_tokens = _num_tokens(topk, hidden_size, min_tokens=4096)
+        sc_info = pltpu.get_tpu_info().sparse_core
+        if sc_info is None:
+            self.skipTest("no SparseCore")
+        num_cores = sc_info.num_cores * sc_info.num_subcores
+        num_column_partitions = rgr_v2._calculate_num_column_partitions(
+            hidden_size,
+            num_tokens * topk,
+            num_cores,
+            pltpu.get_tpu_info().num_lanes,
+            sc_info.num_lanes,
+        )
+        if num_cores // num_column_partitions <= sc_info.num_lanes:
+            self.skipTest(f"hidden_size={hidden_size} stays on SparseCore here")
+        x, indices, topk_weights, valid = _masked_inputs(
+            num_tokens,
+            topk,
+            hidden_size,
+            4,
+            _half_window(num_tokens * topk),
+        )
+        # The reference is the fallback's own math, so pin the routing too: a
+        # fresh trace must log the fallback warning.
+        rgr_v2._warn_narrow_hidden_fallback.cache_clear()
+        ragged_gather_reduce_v2.clear_cache()
+        with self.assertLogs(rgr_v2.logger, level="WARNING") as logs:
+            ragged_gather_reduce_v2(x, indices, topk_weights, valid, topk)
+        self.assertIn(f"hidden_size={hidden_size}", logs.output[0])
+        self.assertIn("TensorCore fallback", logs.output[0])
         self._assert_matches_reference(x, indices, topk_weights, valid, topk)
 
 
