@@ -625,14 +625,18 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         return 0
 
     def _exceeds_batch_host_hit_budget(self, req: Req) -> bool:
-        """Return True when packing ``req`` into a non-empty microbatch would
-        exceed the per-step host-load-back token cap.
+        """Return True when packing ``req`` into a microbatch that already has
+        pending host-load-back work would exceed the per-step host-load-back
+        token cap.
 
-        Never blocks a solo (``can_run_list`` empty) request so a single prompt
-        whose host prefix exceeds the cap still makes forward progress.
+        Gating on ``self.step_host_hit_tokens <= 0`` (rather than
+        ``not self.can_run_list``) ensures solo requests and the first host-hit
+        waiting request sharing a pass with a ``host_hit=0`` continuing
+        ``chunked_req`` (trimmed by ``PrefillChunkSharer``) always make forward
+        progress instead of deferring every step into a solo-crawl.
         """
         limit = self._max_batch_host_hit_tokens()
-        if limit <= 0 or not self.can_run_list:
+        if limit <= 0 or self.step_host_hit_tokens <= 0:
             return False
         cand_host_hit = self._pending_host_hit_tokens(req)
         return cand_host_hit > 0 and (self.step_host_hit_tokens + cand_host_hit) > limit

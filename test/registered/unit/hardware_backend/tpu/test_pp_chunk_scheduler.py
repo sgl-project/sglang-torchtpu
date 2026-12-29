@@ -1873,8 +1873,14 @@ def _real_host_req(new_tokens, *, prefix=0, host_hit=0, rid="r"):
             ["r0", "r1"],
             "r2",
         ),
-        # HBM-warm (host=0) followed by huge 350k host-hit: r1 defers to solo step.
-        (262_144, [(300_000, 0, 1024), (0, 350_000, 1024)], ["r0"], "r1"),
+        # HBM-warm (host=0) followed by huge 350k host-hit + 2nd 100k host-hit:
+        # r1 is the first host-hit load in the step so it packs; r2 defers.
+        (
+            262_144,
+            [(300_000, 0, 1024), (0, 350_000, 1024), (0, 100_000, 1024)],
+            ["r0", "r1"],
+            "r2",
+        ),
         # Huge 350k host-hit followed by HBM-warm/cold (host=0): r1 still packs.
         (262_144, [(0, 350_000, 1024), (0, 0, 1024)], ["r0", "r1"], None),
     ],
@@ -1884,7 +1890,7 @@ def _real_host_req(new_tokens, *, prefix=0, host_hit=0, rid="r"):
         "two_huge_host_hits_split",
         "two_moderate_host_hits_pack",
         "third_host_hit_exceeds_cumulative_cap",
-        "hbm_warm_plus_huge_host_hit_defers",
+        "hbm_warm_packs_first_huge_host_hit_and_defers_second",
         "huge_host_hit_plus_cold_packs",
     ],
 )
@@ -1930,23 +1936,114 @@ def test_prefill_adder_batch_host_hit_cap(
         assert deferred_rid == expected_deferred_at
 
 
-def test_prefill_adder_host_hit_cap_blocks_huge_chunk_sharer():
-    """Chunk sharing (allow_first_sharer) must not bypass the host-hit cap and
-    piggyback a 350k host-hit sharer onto a continuing chunk."""
+def test_prefill_adder_host_hit_cap_allows_first_chunk_sharer_and_defers_second():
+    """A continuing chunked_req contributes host_hit=0, so the first waiting
+    sharer (even with host_hit > cap) must be admitted instead of deferring
+    every tick into a chunked_req solo-crawl; a 2nd host-hit sharer still
+    defers once step_host_hit_tokens + cand > cap."""
+    from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+        PrefillChunkSharer,
+    )
+
     model = _muse_cost()
     chunked = _real_req(60_000, prefix=100_000, rid="chunked")
-    sharer = _real_host_req(1024, prefix=0, host_hit=350_000, rid="huge_host")
-    with envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(262_144):
-        obj = _real_adder(model, rem_chunk_tokens=8192, step_limit=8192)
-        obj.chunked_req_limit = 4096
-        obj.add_chunked_req(chunked)
-        assert obj._chunked_req_shared is True
-        assert obj.should_defer(sharer) is True
+    sharer1 = _real_host_req(1024, prefix=0, host_hit=350_000, rid="huge_host_1")
+    sharer2 = _real_host_req(1024, prefix=0, host_hit=100_000, rid="host_2")
+    waiting_queue = [sharer1, sharer2]
+
+    def _prefill_work(r):
+        work = len(r.full_untruncated_fill_ids) - r.prefix_len
+        if r.needs_host_load_back():
+            work -= r.host_hit_length
+        return work
+
+    sharer_policy = PrefillChunkSharer(
+        min_tokens=4096,
+        tree_cache=None,
+        prefill_work=_prefill_work,
+        scan_limit=16,
+    )
+
+    with (
+        published_topology(pp_size=8, prefill_chunk_share_min_tokens=4096),
+        envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(262_144),
+    ):
+        # Step 1: PrefillChunkSharer trims chunked_req expecting waiting_queue
+        # sharers to join. sharer1 (350k > 262k) MUST join (step_host_hit=0);
+        # sharer2 (100k, cumulative 450k > 262k) MUST defer.
+        obj1 = _real_adder(model, rem_chunk_tokens=8192, step_limit=8192)
+        obj1.tree_cache.init_load_back.side_effect = lambda params: (
+            params.host_hit_length,
+            params.best_match_node,
+        )
+        obj1.chunked_req_limit = sharer_policy.chunk_limit(
+            chunked_req=chunked,
+            waiting_queue=waiting_queue,
+            budget=obj1.rem_chunk_tokens,
+            page_size=256,
+            prefix_matched=True,
+        )
+        assert obj1.chunked_req_limit is not None
+        assert obj1.add_chunked_req(chunked) is chunked
+        assert obj1._chunked_req_shared is True
+        assert obj1.step_host_hit_tokens == 0
+
+        assert obj1.should_defer(sharer1) is False
+        res1 = obj1.add_one_req(
+            sharer1, has_chunked_req=True, truncation_align_size=None
+        )
+        assert res1 == AddReqResult.CONTINUE
+        assert [r.rid for r in obj1.can_run_list] == ["chunked", "huge_host_1"]
+        assert obj1.step_host_hit_tokens == 350_000
+
+        # Second host-hit request exceeds cumulative cap and defers cleanly.
+        assert obj1.should_defer(sharer2) is True
         assert (
-            obj.add_one_req(sharer, has_chunked_req=True, truncation_align_size=None)
+            obj1.add_one_req(sharer2, has_chunked_req=True, truncation_align_size=None)
             == AddReqResult.OTHER
         )
-        assert [r.rid for r in obj.can_run_list] == ["chunked"]
+        assert [r.rid for r in obj1.can_run_list] == ["chunked", "huge_host_1"]
+
+        # Step 2: sharer1 drained; sharer2 is now first host-hit request
+        # (step_host_hit_tokens == 0) and joins chunked cleanly (zero starvation).
+        chunked.prefix_len += chunked.extend_len
+        waiting_queue = [sharer2]
+        obj2 = _real_adder(model, rem_chunk_tokens=8192, step_limit=8192)
+        obj2.tree_cache.init_load_back.side_effect = lambda params: (
+            params.host_hit_length,
+            params.best_match_node,
+        )
+        obj2.chunked_req_limit = sharer_policy.chunk_limit(
+            chunked_req=chunked,
+            waiting_queue=waiting_queue,
+            budget=obj2.rem_chunk_tokens,
+            page_size=256,
+            prefix_matched=True,
+        )
+        assert obj2.add_chunked_req(chunked) is chunked
+        assert obj2.should_defer(sharer2) is False
+        res2 = obj2.add_one_req(
+            sharer2, has_chunked_req=True, truncation_align_size=None
+        )
+        assert res2 == AddReqResult.CONTINUE
+        assert [r.rid for r in obj2.can_run_list] == ["chunked", "host_2"]
+        assert obj2.step_host_hit_tokens == 100_000
+
+
+def test_prefill_host_hit_cap_excluded_from_compile_cache_key():
+    """Toggling SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS must not perturb
+    the TPU compile cache digest (scheduler-only host knob)."""
+    from sglang_tpu import compile_cache
+
+    assert (
+        "SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS"
+        in compile_cache._ENV_FIELDS_NOT_KEYED
+    )
+    with envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(0):
+        digest_off = compile_cache.tpu_kernel_inputs_digest()
+    with envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(262_144):
+        digest_262k = compile_cache.tpu_kernel_inputs_digest()
+    assert digest_off == digest_262k
 
 
 @pytest.mark.parametrize(

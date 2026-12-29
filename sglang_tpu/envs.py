@@ -756,11 +756,13 @@ class TpuEnvs:
     # default staging_pages // 2; e.g. 64 halves first-wave serial decompress
     # latency and allows 4-way wave pipelining inside a 256-page staging ring).
     SGLANG_TPU_HICACHE_COMPRESS_MAX_WAVE = EnvInt(0)
-    # Per-microbatch cap on cumulative HiCache host-load-back tokens when
-    # packing a 2nd+ prefill request into TpuPipelinePrefillAdder (0 disables).
-    # Solo (bs == 1) requests are never blocked so huge prompts cannot starve;
-    # prevents ns >= 2 microbatches from stacking two multi-hundred-k H2D loads
-    # on one PCIe bus and stalling PP0..PP4 with multi-second drain bubbles.
+    # Per-microbatch cap on cumulative HiCache host-load-back tokens once the
+    # microbatch already has pending host-load-back work in
+    # TpuPipelinePrefillAdder (0 disables). Never blocks the first host-hit
+    # request in a microbatch (solo or alongside host_hit=0 requests / a
+    # continuing chunked_req) so huge prompts cannot starve or force a
+    # chunked_req solo-crawl; prevents stacking multiple multi-hundred-k H2D
+    # loads on one PCIe bus and stalling PP0..PP4 with multi-second drain bubbles.
     SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS = EnvInt(0)
     # Deterministic head-of-line (HOL) bypass for waiting_queue on PD prefill:
     # when waiting_queue[0] does not fit the stage-agreed KV memory budget,

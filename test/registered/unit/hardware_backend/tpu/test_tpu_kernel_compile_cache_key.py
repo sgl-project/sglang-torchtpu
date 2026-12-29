@@ -182,6 +182,8 @@ class TestKernelInputsDigest(CustomTestCase):
             self.assertEqual(self.digest(), self.base)
         with tpu_envs.SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES.override(2):
             self.assertEqual(self.digest(), self.base)
+        with tpu_envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(262_144):
+            self.assertEqual(self.digest(), self.base)
 
     def test_unkeyed_env_knobs_are_all_read_by_the_kernel_sources(self):
         # No stale entries: each unkeyed name is a real field the sources read.
