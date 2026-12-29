@@ -86,7 +86,11 @@ MODEL_CONFIG = {
 
 
 class TestGptOss20bSingleHostPcp(TPULauncherTestCase):
-    config_module = "recipe/configs/gpt_oss_20b/pcp.py"
+    config_module = (
+        "recipe/configs/gpt_oss_20b/pcp.py"
+        if full_matrix()
+        else "recipe/configs/gpt_oss_20b/pcp_gate.py"
+    )
     base_url = BASE_URL
     health_timeout = HEALTH_TIMEOUT
     health_endpoint = "/health_generate"

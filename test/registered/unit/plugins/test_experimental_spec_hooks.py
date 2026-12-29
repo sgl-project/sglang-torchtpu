@@ -318,9 +318,14 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         stack.enter_context(patch("sglang_tpu.experimental._host_batch_padder", None))
         register_host_batch_padder(_pad)
-        # Exercise the real registry's descriptor handling and import propagation,
-        # then restore every patched binding so this test cannot affect other tests.
-        hooks = hook_specs()
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Propagating each hook walks all imported modules. Only the bindings
+        # are shared; each test still gets its own execution context and padder.
+        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+            hooks = hook_specs()
         hooks.extend(
             spec
             for spec in host_padding_hooks()
@@ -343,7 +348,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     setattr(owner, name, raw)
                 _propagate_patch(wrapped, original, owner)
 
-            stack.callback(restore)
+            cls.addClassCleanup(restore)
 
     def batch(self, rows, spec_algorithm=SpeculativeAlgorithm.DSPARK, overlap=True):
         batch = ScheduleBatch.init_new(
