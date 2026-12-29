@@ -144,19 +144,68 @@ from sglang_tpu.hybrid_pd_policy import (
             True,
             REASON_LOCAL_WARM,
         ),
-        # Local prefill backlog at exact q_local_max (4096) -> still allowed.
+        # Local prefill projected backlog at exact q_local_max (3096 + 1000 == 4096).
         (
-            HybridRouteInputs(101_000, 100_000, 1000, 1, 4096, 0),
+            HybridRouteInputs(101_000, 100_000, 1000, 1, 3096, 0),
             HybridPolicyConfig(),
             True,
             REASON_LOCAL_WARM,
         ),
-        # Local prefill backlog above q_local_max (4097) -> offload backlog.
+        # Local prefill projected backlog exceeding q_local_max (3097 + 1000 == 4097).
         (
-            HybridRouteInputs(101_000, 100_000, 1000, 0, 4097, 8),
+            HybridRouteInputs(101_000, 100_000, 1000, 1, 3097, 0),
             HybridPolicyConfig(),
             False,
             REASON_OFFLOAD_BACKLOG,
+        ),
+        # Wave-4D overflow repro: concurrent 1500 + 1201 = 2701 > q_local_max=2048.
+        (
+            HybridRouteInputs(101_201, 100_000, 1201, 1, 1500, 0),
+            HybridPolicyConfig(t_local_max=2048, q_local_max=2048),
+            False,
+            REASON_OFFLOAD_BACKLOG,
+        ),
+        # Empty queue still admits a single delta <= t_local_max even if q_local_max < delta.
+        (
+            HybridRouteInputs(104_096, 100_000, 4096, 1, 0, 0),
+            HybridPolicyConfig(t_local_max=4096, q_local_max=2048),
+            True,
+            REASON_LOCAL_WARM,
+        ),
+        # Local prefill backlog above q_local_max (4097) even with delta=0 -> offload backlog.
+        (
+            HybridRouteInputs(100_000, 100_000, 0, 0, 4097, 8),
+            HybridPolicyConfig(),
+            False,
+            REASON_OFFLOAD_BACKLOG,
+        ),
+        # Pure-PD 0-spill mode (t_local_max=0, t_cold_max=0): shrunk warm prompt (delta=0) offloads.
+        (
+            HybridRouteInputs(10_000, 10_000, 0, 0, 0, 0),
+            HybridPolicyConfig(t_local_max=0, t_cold_max=0),
+            False,
+            REASON_OFFLOAD_DELTA_CAP,
+        ),
+        # Pure-PD 0-spill mode: cold zero-delta prompt still offloads even when P0 is busy.
+        (
+            HybridRouteInputs(0, 0, 0, 0, 0, 10),
+            HybridPolicyConfig(t_local_max=0, t_cold_max=0),
+            False,
+            REASON_OFFLOAD_MISS,
+        ),
+        # t_busy_max=0 blocks even delta=0 when running_decode_bs >= b_busy_guard.
+        (
+            HybridRouteInputs(10_000, 10_000, 0, 4, 0, 0),
+            HybridPolicyConfig(t_local_max=4096, b_busy_guard=4, t_busy_max=0),
+            False,
+            REASON_OFFLOAD_BUSY_P90,
+        ),
+        # t_busy_max=0 still allows warm local prefill below b_busy_guard.
+        (
+            HybridRouteInputs(10_000, 10_000, 0, 3, 0, 0),
+            HybridPolicyConfig(t_local_max=4096, b_busy_guard=4, t_busy_max=0),
+            True,
+            REASON_LOCAL_WARM,
         ),
         # Cold miss when P0 below spill threshold (3 < 4) -> offload miss.
         (
@@ -1441,3 +1490,180 @@ def test_hybrid_pd_envs_excluded_from_compile_cache_key(monkeypatch):
     changed_digest = tpu_kernel_inputs_digest()
 
     assert changed_digest == base_digest
+
+
+def test_router_pure_pd_zero_spill_never_sends_direct_decode_on_shrunk_prompt():
+    """With t_local_max=0 and t_cold_max=0 (Pure-PD 0-spill mode), a returning
+    session whose prompt shrinks (est_delta == 0) must still route via P0->D
+    with bootstrap_room and never hit Decode directly."""
+
+    async def _run():
+        p0_rooms: list[int | None] = []
+        d_rooms: list[int | None] = []
+
+        async def _p0_handler(request: web.Request):
+            body = await request.json()
+            p0_rooms.append(body.get("bootstrap_room"))
+            return web.json_response({"backend": "p0"})
+
+        async def _d_handler(request: web.Request):
+            body = await request.json()
+            d_rooms.append(body.get("bootstrap_room"))
+            return web.json_response({"ok": True, "room": body.get("bootstrap_room")})
+
+        p0_app = web.Application()
+        p0_app.router.add_post("/v1/chat/completions", _p0_handler)
+        d_app = web.Application()
+        d_app.router.add_post("/v1/chat/completions", _d_handler)
+
+        r_p0, url_p0 = await _start_app(p0_app)
+        r_d, url_d = await _start_app(d_app)
+        router = AdaptiveHybridPDRouter(
+            HybridRouterConfig(
+                prefills=(PrefillEndpoint(url=url_p0, bootstrap_port=8998),),
+                decodes=(url_d,),
+                policy=HybridPolicyConfig(t_local_max=0, t_cold_max=0),
+            )
+        )
+        r_router, url_router = await _start_app(router.build_app())
+
+        try:
+            async with aiohttp.ClientSession() as client:
+                # Turn 0: 5000 tokens -> PD.
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "pure-pd-sess"},
+                    json={"input_ids": list(range(5000))},
+                ) as resp0:
+                    assert resp0.status == HTTPStatus.OK
+
+                # Turn 1: prompt shrinks to 3000 tokens (est_delta == 0) -> MUST still use PD!
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "pure-pd-sess"},
+                    json={"input_ids": list(range(3000))},
+                ) as resp1:
+                    assert resp1.status == HTTPStatus.OK
+
+            assert len(p0_rooms) == 2
+            assert len(d_rooms) == 2
+            assert all(room is not None for room in p0_rooms)
+            assert d_rooms == p0_rooms
+            assert router.telemetry.d_local_ok == 0
+            assert router.telemetry.d_cold_spill_ok == 0
+            assert router.telemetry.d_guard_offload == 0
+            assert router.telemetry.p0_direct == 2
+            assert router.telemetry.router_offload_reasons == {
+                REASON_OFFLOAD_MISS: 1,
+                REASON_OFFLOAD_DELTA_CAP: 1,
+            }
+        finally:
+            await r_router.cleanup()
+            await r_p0.cleanup()
+            await r_d.cleanup()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    (
+        "orig_chunked",
+        "orig_max_prefill",
+        "tpu_compile_tokens",
+        "bucketer_max_val",
+        "expected_chunked",
+        "expected_max_prefill",
+    ),
+    [
+        # Profile chunked_prefill_size=4096 > max tpu_compile_tokens=2048 -> clamp to 2048.
+        (4096, 16384, [64, 512, 2048], None, 2048, 2048),
+        # Chunking disabled (None) -> still clamped to max tpu_compile_tokens=2048.
+        (None, 16384, [128, 2048], None, 2048, 2048),
+        # Live target t_bucketer.max_val tighter than tpu_compile_tokens -> tightest bound wins.
+        (4096, 8192, [512, 4096], 1024, 1024, 1024),
+        # Already below compiled cap -> preserved unchanged.
+        (1024, 1536, [512, 2048], None, 1024, 1536),
+    ],
+    ids=[
+        "clamp_chunked_and_max_prefill",
+        "clamp_none_chunked_prefill",
+        "live_bucketer_tighter_bound",
+        "already_within_cap",
+    ],
+)
+def test_get_next_disagg_decode_batch_clamps_extend_tokens_to_compiled_bucket(
+    monkeypatch,
+    orig_chunked: int | None,
+    orig_max_prefill: int,
+    tpu_compile_tokens: list[int],
+    bucketer_max_val: int | None,
+    expected_chunked: int,
+    expected_max_prefill: int,
+):
+    """Local EXTEND scheduling clamps chunked_prefill_size and max_prefill_tokens
+    to the compiled TokenBucketer ceiling and restores them in finally."""
+    monkeypatch.setenv("SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL", "1")
+    sched, _, _ = _make_fake_decode_scheduler(pool_size=16, max_running_requests=32)
+    sched.chunked_prefill_size = orig_chunked
+    sched.max_prefill_tokens = orig_max_prefill
+    fake_sizer = SimpleNamespace(predict=lambda _h: 8192)
+    sched.dynamic_chunk_sizer = fake_sizer
+    sched.server_args = SimpleNamespace(tpu_compile_tokens=tpu_compile_tokens)
+    if bucketer_max_val is not None:
+        sched.tp_worker = SimpleNamespace(
+            target_worker=SimpleNamespace(
+                model_runner=SimpleNamespace(
+                    compile_policy=SimpleNamespace(
+                        t_bucketer=SimpleNamespace(max_val=bucketer_max_val)
+                    )
+                )
+            )
+        )
+
+    sched.tree_cache.match_prefix = lambda _p: SimpleNamespace(
+        device_prefix_len=1000, host_hit_length=0
+    )
+    local_req = _FakeReq("local-clamp", 2500)
+    add_request_to_queue_hybrid_decode(lambda *_a, **_kw: None, sched, local_req)
+
+    observed = {}
+
+    def _spy_get_new_batch_prefill(running_batch):
+        observed["chunked_prefill_size"] = sched.chunked_prefill_size
+        observed["max_prefill_tokens"] = sched.max_prefill_tokens
+        observed["dynamic_chunk_sizer"] = sched.dynamic_chunk_sizer
+        out_batch = _FakeBatch([local_req], ForwardMode.EXTEND)
+        sched.waiting_queue._leave([local_req])
+        return NextBatchPlan(batch_to_run=out_batch, running_batch=running_batch)
+
+    sched.get_new_batch_prefill = _spy_get_new_batch_prefill
+    rb = _FakeBatch([], ForwardMode.DECODE)
+    plan = get_next_disagg_decode_batch_hybrid(
+        lambda _s, b: NextBatchPlan(batch_to_run=b, running_batch=b), sched, rb
+    )
+    assert plan.batch_to_run is not None
+    assert observed == {
+        "chunked_prefill_size": expected_chunked,
+        "max_prefill_tokens": expected_max_prefill,
+        "dynamic_chunk_sizer": None,
+    }
+    # Always restored after get_new_batch_prefill returns.
+    assert sched.chunked_prefill_size == orig_chunked
+    assert sched.max_prefill_tokens == orig_max_prefill
+    assert sched.dynamic_chunk_sizer is fake_sizer
+
+    # Also restored if get_new_batch_prefill raises.
+    local_req2 = _FakeReq("local-clamp-err", 2500)
+    add_request_to_queue_hybrid_decode(lambda *_a, **_kw: None, sched, local_req2)
+
+    def _raise_prefill(_rb):
+        raise RuntimeError("boom")
+
+    sched.get_new_batch_prefill = _raise_prefill
+    with pytest.raises(RuntimeError, match="boom"):
+        get_next_disagg_decode_batch_hybrid(
+            lambda _s, b: NextBatchPlan(batch_to_run=b, running_batch=b), sched, rb
+        )
+    assert sched.chunked_prefill_size == orig_chunked
+    assert sched.max_prefill_tokens == orig_max_prefill
+    assert sched.dynamic_chunk_sizer is fake_sizer
