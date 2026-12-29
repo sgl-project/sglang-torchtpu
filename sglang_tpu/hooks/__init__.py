@@ -622,6 +622,18 @@ HOOKS.extend(dflash_draft_tokens_hooks())
 _registered = False
 
 
+def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
+    """Assemble all enabled TPU hooks in deterministic order."""
+    hooks: list[tuple[str, object, HookType]] = list(HOOKS)
+    if envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get():
+        from sglang_tpu.hooks.hybrid_pd_decode import (
+            hook_specs as hybrid_pd_decode_hooks,
+        )
+
+        hooks.extend(hybrid_pd_decode_hooks())
+    return hooks
+
+
 def register() -> None:
     # One entry point (tpu_oot_hooks) serves both TPU identities; the guard keeps a
     # repeated call in one process a no-op.
@@ -630,7 +642,8 @@ def register() -> None:
         return
     _registered = True
 
-    if not HOOKS:
+    runtime_hooks = _collect_runtime_hooks()
+    if not runtime_hooks:
         logger.debug("sglang_tpu: no hooks registered.")
         return
 
@@ -657,6 +670,6 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    for target, hook, hook_type in HOOKS:
+    for target, hook, hook_type in runtime_hooks:
         HookRegistry.register(target, hook, hook_type)
-    logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
+    logger.info("sglang_tpu: registered %d hook(s).", len(runtime_hooks))
