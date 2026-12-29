@@ -1573,7 +1573,10 @@ class RaidenKVSender(CommonKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
     ):
-        if self.kv_mgr.is_dummy_cp_rank or self.kv_mgr.is_aborted(self.bootstrap_room):
+        if self.kv_mgr.is_dummy_cp_rank:
+            return
+        if self.kv_mgr.is_aborted(self.bootstrap_room):
+            self.conclude_state = None
             return
         if self._transfer_start_time is None and (
             len(kv_indices) > 0 or state_indices is not None
@@ -1605,7 +1608,8 @@ class RaidenKVSender(CommonKVSender):
             draft_swa_block_ids=draft_swa_blocks,
         )
         if start is None:
-            return  # aborted while this chunk was being computed
+            self.conclude_state = None
+            return  # aborted or duplicate-page failure while this chunk was being computed
         if self.kv_mgr.chunked_transfer and not self._last_chunk:
             self.kv_mgr.offer_chunk(
                 self.bootstrap_room, start, blocks, self.num_kv_indices

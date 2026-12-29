@@ -2095,6 +2095,63 @@ class RaidenPoolTransfer:
                 self._reply_part(room, part)
             self._reply(room)
 
+    def _check_early_close_entry_locked(
+        self, item: dict, full: list[int], side: list[int]
+    ) -> str | None:
+        """Validate an early-closed room's pages against the result point's
+        ``(full, side)`` lists (after decode radix ``skip`` and early/capped
+        parts ``start``). Returns an error string on mismatch, else ``None``.
+        Hold both ``self.lock`` and ``self.manager._state_lock``."""
+        skip = item.get("skip", 0)
+        expected_tail = full[skip + item["start"] :]
+        all_full = item.get("all_full")
+        part_mismatch = (
+            all_full is not None
+            and item["start"] > 0
+            and all_full[skip : skip + item["start"]]
+            != full[skip : skip + item["start"]]
+        )
+        if item["full"] != expected_tail or part_mismatch or item["side"] != side:
+            return (
+                f"the pages registered before the result point "
+                f"({len(item['full'])} full, {len(item['side'])} window) "
+                f"differ from the result point's "
+                f"({len(expected_tail)}, {len(side)})"
+            )
+        return None
+
+    def verify_early_close_ready(
+        self, room: int, final_full: list[int], side: list[int]
+    ) -> bool:
+        """Return True only when ``room`` closed early with complete metadata,
+        settled without failure, has no duplicate full pages across prior
+        chunks and ``final_full``, and matches the exact ``(full, side)``
+        validation ``finalize_send()`` will run at the result point."""
+        mgr = self.manager
+        with self.lock:
+            with mgr._state_lock:
+                if (
+                    self.stage_parts
+                    or room in mgr._aborted
+                    or room in self.failed
+                    or room not in self.sent
+                    or room not in self.done_send
+                ):
+                    return False
+                item = self.sent[room]
+                if not item.get("registered", False):
+                    return False
+                if mgr.pp_rank == mgr.pp_size - 1 and not item["aux"]:
+                    return False
+                accumulated = list(mgr._prefill.send_blocks.get(room, []))
+                seen = set(accumulated)
+                for block in final_full:
+                    if block in seen:
+                        return False
+                    seen.add(block)
+                full = accumulated + list(final_full)
+                return self._check_early_close_entry_locked(item, full, side) is None
+
     def finalize_send(self, room: int, aux_index: int | None) -> bool:
         self._validate_room(room)
         mgr = self.manager
@@ -2128,26 +2185,8 @@ class RaidenPoolTransfer:
                     # give a last-stage share sent without first-token metadata
                     # the result point's.
                     item = self.sent[room]
-                    skip = item.get("skip", 0)
-                    expected_tail = full[skip + item["start"] :]
-                    all_full = item.get("all_full")
-                    part_mismatch = (
-                        all_full is not None
-                        and item["start"] > 0
-                        and all_full[skip : skip + item["start"]]
-                        != full[skip : skip + item["start"]]
-                    )
-                    if (
-                        item["full"] != expected_tail
-                        or part_mismatch
-                        or item["side"] != side
-                    ):
-                        mismatch = (
-                            f"the pages registered before the result point "
-                            f"({len(item['full'])} full, {len(item['side'])} window) "
-                            f"differ from the result point's "
-                            f"({len(expected_tail)}, {len(side)})"
-                        )
+                    mismatch = self._check_early_close_entry_locked(item, full, side)
+                    if mismatch is not None:
                         self._abort_room(room, mismatch)
                     elif not item["aux"] and aux and mgr.pp_rank == mgr.pp_size - 1:
                         item["aux"] = aux
