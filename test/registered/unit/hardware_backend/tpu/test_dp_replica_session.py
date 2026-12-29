@@ -27,7 +27,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 @pytest.fixture(autouse=True)
 def reset_session(monkeypatch):
-    monkeypatch.setattr(dp_replicas, "_active_session", None)
+    monkeypatch.setattr(shared_slice, "_state", shared_slice._State())
     # CPU workers have neither a TPU mesh nor a JAX export backend.
     monkeypatch.setattr(replica_group, "_slice_subgroup_collective_op", Mock())
     monkeypatch.setenv("SGLANG_USE_MESSAGE_QUEUE_BROADCASTER", "0")
@@ -39,7 +39,12 @@ def reset_session(monkeypatch):
 # it back half-initialized unless the platform reads its names at call time.
 @pytest.mark.parametrize(
     "first_module",
-    ["sglang_tpu.envs", "sglang.srt.platforms", "sglang_tpu.dp_replicas"],
+    [
+        "sglang_tpu.envs",
+        "sglang.srt.platforms",
+        "sglang_tpu.dp_replicas",
+        "sglang_tpu.shared_slice",
+    ],
 )
 def test_platform_discovery_without_portpicker(first_module):
     result = subprocess.run(
@@ -121,35 +126,41 @@ def test_pipeline_engines_add_stage_and_world_groups():
     )
 
 
+@pytest.fixture
+def single_host_groups(monkeypatch):
+    monkeypatch.setenv("SGLANG_TPU_DP_SESSION_PORT", "12341")
+    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
+    monkeypatch.setattr(
+        dp_replicas, "_resolve_single_host_tpu_topology", lambda size: "2,2,1,2"
+    )
+    monkeypatch.setattr(torch, "ones", Mock())
+    monkeypatch.setattr(dist, "is_initialized", lambda: False)
+    initialize = Mock()
+    create_group = Mock(side_effect=lambda ranks, **kwargs: tuple(ranks))
+    monkeypatch.setattr(dist, "init_process_group", initialize)
+    monkeypatch.setattr(dist, "new_group", create_group)
+    return initialize, create_group
+
+
 @pytest.mark.parametrize(
-    "rank,layout,group_name,use_engine_world",
+    "rank,pp_size,group_name,use_engine_world",
     [
-        (0, "pp2", "tp", False),
-        (6, "pp2", "tp", False),
-        (6, "pp1", "moe_tp", True),
-        (6, "shared", "attention_tp", True),
+        (0, 2, "tp", False),
+        (6, 2, "tp", False),
+        (6, 1, "moe_tp", True),
     ],
 )
 def test_forward_collective_mesh(
-    monkeypatch, rank, layout, group_name, use_engine_world
+    monkeypatch, single_host_groups, rank, pp_size, group_name, use_engine_world
 ):
     # A two-rank group is a whole stage in PP2, but only a subgroup in PP1.
-    pp_size = 2 if layout == "pp2" else 1
-    tp_size = 4 // pp_size
-    groups = {
-        r: object()
-        for r in dp_replicas.device_group_ranks(2, tp_size, 2, pp_size=pp_size)
-        if rank in r
-    }
-    if layout == "shared":
-        session = shared_slice.SharedSliceSession(4, 4, groups)
-        monkeypatch.setattr(shared_slice._state, "session", session)
-    else:
-        session = dp_replicas.ReplicaSession(
-            rank // 4, 2, tp_size, 2, device=rank, pp_size=pp_size
-        )
-        session.device_groups = groups
-        monkeypatch.setattr(dp_replicas, "_active_session", session)
+    replica = dp_replicas.ReplicaSession(
+        rank // 4, 2, 4 // pp_size, 2, device=rank, pp_size=pp_size
+    )
+    monkeypatch.setenv("RANK", str(rank % 4))
+    with replica.initialize():
+        assert os.environ["RANK"] == str(rank)
+    assert not shared_slice.joined()
     monkeypatch.setattr(parallel_state.platforms, "current_platform", TpuSRTPlatform())
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
@@ -158,7 +169,7 @@ def test_forward_collective_mesh(
     group = parallel_state.init_model_parallel_group(
         [[0, 1], [2, 3]], local_rank=rank, backend="tpu_dist", group_name=group_name
     )
-    assert group.device_group is groups[(rank, rank + 1)]
+    assert group.device_group == (rank, rank + 1)
     with in_model_forward():
         op = group._forward_collective("all_reduce", "tpu")
         assert (op is not None) is use_engine_world
@@ -168,13 +179,12 @@ def test_forward_collective_mesh(
 def test_dcp_subgroup_fullgraph(monkeypatch):
     # DP2 x TP4 with DCP2. Only emulate device selection and the two transports:
     # the real coordinator, Dynamo route and batched RPA gather all run here.
-    session = dp_replicas.ReplicaSession(0, 2, 4, 1, device=0, dcp_size=2)
-    session.device_groups = {
+    groups = {
         ranks: object()
         for ranks in dp_replicas.device_group_ranks(2, 4, 1, dcp_size=2)
         if 0 in ranks
     }
-    monkeypatch.setattr(dp_replicas, "_active_session", session)
+    shared_slice.set_engine_session(shared_slice.EngineSession(0, 4, groups))
     monkeypatch.setattr(parallel_state.platforms, "current_platform", TpuSRTPlatform())
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
@@ -184,7 +194,7 @@ def test_dcp_subgroup_fullgraph(monkeypatch):
     def build(kind, outer, sub, strided, pg):
         assert not torch.compiler.is_compiling()
         assert (outer, sub, strided) == (2, 2, False)
-        assert pg is session.device_groups[(0, 1, 2, 3)]
+        assert pg is groups[(0, 1, 2, 3)]
         if kind == "all_reduce":
             return lambda x: x + 10
         return None
@@ -322,7 +332,7 @@ def test_multi_host_session_binds_local_devices_and_meets_on_first_host(monkeypa
         Mock(side_effect=lambda ranks, **kw: tuple(ranks)),
     )
     default_mesh = Mock()
-    monkeypatch.setattr(dp_replicas, "_default_pallas_mesh_to_engine", default_mesh)
+    monkeypatch.setattr(shared_slice, "default_pallas_mesh_to_engine", default_mesh)
 
     session = dp_replicas.ReplicaSession(1, 2, 4, 4, device=7)
     with session.initialize():
@@ -333,21 +343,10 @@ def test_multi_host_session_binds_local_devices_and_meets_on_first_host(monkeypa
     default_mesh.assert_called_once_with((4, 5, 6, 7), 4)
 
 
-def test_session_applies_timeout_to_borrowed_groups(monkeypatch):
+def test_session_applies_timeout_to_borrowed_groups(monkeypatch, single_host_groups):
     monkeypatch.setenv("RANK", "2")
     monkeypatch.setenv("WORLD_SIZE", "4")
-    monkeypatch.setenv("SGLANG_TPU_DP_SESSION_PORT", "12341")
-    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
-    monkeypatch.setattr(
-        dp_replicas, "_resolve_single_host_tpu_topology", lambda size: "2,2,1,2"
-    )
-    monkeypatch.setattr(dp_replicas.torch, "ones", Mock())
-    monkeypatch.setattr(dp_replicas.dist, "is_initialized", lambda: False)
-    initialize = Mock()
-    create_group = Mock(side_effect=lambda ranks, **kwargs: tuple(ranks))
-    monkeypatch.setattr(dp_replicas.dist, "init_process_group", initialize)
-    monkeypatch.setattr(dp_replicas.dist, "new_group", create_group)
-    monkeypatch.setattr(dp_replicas, "_default_pallas_mesh_to_engine", Mock())
+    initialize, create_group = single_host_groups
 
     session = dp_replicas.ReplicaSession(1, 2, 4, 4, 6, timeout_seconds=17)
     with session.initialize():
@@ -358,19 +357,32 @@ def test_session_applies_timeout_to_borrowed_groups(monkeypatch):
         call.kwargs["timeout"] == timedelta(seconds=17)
         for call in create_group.call_args_list
     )
-    assert dp_replicas.get_replica_session() is session
-    assert session.device_groups == {(4, 5, 6, 7): (4, 5, 6, 7), (6,): (6,)}
+    engine = shared_slice.get_engine_session()
+    assert (engine.rank_base, engine.engine_size) == (4, 4)
+    assert engine.device_groups == {(4, 5, 6, 7): (4, 5, 6, 7), (6,): (6,)}
+
+
+def test_stale_teardown_cannot_clear_next_engine():
+    old = shared_slice.EngineSession(0, 2, {})
+    new = shared_slice.EngineSession(0, 2, {})
+    shared_slice.set_engine_session(old)
+    with pytest.raises(RuntimeError, match="already active"):
+        shared_slice.set_engine_session(new)
+    shared_slice.clear_engine_session(old)
+    shared_slice.set_engine_session(new)
+    shared_slice.clear_engine_session(old)
+    assert shared_slice.get_engine_session() is new
 
 
 @pytest.mark.parametrize("rank", range(8))
 def test_tp4_ep2_initialization_stays_inside_replica(monkeypatch, rank):
-    session = dp_replicas.ReplicaSession(rank // 4, 2, 4, 2, device=rank)
-    session.device_groups = {
+    groups = {
         ranks: object()
         for ranks in dp_replicas.device_group_ranks(2, 4, 2)
         if rank in ranks
     }
-    monkeypatch.setattr(dp_replicas, "_active_session", session)
+    session = shared_slice.EngineSession(rank // 4 * 4, 4, groups)
+    shared_slice.set_engine_session(session)
     monkeypatch.setattr(parallel_state.platforms, "current_platform", TpuSRTPlatform())
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
@@ -407,7 +419,7 @@ def test_tp4_ep2_initialization_stays_inside_replica(monkeypatch, rank):
     finally:
         parallel_state.destroy_model_parallel()
         parallel_state.destroy_distributed_environment()
-    assert dp_replicas.get_replica_session() is None
+    assert shared_slice.get_engine_session() is None
     assert all(
         call.args[0] not in session.device_groups.values()
         for call in destroy_group.call_args_list
@@ -422,9 +434,8 @@ def test_borrowed_group_survives_cleanup_and_next_world_is_ordinary(monkeypatch)
     )
     try:
         borrowed = dist.new_group([0], backend="gloo")
-        session = dp_replicas.ReplicaSession(0, 1, 1, 1, device=0)
-        session.device_groups = {(0,): borrowed}
-        monkeypatch.setattr(dp_replicas, "_active_session", session)
+        session = shared_slice.EngineSession(0, 1, {(0,): borrowed})
+        shared_slice.set_engine_session(session)
         publish_build_topology(tp_size=1, pp_size=1)
         parallel_state.init_distributed_environment(
             world_size=1, rank=0, local_rank=0, backend="tpu_dist"
@@ -433,14 +444,14 @@ def test_borrowed_group_survives_cleanup_and_next_world_is_ordinary(monkeypatch)
         assert isinstance(world, ReplicaGroupCoordinator)
         parallel_state.initialize_model_parallel(backend="tpu_dist")
         parallel_state.destroy_model_parallel()
-        assert dp_replicas.get_replica_session() is session
+        assert shared_slice.get_engine_session() is session
         value = torch.tensor([7])
         dist.all_reduce(value, group=borrowed)
         assert value.item() == 7
     finally:
         parallel_state.destroy_model_parallel()
         parallel_state.destroy_distributed_environment()
-    assert dp_replicas.get_replica_session() is None
+    assert shared_slice.get_engine_session() is None
 
     dist.init_process_group(
         backend="gloo", store=dist.HashStore(), rank=0, world_size=1
@@ -495,7 +506,7 @@ def test_tp1_session_keeps_distributed_initialization_engine_local(monkeypatch):
     assert os.environ["RANK"] == "0" and os.environ["WORLD_SIZE"] == "1"
     initialize.assert_not_called()
     create_group.assert_not_called()
-    assert dp_replicas.get_replica_session() is None
+    assert shared_slice.get_engine_session() is None
 
 
 @pytest.mark.parametrize("tp_size", [1, 4])

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Share one TPU slice with an RL trainer, so weights move between them over ICI.
+"""Engine-local device groups for DP replicas and independently launched engines.
+
+The shared-slice launch path also supports an RL trainer sending weights over ICI.
 
 Enabled by SGLANG_TPU_SHARED_SLICE="<slice rank offset>,<slice size>,<store host>:<store port>".
 The trainer and this engine are two jobs of one slice: libtpu builds the slice from the slice-wide
@@ -8,6 +10,7 @@ build with job-local worlds (TORCH_TPU_JOB_DEVICE_IDS), so neither job waits on 
 programs, and a libtpu without the 0.0.49 SparseCore regression (0.0.48 works).
 """
 
+import functools
 import json
 import logging
 import math
@@ -23,7 +26,6 @@ from torch._C._distributed_c10d import PrefixStore
 
 from sglang.srt.environ import envs as core_envs
 from sglang.srt.platforms.interface import WeightUpdateReceiver
-from sglang_tpu import dp_replicas
 from sglang_tpu.envs import envs
 from sglang_tpu.patches import validate_shared_slice_topology
 
@@ -219,13 +221,15 @@ def _dtype(dtype: str | torch.dtype) -> torch.dtype:
     return dtype if isinstance(dtype, torch.dtype) else getattr(torch, dtype)
 
 
-@dataclass
-class SharedSliceSession:
-    """Engine-local session exposed to `ReplicaGroupCoordinator` for independent multi-engine slices."""
+@dataclass(frozen=True)
+class EngineSession:
+    """The slice ranks and borrowed groups visible to one serving engine."""
 
     rank_base: int
     engine_size: int
     device_groups: dict[tuple[int, ...], dist.ProcessGroup]
+    # Pipeline replicas compile each stage on its own TP mesh.
+    stage_local_mesh: bool = False
 
 
 @dataclass
@@ -233,20 +237,48 @@ class _State:
     backend: Optional[dist.ProcessGroup] = None
     store: Optional[dist.Store] = None
     slice_rank: int = -1
-    session: Optional[SharedSliceSession] = None
+    session: Optional[EngineSession] = None
 
 
 # a worker process joins the slice once, at backend init, before any weight-update group exists
 _state = _State()
 
 
-def get_slice_session() -> Optional[SharedSliceSession]:
+def get_engine_session() -> Optional[EngineSession]:
     return _state.session
 
 
-def clear_slice_session(session: Optional[SharedSliceSession] = None) -> None:
-    if session is None or _state.session is session:
+def check_no_engine_session() -> None:
+    if _state.session is not None:
+        raise RuntimeError("A TPU engine session is already active")
+
+
+def set_engine_session(session: EngineSession) -> None:
+    check_no_engine_session()
+    _state.session = session
+
+
+def clear_engine_session(session: EngineSession) -> None:
+    if _state.session is session:
         _state.session = None
+
+
+def default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
+    """Default unqualified Pallas meshes to the engine's TP group, not the slice."""
+    # Only workers may load torch_tpu, which initializes the TPU runtime.
+    import torch_tpu  # noqa: F401
+
+    original = torch.tpu.pallas.get_pallas_mesh
+
+    @functools.wraps(original)
+    def get_pallas_mesh(axis_names, mesh_shape=None, process_group=None):
+        if process_group is None and (
+            mesh_shape is None or math.prod(mesh_shape) == tp_size
+        ):
+            process_group = tp_group
+        return original(axis_names, mesh_shape, process_group)
+
+    torch.tpu.pallas.get_pallas_mesh = get_pallas_mesh
 
 
 def _validate_engine_placements(
@@ -294,6 +326,7 @@ def join(shared: SharedSlice, job: JobRank) -> None:
     to `SGLANG_TPU_ICI_SLICE_ID`. Otherwise preserves the RL-trainer `PrefixStore(BACKEND_NAME)`
     contract unchanged.
     """
+    check_no_engine_session()
     tpu_distributed = _distributed_backend()
     slice_rank = shared.rank_offset + job.rank
     # starts the runtime, which joins the slice
@@ -394,12 +427,8 @@ def join(shared: SharedSlice, job: JobRank) -> None:
 
     os.environ["TORCH_TPU_JOB_DEVICE_IDS"] = job_device_ids
     my_world = tuple(range(shared.rank_offset, shared.rank_offset + job.size))
-    dp_replicas._default_pallas_mesh_to_engine(device_groups[my_world], job.size)
-    _state.session = SharedSliceSession(
-        rank_base=shared.rank_offset,
-        engine_size=job.size,
-        device_groups=device_groups,
-    )
+    default_pallas_mesh_to_engine(device_groups[my_world], job.size)
+    set_engine_session(EngineSession(shared.rank_offset, job.size, device_groups))
     _state.store, _state.slice_rank = store, slice_rank
     os.environ["RANK"] = str(job.rank)
     os.environ["WORLD_SIZE"] = str(job.size)

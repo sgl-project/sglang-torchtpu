@@ -12,7 +12,7 @@ from parameterized import parameterized
 from sglang.srt.platforms.interface import SRTPlatform, WeightUpdateReceiver
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu import dp_replicas, shared_slice, worker_env
+from sglang_tpu import shared_slice, worker_env
 from sglang_tpu.patches import _prepare_tpu_env
 from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import TpuSRTPlatform
@@ -470,7 +470,7 @@ class TestMultiEngineSlice(CustomTestCase):
                 patch.object(shared_slice, "_state", shared_slice._State()),
                 patch.object(shared_slice, "dist") as dist,
                 patch.object(shared_slice, "PrefixStore"),
-                patch.object(dp_replicas, "_default_pallas_mesh_to_engine") as mesh,
+                patch.object(shared_slice, "default_pallas_mesh_to_engine") as mesh,
             ):
                 backend.return_value.global_device_id.return_value = 100 + rank
                 dist.TCPStore.return_value = store
@@ -498,7 +498,8 @@ class TestMultiEngineSlice(CustomTestCase):
                 self.assertEqual(
                     [tuple(c.args[0]) for c in dist.new_group.call_args_list], expected
                 )
-                session = shared_slice.get_slice_session()
+                session = shared_slice.get_engine_session()
+                self.assertFalse(session.stage_local_mesh)
                 self.assertEqual(
                     (session.rank_base, session.engine_size), (offset, size)
                 )
@@ -513,8 +514,10 @@ class TestMultiEngineSlice(CustomTestCase):
                 self.assertEqual(
                     ReplicaGroupCoordinator.get_distributed_world_size(), size
                 )
-                shared_slice.clear_slice_session(session)
-                self.assertIsNone(shared_slice.get_slice_session())
+                shared_slice.clear_engine_session(session)
+                self.assertIsNone(shared_slice.get_engine_session())
+                self.assertTrue(shared_slice.joined())
+                self.assertIs(shared_slice._state.store, store)
 
 
 class TestReceiverFactory(CustomTestCase):

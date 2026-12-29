@@ -2443,10 +2443,7 @@ class TpuSRTPlatform(SRTPlatform):
         os.environ.pop("TPU_VISIBLE_DEVICES", None)
 
     def get_group_coordinator_cls(self) -> Type[GroupCoordinator]:
-        if (
-            dp_replicas.get_replica_session() is not None
-            or shared_slice.get_slice_session() is not None
-        ):
+        if shared_slice.get_engine_session() is not None:
             return _ReplicaGroupCoordinator._load()
         return super().get_group_coordinator_cls()
 

@@ -12,21 +12,20 @@ session ranks ``k * engine_size`` to ``(k + 1) * engine_size - 1``.
 
 from __future__ import annotations
 
-import functools
 import logging
 import math
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 
 from sglang._lazy_import import LazyImport
+from sglang_tpu import shared_slice
 
 logger = logging.getLogger(__name__)
-_active_session: ReplicaSession | None = None
 # A multi-host session store listens on --dist-init-addr's port plus this, past the
 # ZMQ and handshake ports that SGLang derives from it.
 _SESSION_PORT_OFFSET = 20
@@ -41,16 +40,6 @@ _resolve_single_host_tpu_topology = LazyImport(
 compute_single_host_tpu_env = LazyImport(
     "sglang_tpu.patches", "compute_single_host_tpu_env"
 )
-
-
-def get_replica_session() -> ReplicaSession | None:
-    return _active_session
-
-
-def clear_replica_session(session: ReplicaSession) -> None:
-    global _active_session
-    if _active_session is session:
-        _active_session = None
 
 
 def prepare_host_session(
@@ -202,6 +191,8 @@ def device_group_ranks(
 
 @dataclass
 class ReplicaSession:
+    """DP launch parameters. Only the resulting EngineSession outlives startup."""
+
     dp_rank: int
     dp_size: int
     tp_size: int
@@ -210,9 +201,6 @@ class ReplicaSession:
     timeout_seconds: int = 7200
     dcp_size: int = 1
     pp_size: int = 1
-    device_groups: dict[tuple[int, ...], dist.ProcessGroup] = field(
-        init=False, default_factory=dict
-    )
 
     @property
     def engine_size(self) -> int:
@@ -221,9 +209,7 @@ class ReplicaSession:
 
     @contextmanager
     def initialize(self):
-        global _active_session
-        if _active_session is not None:
-            raise RuntimeError("A TPU replica session is already active")
+        shared_slice.check_no_engine_session()
         rank_base = self.dp_rank * self.engine_size
         # RANK is the engine-local rank, pp_rank * tp_size + tp_rank.
         engine_rank = int(os.environ["RANK"])
@@ -290,14 +276,20 @@ class ReplicaSession:
                 )
                 if rank in ranks:
                     groups[ranks] = group
-            self.device_groups = groups
-            _active_session = self
             if len(hosts) > 1:
                 stage_base = rank_base + engine_rank // self.tp_size * self.tp_size
-                _default_pallas_mesh_to_engine(
+                shared_slice.default_pallas_mesh_to_engine(
                     groups[tuple(range(stage_base, stage_base + self.tp_size))],
                     self.tp_size,
                 )
+            shared_slice.set_engine_session(
+                shared_slice.EngineSession(
+                    rank_base,
+                    self.engine_size,
+                    groups,
+                    stage_local_mesh=self.pp_size > 1,
+                )
+            )
             logger.info(
                 "TPU DP%d session rank=%d, engine groups=%s",
                 self.dp_rank,
@@ -310,27 +302,3 @@ class ReplicaSession:
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
-
-
-def _default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
-    """Build a Pallas mesh requested without a process group over the engine.
-
-    Why: kernels build meshes of their TP size with no process group, and
-    TorchTPU resolves that to the world group, here the whole session.
-    How: such a request, sized for the engine or unsized, gets the engine's TP
-    device group.
-    Remove when: those kernels pass their TP group.
-    """
-    import torch_tpu  # noqa: F401
-
-    original = torch.tpu.pallas.get_pallas_mesh
-
-    @functools.wraps(original)
-    def get_pallas_mesh(axis_names, mesh_shape=None, process_group=None):
-        if process_group is None and (
-            mesh_shape is None or math.prod(mesh_shape) == tp_size
-        ):
-            process_group = tp_group
-        return original(axis_names, mesh_shape, process_group)
-
-    torch.tpu.pallas.get_pallas_mesh = get_pallas_mesh

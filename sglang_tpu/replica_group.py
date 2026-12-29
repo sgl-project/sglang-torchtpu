@@ -8,15 +8,6 @@ import torch.distributed as dist
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang_tpu import shared_slice
-from sglang_tpu.dp_replicas import (
-    ReplicaSession,
-    clear_replica_session,
-    get_replica_session,
-)
-
-
-def _active_session():
-    return get_replica_session() or shared_slice.get_slice_session()
 
 
 @functools.cache
@@ -90,22 +81,20 @@ def _slice_subgroup_collective_op(
 class ReplicaGroupCoordinator(GroupCoordinator):
     @staticmethod
     def get_distributed_world_size() -> int:
-        session = _active_session()
+        session = shared_slice.get_engine_session()
         if session is None:
-            raise RuntimeError("No active TPU replica session")
+            raise RuntimeError("No active TPU engine session")
         return session.engine_size
 
     def __init__(self, group_ranks, *args, **kwargs):
-        session = _active_session()
+        session = shared_slice.get_engine_session()
         if session is None:
-            raise RuntimeError("No active TPU replica session")
+            raise RuntimeError("No active TPU engine session")
         if kwargs.get("rank_offset", 0) or kwargs.get("recovered_rank", False):
             raise ValueError("TPU engine replicas do not support elastic group joins")
-        self._replica_session = session
+        self._engine_session = session
         self._owns_session = kwargs.get("group_name") == "world"
-        rank_base = getattr(session, "rank_base", None)
-        if rank_base is None:
-            rank_base = session.dp_rank * session.engine_size
+        rank_base = session.rank_base
         engine_rank = dist.get_rank() - rank_base
         group_ranks = [ranks for ranks in group_ranks if engine_rank in ranks]
         if not group_ranks:
@@ -115,7 +104,7 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         self._forward_ops = {}
         # Pipeline replicas compile each stage on its own TP mesh. An engine-wide
         # collective would give the same graph a second device assignment.
-        if isinstance(session, ReplicaSession) and session.pp_size > 1:
+        if session.stage_local_mesh:
             return
         engine_size = session.engine_size
         if (
@@ -197,7 +186,7 @@ class ReplicaGroupCoordinator(GroupCoordinator):
 
     def _new_group(self, ranks, **kwargs):
         if kwargs["backend"] == "tpu_dist":
-            return self._replica_session.device_groups[tuple(ranks)]
+            return self._engine_session.device_groups[tuple(ranks)]
         if kwargs["backend"] != "gloo":
             raise ValueError(f"Unsupported TPU replica backend: {kwargs['backend']}")
         # Only members of this engine create its CPU groups, including DP0.
@@ -210,6 +199,5 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         self.device_group = None
         super().destroy()
         if self._owns_session:
-            clear_replica_session(self._replica_session)
-            shared_slice.clear_slice_session(self._replica_session)
-        self._replica_session = None
+            shared_slice.clear_engine_session(self._engine_session)
+        self._engine_session = None
