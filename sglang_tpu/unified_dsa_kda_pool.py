@@ -48,7 +48,12 @@ import torch
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.mamba_pool import TpuMambaPool
-from sglang_tpu.unified_dsa_kda_ops import gather_page_rows, scatter_page_rows
+from sglang_tpu.unified_dsa_kda_ops import (
+    gather_page_planes,
+    gather_page_rows,
+    scatter_page_planes,
+    scatter_page_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -155,30 +160,29 @@ def build_unit_layout(
     )
 
 
-# A KDA word's four bytes sit on the page row's size-4 axis (dim -2), so moving
-# state needs only byte shifts and a same-width bitcast. Viewing the uint8 row
-# as float32 instead puts a size-4 axis minor, which XLA pads into a relayout
-# many times the state's size.
+# A KDA word's four bytes sit on the page row's size-4 axis (dim -2): byte j of
+# word (a, c) is row element (a, j, c). The copy kernels move each byte plane
+# into its own dense [A, C] slab, so the shifts and the same-width bitcast run
+# on plainly tiled arrays; a size-4 minor axis would make XLA pad and relayout.
 
 
-def _words_from_page_rows(rows: torch.Tensor) -> torch.Tensor:
-    """uint8 [n, ..., 4, C] page rows -> float32 [n, ..., C]."""
-    r = rows.to(torch.int32)
-    words = (
-        r[..., 0, :] | (r[..., 1, :] << 8) | (r[..., 2, :] << 16) | (r[..., 3, :] << 24)
-    )
+def _words_from_planes(planes: torch.Tensor) -> torch.Tensor:
+    """uint8 byte planes [n, 4, A, C] -> float32 words [n, A, C]."""
+    p = planes.to(torch.int32)
+    words = p[:, 0] | (p[:, 1] << 8) | (p[:, 2] << 16) | (p[:, 3] << 24)
     return words.view(torch.float32)
 
 
-def _page_rows_from_words(words: torch.Tensor, row_shape) -> torch.Tensor:
-    """float32 [n, w] -> uint8 page rows [n, *row_shape], zero-padded."""
-    word_shape = (*row_shape[:-2], row_shape[-1])
+def _planes_from_words(words: torch.Tensor, row_shape) -> torch.Tensor:
+    """float32 [n, w] -> uint8 byte planes [n, 4, A, C] of page rows shaped
+    ``row_shape`` ([A, 4, C]), zero-padded."""
+    word_shape = (row_shape[0], row_shape[-1])
     capacity = math.prod(word_shape)
     if words.shape[-1] != capacity:
         words = torch.nn.functional.pad(words, (0, capacity - words.shape[-1]))
     w = words.reshape(words.shape[0], *word_shape).contiguous().view(torch.int32)
     planes = [((w >> (8 * j)) & 255).to(torch.uint8) for j in range(4)]
-    return torch.stack(planes, dim=-2)
+    return torch.stack(planes, dim=1)
 
 
 def _take_words(words: torch.Tensor, count: int) -> torch.Tensor:
@@ -397,9 +401,9 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
             nope, index = self._buffers(buf)
             k = len(cols)
             pages = units[:, cols[0] : cols[0] + k].reshape(-1)
-            rec = _words_from_page_rows(gather_page_rows(nope, pages))
+            rec = _words_from_planes(gather_page_planes(nope, pages))
             rec = _take_words(rec, d_k * d_v).reshape(b, k, d_k, d_v)
-            conv = _words_from_page_rows(gather_page_rows(index, pages))
+            conv = _words_from_planes(gather_page_planes(index, pages))
             conv = _take_words(conv, chunk_words).reshape(b, k, chunk_words)
             if tuple(heads) == tuple(range(n_v)):
                 whole = (conv, rec)
@@ -439,10 +443,10 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
             else:
                 rec_h = torch.cat([rec[:, h : h + 1] for h in heads], dim=1)
                 conv_h = torch.cat([conv[:, h : h + 1] for h in heads], dim=1)
-            rows = _page_rows_from_words(rec_h.reshape(b * k, -1), nope.shape[1:])
-            scatter_page_rows(nope, pages, rows)
-            rows = _page_rows_from_words(conv_h.reshape(b * k, -1), index.shape[1:])
-            scatter_page_rows(index, pages, rows)
+            planes = _planes_from_words(rec_h.reshape(b * k, -1), nope.shape[1:])
+            scatter_page_planes(nope, pages, planes)
+            planes = _planes_from_words(conv_h.reshape(b * k, -1), index.shape[1:])
+            scatter_page_planes(index, pages, planes)
 
     # -- slot copies (radix copy-on-write) --
 
@@ -791,10 +795,9 @@ def _layout_for(kvc, dsa_pool) -> DsaKdaUnitLayout:
         )
     nope = dsa_pool.nope_buffer[0]
     index = dsa_pool.index_key_buffer[0]
-    if nope.shape[-2] != 4 or index.shape[-2] != 4:
+    if nope.dim() != 4 or index.dim() != 4 or nope.shape[2] != 4 or index.shape[2] != 4:
         raise ValueError(
-            f"KDA state words need a size-4 byte axis at dim -2 of the DSA page "
-            f"rows; got NoPE {tuple(nope.shape[1:])}, index {tuple(index.shape[1:])}"
+            f"KDA state words need DSA page rows shaped [A, 4, C]; got NoPE {tuple(nope.shape[1:])}, index {tuple(index.shape[1:])}"
         )
     return build_unit_layout(
         num_dsa_buffers=len(dsa_pool.nope_buffer),
