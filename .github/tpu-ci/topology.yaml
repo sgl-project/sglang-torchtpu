@@ -16,3 +16,6 @@ priority: nightly
 shapes:
   2x2x1: { hosts: 1, min_hosts: { pr-gate: 8 } }
   2x2x2: { hosts: 2 }
+  2x2x4: { hosts: 4 }
+  2x4x4: { hosts: 8 }
+  4x4x4: { hosts: 16 }
