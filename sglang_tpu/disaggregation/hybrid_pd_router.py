@@ -392,11 +392,10 @@ class AdaptiveHybridPDRouter:
         return min(
             (self.decodes[u] for u in self._decode_order),
             key=lambda d: (
-                d.active_decode_reqs,
+                d.active_decode_reqs + d.waiting_pd_reqs,
+                d.assigned_sessions,
                 d.inflight_local_prefills,
                 d.inflight_local_prefill_tokens,
-                d.waiting_pd_reqs,
-                d.assigned_sessions,
             ),
         )
 
