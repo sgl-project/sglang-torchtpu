@@ -18,6 +18,7 @@ class PauseState:
 
     def __init__(self) -> None:
         self._paused = False
+        self._quarantined = False
         # Received inputs not yet dispatched, in order: a held pause and all after it.
         self._held_inputs: List = []
         # Closed pause windows a later prefill step may still overlap; not busy time.
@@ -53,6 +54,11 @@ class PauseState:
     def pause(self) -> None:
         self._paused = True
 
+    def quarantine(self) -> None:
+        """A partially updated model cannot serve again before worker replacement."""
+        self._quarantined = True
+        self.pause()
+
     def start_window(self) -> None:
         """Start the pause window, unless one is open: an in-place pause starts it
         at once, a retract once the in-flight result has drained."""
@@ -60,6 +66,8 @@ class PauseState:
             self._window_start = time.monotonic()
 
     def resume(self) -> None:
+        if self._quarantined:
+            return
         self._paused = False
         if self._window_start is not None:
             self._windows.append((self._window_start, time.monotonic()))
