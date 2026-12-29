@@ -30,6 +30,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 class _FakeAllocator:
     state = None  # no recurrent state
     storage = None  # static pools
+    index_dtype = torch.int64
 
     def __init__(self, base=1000, page_size=1):
         self.base = base
@@ -268,6 +269,134 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
         last_batch = SimpleNamespace(reqs=[aborted, second, first])
         self.assertEqual(manager.staged_reqs(last_batch), [second, first])
         self.assertEqual(manager.staged_reqs(None), [])
+
+    def test_host_resident_pool_mixed_reuse_and_empty_prefix_align_devices(self):
+        from sglang.srt.mem_cache.allocation import _alloc_extend_loc_with_kv_reuse
+
+        class _DeviceInt32PagedAllocator(_FakeAllocator):
+            index_dtype = torch.int32
+
+            def __init__(self):
+                super().__init__(base=500, page_size=4)
+                self.last_loc_devices = []
+
+            def alloc_extend(
+                self,
+                prefix_lens,
+                prefix_lens_cpu,
+                seq_lens,
+                seq_lens_cpu,
+                last_loc,
+                extend_num_tokens,
+                **kwargs,
+            ):
+                self.last_loc_devices.append(last_loc.device.type)
+                return torch.empty(extend_num_tokens, dtype=torch.int32, device="meta")
+
+        allocator = _DeviceInt32PagedAllocator()
+        reused = _make_req(
+            "reuse", [10, 11, 12, 13], self.block_size, req_pool_idx=1, reuse=True
+        )
+        fresh_empty_prefix = _make_req("fresh-empty", [], self.block_size)
+        _seed_retained_block(self.pool, reused, [100, 101, 102, 103])
+        batch = _make_batch(self.pool, allocator, [reused, fresh_empty_prefix], [4, 4])
+        batch.device = "meta"
+
+        out, out_host = _alloc_extend_loc_with_kv_reuse(
+            batch=batch,
+            reuse_kv=[True, False],
+            prefix_tensors=[reused.tree_prefix, fresh_empty_prefix.tree_prefix],
+            req_pool_indices_cpu=torch.tensor([1, 2], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([4, 0], dtype=torch.int64),
+            extend_lens_cpu=torch.tensor([4, 4], dtype=torch.int64),
+            req_pool_indices_device=torch.tensor([1, 2], dtype=torch.int64),
+            alloc_page_size=4,
+        )
+        self.assertEqual(allocator.last_loc_devices, ["cpu"])
+        self.assertEqual(out.device.type, "meta")
+        self.assertEqual(out.dtype, torch.int32)
+        self.assertEqual(tuple(out.shape), (8,))
+        # A CPU (not host-resident) pool: the writer gets the slots themselves.
+        self.assertIsNone(out_host)
+
+        batch_all_reused = _make_batch(self.pool, allocator, [reused], [4])
+        batch_all_reused.device = "meta"
+        all_reused_out, all_reused_host = _alloc_extend_loc_with_kv_reuse(
+            batch=batch_all_reused,
+            reuse_kv=[True],
+            prefix_tensors=[reused.tree_prefix],
+            req_pool_indices_cpu=torch.tensor([1], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            extend_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            req_pool_indices_device=torch.tensor([1], dtype=torch.int64),
+            alloc_page_size=4,
+        )
+        self.assertEqual(all_reused_out.device.type, "meta")
+        self.assertEqual(all_reused_out.dtype, torch.int32)
+        self.assertEqual(tuple(all_reused_out.shape), (4,))
+        # The req_to_token write takes the host rows, never the device copy.
+        self.assertEqual(all_reused_host.device.type, "cpu")
+        self.assertEqual(all_reused_host.tolist(), [100, 101, 102, 103])
+
+        # Host-staged inputs keep the all-reuse slots on the host.
+        batch_all_reused.input_tensor_device = "cpu"
+        staged_out, staged_host = _alloc_extend_loc_with_kv_reuse(
+            batch=batch_all_reused,
+            reuse_kv=[True],
+            prefix_tensors=[reused.tree_prefix],
+            req_pool_indices_cpu=torch.tensor([1], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            extend_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            req_pool_indices_device=torch.tensor([1], dtype=torch.int64),
+            alloc_page_size=4,
+        )
+        self.assertEqual(staged_out.device.type, "cpu")
+        self.assertEqual(staged_out.dtype, torch.int32)
+        self.assertEqual(staged_out.tolist(), [100, 101, 102, 103])
+        self.assertEqual(staged_host.tolist(), [100, 101, 102, 103])
+
+    def test_all_reuse_slots_take_the_swa_full_allocator_dtype(self):
+        from sglang.srt.mem_cache.allocation import _alloc_extend_loc_with_kv_reuse
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+
+        swa = SWATokenToKVPoolAllocator(
+            size=64,
+            size_swa=32,
+            page_size=1,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=Mock(
+                spec=BaseSWAKVPool,
+                full_kv_pool=None,
+                swa_kv_pool=None,
+                swa_req_ring_size=None,
+            ),
+            need_sort=False,
+        )
+        self.assertEqual(swa.index_dtype, torch.int64)
+        # SWA reports its full-attention allocator's index dtype, such as the
+        # TPU paged allocator's int32, not the int64 base default.
+        swa.full_attn_allocator = SimpleNamespace(index_dtype=torch.int32)
+        self.assertEqual(swa.index_dtype, torch.int32)
+
+        reused = _make_req(
+            "reuse", [10, 11, 12, 13], self.block_size, req_pool_idx=1, reuse=True
+        )
+        _seed_retained_block(self.pool, reused, [100, 101, 102, 103])
+        batch = _make_batch(self.pool, swa, [reused], [4])
+        out, _ = _alloc_extend_loc_with_kv_reuse(
+            batch=batch,
+            reuse_kv=[True],
+            prefix_tensors=[reused.tree_prefix],
+            req_pool_indices_cpu=torch.tensor([1], dtype=torch.int64),
+            prefix_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            extend_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            req_pool_indices_device=torch.tensor([1], dtype=torch.int64),
+            alloc_page_size=4,
+        )
+        self.assertEqual(out.dtype, torch.int32)
+        self.assertEqual(out.tolist(), [100, 101, 102, 103])
 
 
 class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
