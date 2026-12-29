@@ -9,6 +9,10 @@ from unittest.mock import patch
 import torch
 from parameterized import parameterized
 
+from sglang.srt.managers.cache_controller import HiCacheController
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+    HybridCacheController,
+)
 from sglang.srt.platforms.interface import SRTPlatform, WeightUpdateReceiver
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -128,9 +132,38 @@ class TestSharedSliceReceiver(CustomTestCase):
             receiver.receive(["a"], ["float32"], [[4]], device="cpu")
 
 
+def _validate_launch(
+    pp,
+    tp,
+    *,
+    nnodes=1,
+    node_rank=0,
+    storage=None,
+    ray=False,
+    encoder=False,
+    mm_cache=False,
+):
+    shared_slice.validate_multi_engine_launch(
+        SimpleNamespace(
+            pp_size=pp,
+            tp_size=tp,
+            nnodes=nnodes,
+            node_rank=node_rank,
+            hicache_storage_backend=storage,
+            use_ray=ray,
+            encoder_only=encoder,
+            enable_mm_global_cache=mm_cache,
+        )
+    )
+
+
 class TestSliceEnvironment(CustomTestCase):
     @parameterized.expand(
-        [("SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST",), ("VERIFY_SPMD_SAFE",)]
+        [
+            ("SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST",),
+            ("VERIFY_SPMD_SAFE",),
+            ("SGLANG_ENABLE_RANK_CONSENSUS_CHECKER",),
+        ]
     )
     def test_reject_world_groups_before_shared_startup(self, flag):
         with patch.dict(
@@ -148,13 +181,75 @@ class TestSliceEnvironment(CustomTestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, flag):
-                shared_slice.validate_multi_engine_launch(1, 2)
+                _validate_launch(1, 2)
             with self.assertRaisesRegex(ValueError, flag):
                 shared_slice.enter_slice_env(shared_slice.spec())
             self.assertEqual(os.environ["RANK"], "0")
             os.environ["SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE"] = "0"
-            shared_slice.validate_multi_engine_launch(1, 2)
+            _validate_launch(1, 2)
             shared_slice.enter_slice_env(shared_slice.spec())
+
+    def test_rejects_engine_local_ray_endpoints_and_world_wide_encoder_cache(self):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "0,8,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
+                    f"h:{8000 + i}" for i in range(8)
+                ),
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "use-ray"):
+                _validate_launch(1, 4, ray=True)
+            with self.assertRaisesRegex(ValueError, "enable-mm-global-cache"):
+                _validate_launch(1, 4, encoder=True, mm_cache=True)
+            _validate_launch(1, 1, encoder=True, mm_cache=True)
+            _validate_launch(1, 4, encoder=True)
+
+    def test_hicache_storage_rejected_at_startup_and_runtime(self):
+        platform = TpuSRTPlatform()
+        controllers = [
+            (
+                platform.get_hicache_controller_cls(backend, default=HiCacheController),
+                HiCacheController,
+            )
+            for backend in ("torch_tpu", "tpu-sync")
+        ] + [
+            (
+                platform.get_hybrid_cache_controller_cls("tpu-sync"),
+                HybridCacheController,
+            )
+        ]
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "0,8,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
+                    f"h:{8000 + i}" for i in range(8)
+                ),
+            },
+            clear=True,
+        ):
+            _validate_launch(1, 4)
+            with self.assertRaisesRegex(ValueError, "hicache-storage-backend"):
+                _validate_launch(1, 4, storage="file")
+            for cls, base in controllers:
+                with (
+                    self.subTest(controller=cls),
+                    patch.object(base, "attach_storage_backend") as attach,
+                ):
+                    controller = object.__new__(cls)
+                    with self.assertRaisesRegex(ValueError, "HiCache storage"):
+                        controller.attach_storage_backend(storage_backend="file")
+                    attach.assert_not_called()
+                    with patch.dict(
+                        os.environ, {"SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "0"}
+                    ):
+                        controller.attach_storage_backend(storage_backend="file")
+                    attach.assert_called_once_with(storage_backend="file")
 
     def test_spec_parses_the_env_var(self):
         with patch.dict(os.environ, {shared_slice.ENV_VAR: "4,8,10.0.0.1:29600"}):
@@ -293,7 +388,7 @@ class TestMultiEngineSlice(CustomTestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "TORCH_TPU_DEVICES_PER_HOST"):
-                shared_slice.validate_multi_engine_launch(1, 2)
+                _validate_launch(1, 2)
             with self.assertRaisesRegex(ValueError, "TORCH_TPU_DEVICES_PER_HOST"):
                 shared_slice.enter_slice_env(shared_slice.spec())
 
@@ -324,7 +419,7 @@ class TestMultiEngineSlice(CustomTestCase):
                     return_value=cfg,
                 ),
             ):
-                shared_slice.validate_multi_engine_launch(cfg.pp_size, cfg.tp_size)
+                _validate_launch(cfg.pp_size, cfg.tp_size)
                 _prepare_tpu_env(size)
                 for rank in range(size):
                     worker_env.monkey_patch_torch_tpu_env(cfg, rank)
@@ -357,7 +452,8 @@ class TestMultiEngineSlice(CustomTestCase):
             },
             clear=True,
         ):
-            shared_slice.validate_multi_engine_launch(1, 4)
+            os.environ["TPU_WORKER_ID"] = "1"
+            _validate_launch(1, 4)
             _prepare_tpu_env(4)
             self.assertEqual(os.environ["TORCH_TPU_TOPOLOGY"], "2,2,2,2")
             shared_slice.enter_slice_env(shared_slice.spec())
@@ -391,7 +487,7 @@ class TestMultiEngineSlice(CustomTestCase):
             },
         ):
             with self.assertRaisesRegex(ValueError, "TOPOLOGY"):
-                shared_slice.validate_multi_engine_launch(1, 4)
+                _validate_launch(1, 4)
 
     def test_missing_rendezvous_and_unbuffered_pipeline_are_rejected(self):
         with patch.dict(
@@ -406,16 +502,17 @@ class TestMultiEngineSlice(CustomTestCase):
             clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "SLICEBUILDER_ADDRESSES"):
-                shared_slice.validate_multi_engine_launch(1, 2)
+                _validate_launch(1, 2)
             with self.assertRaisesRegex(ValueError, "BUFFERED_HANDOFF"):
-                shared_slice.validate_multi_engine_launch(2, 1)
+                _validate_launch(2, 1)
             os.environ["SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"] = "1"
             with self.assertRaisesRegex(ValueError, "TP1"):
-                shared_slice.validate_multi_engine_launch(2, 2)
+                _validate_launch(2, 2)
             os.environ["TPU_WORKER_HOSTNAMES"] = "host0,host1"
             os.environ["TORCH_TPU_DEVICES_PER_HOST"] = "2"
             os.environ["TORCH_TPU_TOPOLOGY"] = "2,1,1,2"
-            shared_slice.validate_multi_engine_launch(2, 1)
+            os.environ["TPU_WORKER_ID"] = "1"
+            _validate_launch(2, 1)
 
     def test_in_place_logits_gather_uses_engine_mesh(self):
         group = object.__new__(ReplicaGroupCoordinator)

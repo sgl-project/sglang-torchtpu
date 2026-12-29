@@ -72,6 +72,20 @@ def _check_world_groups() -> None:
             "Disable SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST for "
             "multi-engine shared slices"
         )
+    # The checker discovers its Gloo groups with a default-world gather.
+    if core_envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER.get():
+        raise ValueError(
+            "Disable SGLANG_ENABLE_RANK_CONSENSUS_CHECKER for multi-engine shared slices"
+        )
+
+
+class SharedSliceStorageGuard:
+    """HiCache storage creates world-wide sync groups, even on runtime attach."""
+
+    def attach_storage_backend(self, *args, **kwargs):
+        if envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+            raise ValueError("HiCache storage cannot span independent TPU engines")
+        return super().attach_storage_backend(*args, **kwargs)
 
 
 def _host_width(shared: SharedSlice) -> int:
@@ -86,7 +100,7 @@ def _host_width(shared: SharedSlice) -> int:
     return shared.size
 
 
-def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
+def validate_multi_engine_launch(cfg) -> None:
     """Check the shared rendezvous before parents can pick engine-local ports."""
     if not envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
         return
@@ -94,6 +108,19 @@ def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
     if shared is None:
         raise ValueError(f"Multi-engine serving requires {ENV_VAR}")
     _check_world_groups()
+    # Ray builds fresh engine-local endpoints instead of inheriting the slice's.
+    if cfg.use_ray:
+        raise ValueError("Disable --use-ray for multi-engine shared slices")
+    # The encoder creates a cache sync group via a default-world gather.
+    if cfg.encoder_only and cfg.tp_size > 1 and cfg.enable_mm_global_cache:
+        raise ValueError(
+            "Disable --enable-mm-global-cache for shared-slice TP encoders"
+        )
+    if cfg.hicache_storage_backend is not None:
+        raise ValueError(
+            "Disable --hicache-storage-backend for multi-engine shared slices"
+        )
+    pp_size, tp_size = cfg.pp_size, cfg.tp_size
     # The lockstep wave passes slice ranks to an engine-sized permutation.
     if pp_size > 1 and not envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         raise ValueError(

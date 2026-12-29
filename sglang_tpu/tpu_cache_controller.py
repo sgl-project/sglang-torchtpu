@@ -17,9 +17,10 @@ from sglang.srt.managers.cache_controller import (
     HiCacheController,
 )
 from sglang_tpu.kv_copy_worker import TpuKvCopyWorker
+from sglang_tpu.shared_slice import SharedSliceStorageGuard
 
 
-class TpuHiCacheController(HiCacheController):
+class TpuHiCacheController(SharedSliceStorageGuard, HiCacheController):
     """torch_tpu data plane for HiCache.
 
     Swaps the device-stream machinery for a batch-granular BatchDoneCounter and

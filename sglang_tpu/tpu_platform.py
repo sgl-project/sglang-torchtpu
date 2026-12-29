@@ -1641,7 +1641,7 @@ class TpuSRTPlatform(SRTPlatform):
                 "--enable-page-major-kv-layout is a CUDA-only layout flag and is "
                 "not supported on TPU."
             )
-        shared_slice.validate_multi_engine_launch(cfg.pp_size, cfg.tp_size)
+        shared_slice.validate_multi_engine_launch(cfg)
         if cfg.pp_size > 1:
             _validate_pipeline_parallel_args(server_args)
         _resolve_tpu_disagg_transfer_backend(server_args)
