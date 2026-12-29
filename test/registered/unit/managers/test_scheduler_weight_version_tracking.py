@@ -21,6 +21,7 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
@@ -328,6 +329,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             flush_cache=lambda **kwargs: True,
             is_fully_idle=lambda **kwargs: True,
             scheduler=SimpleNamespace(
+                pause_state=PauseState(),
                 record_weight_version_change=lambda new_version: self.recorded.append(
                     new_version
                 ),
@@ -581,6 +583,118 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.addCleanup(platform.stop)
         return manager
 
+    def _stateful_install(self):
+        invalidate = Mock()
+
+        def install(*, context, payload):
+            context.register_invalidator(invalidate)
+            return [("w", object())]
+
+        target = _runner()
+        manager = self._manager_serving({"stateful": install}, target=target)
+        return manager, target.weight_updater, invalidate
+
+    def _assert_quarantined(self, manager, invalidate):
+        invalidate.assert_called_once_with()
+        manager.scheduler.pause_state.resume()
+        self.assertFalse(manager.scheduler.pause_state.may_launch())
+        self.assertFalse(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertFalse(
+            manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="stateful")
+            ).success
+        )
+
+    def test_final_loader_exception_quarantines_engine(self):
+        manager, updater, invalidate = self._stateful_install()
+        updater.load_weights_from_distributed.side_effect = RuntimeError("final copy")
+        result = manager.plugin_weight_update(
+            PluginWeightUpdateReqInput(handler="stateful")
+        )
+        self.assertFalse(result.success)
+        self.assertIn("final copy", result.message)
+        self._assert_quarantined(manager, invalidate)
+        updater.end_weight_update.assert_not_called()
+
+    def test_postprocessing_exception_quarantines_engine(self):
+        manager, updater, invalidate = self._stateful_install()
+        self.assertTrue(
+            manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="stateful")
+            ).success
+        )
+        updater.end_weight_update.side_effect = RuntimeError("postprocessing")
+        result = manager.end_weight_update(EndWeightUpdateReqInput())
+        self.assertFalse(result.success)
+        self.assertIn("postprocessing", result.message)
+        self._assert_quarantined(manager, invalidate)
+
+    def test_peer_postprocessing_failure_blocks_local_resume(self):
+        manager, updater, invalidate = self._stateful_install()
+        self.assertTrue(
+            manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="stateful")
+            ).success
+        )
+        with (
+            get_parallel().override(tp_rank=0, tp_size=2),
+            patch("torch.distributed.all_gather_object") as gather,
+        ):
+            gather.side_effect = lambda outputs, obj, group: outputs.__setitem__(
+                slice(None), [obj, (0, "TP rank 1: postprocessing failed", 1)]
+            )
+            result = manager.end_weight_update(EndWeightUpdateReqInput())
+        self.assertFalse(result.success)
+        self.assertIn("TP rank 1", result.message)
+        updater.end_weight_update.assert_called_once_with(run_post_load=False)
+        self._assert_quarantined(manager, invalidate)
+
+    def test_peer_only_registration_quarantines_local_rank(self):
+        manager = self._manager_serving({"plain": lambda **kwargs: []})
+        with (
+            get_parallel().override(tp_rank=0, tp_size=2),
+            patch("torch.distributed.all_gather_object") as gather,
+        ):
+            gather.side_effect = lambda outputs, obj, group: outputs.__setitem__(
+                slice(None), [obj, (0, None, 1)]
+            )
+            result = manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="plain")
+            )
+        self.assertFalse(result.success)
+        self.assertIn("disagree", result.message)
+        manager.scheduler.pause_state.resume()
+        self.assertFalse(manager.scheduler.pause_state.may_launch())
+        self.assertFalse(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+
+    def test_cleanup_failure_does_not_skip_another_transport(self):
+        first = Mock(side_effect=RuntimeError("cleanup failed"))
+        second = Mock()
+
+        def install(*, context, payload):
+            context.register_invalidator(first)
+            context.register_invalidator(second)
+            raise RuntimeError("install failed")
+
+        manager = self._manager_serving({"stateful": install})
+        result = manager.plugin_weight_update(
+            PluginWeightUpdateReqInput(handler="stateful")
+        )
+        self.assertFalse(result.success)
+        first.assert_called_once_with()
+        self._assert_quarantined(manager, second)
+
+    def test_stateful_success_releases_session(self):
+        manager, _, invalidate = self._stateful_install()
+        self.assertTrue(
+            manager.plugin_weight_update(
+                PluginWeightUpdateReqInput(handler="stateful")
+            ).success
+        )
+        self.assertTrue(manager.end_weight_update(EndWeightUpdateReqInput()).success)
+        self.assertIsNone(manager._session)
+        invalidate.assert_not_called()
+
     def test_received_tensors_load_into_every_selected_runner(self):
         """Like update_weights_from_distributed: the transport receives, the core loads target and draft."""
         weights = [("w", object())]
@@ -641,7 +755,7 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
 
     def test_rank_0_reports_another_ranks_failure_from_the_gather(self):
         """Only rank 0 replies: a failure gathered from rank 1 fails the request after rank 0 loaded."""
-        gathered = [(1, None), (0, "TP rank 1: no receive buffers")]
+        gathered = [(1, None, 0), (0, "TP rank 1: no receive buffers", 0)]
         target = _runner()
         manager = self._manager_serving(
             {"ici": lambda *, context, payload: [("w", object())]}, target=target

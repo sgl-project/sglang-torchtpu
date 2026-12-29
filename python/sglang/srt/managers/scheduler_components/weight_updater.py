@@ -111,12 +111,16 @@ class PluginWeightUpdateContext(msgspec.Struct, frozen=True):
     tp_size: int
     # per-rank storage kept across calls (e.g. registered receive buffers)
     state: Dict[str, Any]
+    # Stateful transports opt in on every rank before the first model write.
+    register_invalidator: Callable[[Callable[[], None]], None] | None = None
 
 
 class _WeightUpdateSession(msgspec.Struct, frozen=True):
     # recorded at begin so end finalizes the same runners
     selector: str
     loaded_weights: bool = False
+    invalidators: tuple[Callable[[], None], ...] = ()
+    quarantined: bool = False
 
 
 @dataclass(kw_only=True, slots=True)
@@ -422,6 +426,23 @@ class SchedulerWeightUpdaterManager:
         torch.distributed.barrier(group=self.tp_cpu_group)
         return BeginWeightUpdateReqOutput(success=True, message="Success")
 
+    def _register_invalidator(self, invalidate: Callable[[], None]) -> None:
+        self._session = msgspec.structs.replace(
+            self._session, invalidators=(*self._session.invalidators, invalidate)
+        )
+
+    def _quarantine_update(self) -> None:
+        # Keep the session open so a fresh begin cannot reuse mixed parameters.
+        self._session = msgspec.structs.replace(self._session, quarantined=True)
+        self.scheduler.pause_state.quarantine()
+        for invalidate in self._session.invalidators:
+            try:
+                invalidate()
+            except Exception:
+                logger.exception(
+                    "Transport invalidation failed on a quarantined engine"
+                )
+
     def end_weight_update(self, recv_req: EndWeightUpdateReqInput):
         """Finalize the runners begin opened; post_load_weights only if no load ran (P2P/RDMA)."""
         if self._session is None:
@@ -429,12 +450,29 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="no weight-update session is open; call begin_weight_update() first",
             )
+        if self._session.quarantined:
+            return EndWeightUpdateReqOutput(
+                success=False, message="Replace quarantined engine"
+            )
         run_post_load = not self._session.loaded_weights
-        self.scheduler.wait_for_launched_forward()
-        for _, runner in self._select_runners(self._session.selector):
-            runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+        error = None
+        try:
+            self.scheduler.wait_for_launched_forward()
+            for _, runner in self._select_runners(self._session.selector):
+                runner.weight_updater.end_weight_update(run_post_load=run_post_load)
+        except Exception as exc:
+            if not self._session.invalidators:
+                raise
+            logger.exception("Weight postprocessing failed")
+            error = f"TP rank {get_parallel().tp_rank}: {exc}"
+        if self._session.invalidators:
+            # Even ranks that finished postprocessing must wait for every peer.
+            success, message, _ = self._agree_across_tp_ranks(error=error, count=0)
+            if not success:
+                return EndWeightUpdateReqOutput(success=False, message=message)
+        else:
+            torch.distributed.barrier(group=self.tp_cpu_group)
         self._session = None
-        torch.distributed.barrier(group=self.tp_cpu_group)
         return EndWeightUpdateReqOutput(success=True, message="Success")
 
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
@@ -444,6 +482,10 @@ class SchedulerWeightUpdaterManager:
                 success=False,
                 message="plugin_weight_update must run between "
                 "begin_weight_update() and end_weight_update()",
+            )
+        if self._session.quarantined:
+            return PluginWeightUpdateReqOutput(
+                success=False, message="Replace quarantined engine"
             )
         handler = current_platform.get_weight_update_handlers().get(recv_req.handler)
         if handler is None:
@@ -463,6 +505,7 @@ class SchedulerWeightUpdaterManager:
             tp_rank=get_parallel().tp_rank,
             tp_size=get_parallel().tp_size,
             state=self._plugin_state,
+            register_invalidator=self._register_invalidator,
         )
         with self._observe_weight_load("plugin"):
             self.scheduler.wait_for_launched_forward()
@@ -473,11 +516,15 @@ class SchedulerWeightUpdaterManager:
                 logger.exception("weight transport failed on this TP rank")
                 weights, error = [], f"TP rank {context.tp_rank}: {e}"
             if error is None and weights:
-                loaded, message = self._load_into_selected_runners(
-                    weights, recv_req.selector
-                )
-                if not loaded:
-                    error = f"TP rank {context.tp_rank}: {message}"
+                try:
+                    loaded, message = self._load_into_selected_runners(
+                        weights, recv_req.selector
+                    )
+                    if not loaded:
+                        error = f"TP rank {context.tp_rank}: {message}"
+                except Exception as exc:
+                    logger.exception("Final weight load failed")
+                    error = f"TP rank {context.tp_rank}: {exc}"
             # only TP rank 0 replies, so its reply must carry every rank's outcome
             success, message, counts = self._agree_across_tp_ranks(
                 error=error, count=len(weights)
@@ -492,8 +539,10 @@ class SchedulerWeightUpdaterManager:
                     recv_req, success, message
                 )
             else:
-                # each rank loads before the gather, so the ranks that did not fail already have
-                message += "; the other TP ranks have loaded the bucket, redo it or retire the engine"
+                if self._session.quarantined:
+                    message += "; replace quarantined engine"
+                else:
+                    message += "; the other TP ranks have loaded the bucket, redo it or retire the engine"
             return PluginWeightUpdateReqOutput(
                 success=success,
                 message=message,
@@ -504,16 +553,20 @@ class SchedulerWeightUpdaterManager:
         self, *, error: Optional[str], count: int
     ) -> Tuple[bool, str, List[int]]:
         """Every rank reaches this gather, so one rank's failure fails all of them."""
-        outcomes: List[Tuple[int, Optional[str]]] = [(0, None)] * get_parallel().tp_size
-        torch.distributed.all_gather_object(
-            outcomes, (count, error), group=self.tp_cpu_group
-        )
-        errors = [error for _, error in outcomes if error is not None]
-        return (
-            not errors,
-            " | ".join(errors) or "Success",
-            [count for count, _ in outcomes],
-        )
+        # Every rank must choose the same end-of-session collective, even if
+        # one plugin failed before it could register its cleanup callback.
+        outcomes: list[tuple[int, str | None, int]] = [
+            (0, None, 0)
+        ] * get_parallel().tp_size
+        local = (count, error, len(self._session.invalidators))
+        torch.distributed.all_gather_object(outcomes, local, group=self.tp_cpu_group)
+        errors = [err for _, err, _ in outcomes if err is not None]
+        registrations = {n for _, _, n in outcomes}
+        if len(registrations) > 1:
+            errors.append("TP ranks disagree on weight-update invalidators")
+        if errors and any(registrations):
+            self._quarantine_update()
+        return not errors, " | ".join(errors) or "Success", [n for n, _, _ in outcomes]
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         scheduler = self.scheduler
