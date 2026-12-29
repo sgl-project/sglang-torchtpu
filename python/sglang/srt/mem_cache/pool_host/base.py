@@ -86,6 +86,42 @@ def prepare_page_unified_write_back_staging(
 _host_memory_budget: ContextVar[Optional[tuple[int, int]]] = ContextVar(
     "hicache_host_memory_budget", default=None
 )
+_host_memory_allocating_ranks: ContextVar[Optional[int]] = ContextVar(
+    "hicache_host_memory_allocating_ranks", default=None
+)
+
+
+def _validate_allocating_ranks(num_allocating_ranks: int) -> int:
+    if (
+        isinstance(num_allocating_ranks, bool)
+        or not isinstance(num_allocating_ranks, int)
+        or num_allocating_ranks < 1
+    ):
+        raise ValueError(
+            "num_allocating_ranks must be a positive integer, "
+            f"got {num_allocating_ranks!r}."
+        )
+    return num_allocating_ranks
+
+
+@contextmanager
+def host_memory_allocating_ranks_scope(num_allocating_ranks: int):
+    """Override how many local ranks allocate the HiCache pool(s) built inside.
+
+    By default, preflight assumes all ``ranks_per_host()`` local ranks build
+    matching host pools and caps each pool at ``1 / L`` of remaining host RAM.
+    When only ``k < L`` local ranks allocate a pool (for example, a draft
+    sidecar owned only by the last pipeline stage), preflight scales this
+    rank's remaining per-rank share by ``L / k`` and debits the amortized
+    ``ceil(bytes * k / L)`` share from the enclosing budget scope.
+    """
+    token = _host_memory_allocating_ranks.set(
+        _validate_allocating_ranks(num_allocating_ranks)
+    )
+    try:
+        yield
+    finally:
+        _host_memory_allocating_ranks.reset(token)
 
 
 def uses_shared_host_layout(host_pool: object) -> TypeGuard[HostKVCache]:
@@ -138,6 +174,41 @@ def ranks_per_host() -> int:
     if launch_world_size == 1:
         return 1
     return max(launch_world_size // get_parallel().nnodes, 1)
+
+
+def pp_stage_ranks_per_host() -> int:
+    """Return how many local ranks on this host belong to a single PP stage.
+
+    Avoids a collective for the same reason as ``ranks_per_host()``. When
+    ``pp_size <= 1`` or parallel widths are unavailable, falls back to
+    ``ranks_per_host()``.
+    """
+    local_ranks = ranks_per_host()
+    if local_ranks <= 1:
+        return local_ranks
+    try:
+        parallel = get_parallel()
+        pp_size = parallel.pp_size
+        launch_world_size = parallel.launch_world_size
+    except (RuntimeError, ValueError):
+        return local_ranks
+    if pp_size <= 1:
+        return local_ranks
+    stage_ranks = (launch_world_size + pp_size - 1) // pp_size
+    return max(1, min(local_ranks, stage_ranks))
+
+
+def _resolve_allocating_ranks(
+    num_allocating_ranks: Optional[int], local_ranks: int
+) -> int:
+    requested = (
+        _host_memory_allocating_ranks.get()
+        if num_allocating_ranks is None
+        else num_allocating_ranks
+    )
+    if requested is None:
+        return local_ranks
+    return min(_validate_allocating_ranks(requested), local_ranks)
 
 
 def _hugetlb_supported(
@@ -202,6 +273,7 @@ def host_memory_budget_plain_hugetlb(
     auto_size: bool = False,
     free_hugetlb_bytes: Optional[int] = None,
     page_size_and_mode: Optional[tuple[int, str]] = None,
+    num_allocating_ranks: Optional[int] = None,
 ) -> tuple[int, int]:
     """The (plain RAM, hugetlb pool) bytes this rank may claim for HiCache.
 
@@ -213,6 +285,9 @@ def host_memory_budget_plain_hugetlb(
     The pool is credited only when ``allocator`` (an instance, or its class
     before the pools are built) maps MAP_HUGETLB for ``device``; the reserve
     stays on plain RAM.
+    When ``num_allocating_ranks`` (or ``host_memory_allocating_ranks_scope``)
+    specifies ``k < ranks_per_host()``, host availability is divided by ``k``
+    instead of all local ranks.
     """
     plain = (
         available_host_memory_bytes(allow_cgroup_fallback=not auto_size)
@@ -228,7 +303,7 @@ def host_memory_budget_plain_hugetlb(
             if free_hugetlb_bytes is None
             else free_hugetlb_bytes
         )
-    ranks = ranks_per_host()
+    ranks = _resolve_allocating_ranks(num_allocating_ranks, ranks_per_host())
     return plain // ranks, pool // ranks
 
 
@@ -271,6 +346,7 @@ def host_memory_preflight(
     *,
     auto_size: bool = False,
     book: bool = True,
+    num_allocating_ranks: Optional[int] = None,
 ) -> HostMemoryPreflight:
     """Charge mapping_lengths against this rank's HiCache host-memory budget.
 
@@ -285,18 +361,31 @@ def host_memory_preflight(
     ``book=False`` only inspects the scope budget without charging it, for
     aggregate stack-level checks whose constituent pools bill themselves at
     construction.
+
+    ``num_allocating_ranks`` (or ``host_memory_allocating_ranks_scope``)
+    declares how many local ranks allocate this pool (defaulting to
+    ``ranks_per_host()``). Inside a budget scope, a ``k``-rank allocation
+    checks against ``(remaining_per_rank * L) // k`` and debits its amortized
+    ``ceil(bytes * k / L)`` share so total host bookings stay within budget.
     """
+    local_ranks = ranks_per_host()
+    alloc_ranks = _resolve_allocating_ranks(num_allocating_ranks, local_ranks)
     available = _host_memory_budget.get()
     if available is not None:
         plain_rem, pool_rem = available
+        if alloc_ranks == local_ranks:
+            avail_plain, avail_pool = plain_rem, pool_rem
+        else:
+            avail_plain = (plain_rem * local_ranks) // alloc_ranks
+            avail_pool = (pool_rem * local_ranks) // alloc_ranks
         page_size_and_mode = _hugetlb_page_size_and_mode(allocator, device)
         plain_part, pool_part = _host_memory_allocation_bytes(
             mapping_lengths,
-            hugetlb_bookable_bytes=pool_rem,
+            hugetlb_bookable_bytes=avail_pool,
             page_size_and_mode=page_size_and_mode,
         )
         total = plain_part + pool_part
-        if plain_part <= plain_rem and pool_part <= pool_rem:
+        if plain_part <= avail_plain and pool_part <= avail_pool:
             _, mode = page_size_and_mode
             plain_fallback = (
                 mode == HUGEPAGE_MODE_PREFER and plain_part > 0 and pool_part == 0
@@ -304,19 +393,34 @@ def host_memory_preflight(
             if book:
                 if plain_fallback:
                     pool_rem = 0  # a plain fallback drains the live pool's rest
-                _host_memory_budget.set((plain_rem - plain_part, pool_rem - pool_part))
+                if alloc_ranks == local_ranks:
+                    plain_debit, pool_debit = plain_part, pool_part
+                else:
+                    plain_debit = (
+                        plain_part * alloc_ranks + local_ranks - 1
+                    ) // local_ranks
+                    pool_debit = (
+                        pool_part * alloc_ranks + local_ranks - 1
+                    ) // local_ranks
+                _host_memory_budget.set(
+                    (plain_rem - plain_debit, pool_rem - pool_debit)
+                )
             # available_bytes predates the booking (and the pool-bucket close).
             if plain_fallback:
                 # An all-plain charge is measured unaligned, as outside a scope.
-                free = max(*available) if available[1] > 0 else available[0]
+                free = max(avail_plain, avail_pool) if avail_pool > 0 else avail_plain
             else:
                 free = host_memory_budget_from_plain_hugetlb(
-                    *available, allocator, device, page_size_and_mode=page_size_and_mode
+                    avail_plain,
+                    avail_pool,
+                    allocator,
+                    device,
+                    page_size_and_mode=page_size_and_mode,
                 )
             return HostMemoryPreflight(total, free)
         # The binding bucket reports what this split could have booked against.
         return HostMemoryPreflight(
-            total, min(plain_rem + pool_part, plain_part + pool_rem)
+            total, min(avail_plain + pool_part, plain_part + avail_pool)
         )
 
     # One snapshot per call: page size and mode derived and the pool read
@@ -331,6 +435,7 @@ def host_memory_preflight(
         auto_size=auto_size,
         free_hugetlb_bytes=free_hugetlb,
         page_size_and_mode=page_size_and_mode,
+        num_allocating_ranks=alloc_ranks,
     )
     plain_part, pool_part = _host_memory_allocation_bytes(
         mapping_lengths,
