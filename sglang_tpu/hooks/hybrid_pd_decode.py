@@ -74,7 +74,7 @@ from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.common import _req_radix_key
 from sglang.srt.observability.req_time_stats import set_schedule_time_batch
 from sglang.srt.plugins.hook_registry import HookType
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 from sglang_tpu.hybrid_pd_decode import (
     HYBRID_LOCAL_BOOTSTRAP_ROOM_SENTINEL,
     HYBRID_OFFLOAD_HEADER,
@@ -509,6 +509,41 @@ def _merge_completed_local_extend_batch(
     return running_batch
 
 
+def _max_compiled_extend_tokens(scheduler: Any) -> Optional[int]:
+    """Return the tightest compiled EXTEND token ceiling on Decode, or ``None``.
+
+    Inspects both any live ``compile_policy.t_bucketer.max_val`` on the target
+    model runner and ``server_args.tpu_compile_tokens`` (falling back to
+    ``get_exec().graph.tpu_compile_tokens``) so local ``EXTEND`` batches can
+    never overflow ``TokenBucketer`` even when ``chunked_prefill_size`` or
+    ``max_prefill_tokens`` in the serving profile is larger.
+    """
+    candidates: list[int] = []
+
+    tp_worker = getattr(scheduler, "tp_worker", None)
+    for worker in (tp_worker, getattr(tp_worker, "target_worker", None)):
+        model_runner = getattr(worker, "model_runner", None)
+        compile_policy = getattr(model_runner, "compile_policy", None)
+        t_bucketer = getattr(compile_policy, "t_bucketer", None)
+        max_val = getattr(t_bucketer, "max_val", None)
+        if isinstance(max_val, int) and max_val > 0:
+            candidates.append(max_val)
+
+    server_args = getattr(scheduler, "server_args", None)
+    tokens = getattr(server_args, "tpu_compile_tokens", None)
+    if not tokens:
+        try:
+            tokens = get_exec().graph.tpu_compile_tokens
+        except Exception:
+            tokens = None
+    if tokens:
+        positive = [int(t) for t in tokens if int(t) > 0]
+        if positive:
+            candidates.append(max(positive))
+
+    return min(candidates) if candidates else None
+
+
 def get_next_disagg_decode_batch_hybrid(
     original_fn: Callable,
     self: Any,
@@ -549,10 +584,30 @@ def get_next_disagg_decode_batch_hybrid(
             saved_waiting_queue = self.waiting_queue
             saved_max_running = self.max_running_requests
             saved_is_mixed_chunk = getattr(self, "is_mixed_chunk", False)
+            has_chunked_prefill = hasattr(self, "chunked_prefill_size")
+            saved_chunked_prefill = getattr(self, "chunked_prefill_size", None)
+            has_max_prefill = hasattr(self, "max_prefill_tokens")
+            saved_max_prefill = getattr(self, "max_prefill_tokens", None)
+            has_dynamic_chunk_sizer = hasattr(self, "dynamic_chunk_sizer")
+            saved_dynamic_chunk_sizer = getattr(self, "dynamic_chunk_sizer", None)
+            max_compiled_tokens = _max_compiled_extend_tokens(self)
             self.waiting_queue = state.local_waiting_queue
             self.max_running_requests = decode_cap
             if hasattr(self, "is_mixed_chunk"):
                 self.is_mixed_chunk = False
+            if max_compiled_tokens is not None:
+                if has_chunked_prefill:
+                    self.chunked_prefill_size = (
+                        max_compiled_tokens
+                        if saved_chunked_prefill is None or saved_chunked_prefill <= 0
+                        else min(saved_chunked_prefill, max_compiled_tokens)
+                    )
+                if has_max_prefill and saved_max_prefill is not None:
+                    self.max_prefill_tokens = min(
+                        saved_max_prefill, max_compiled_tokens
+                    )
+                if has_dynamic_chunk_sizer:
+                    self.dynamic_chunk_sizer = None
             try:
                 with _maybe_swa_window_restore(getattr(self, "tree_cache", None)):
                     prefill_plan = self.get_new_batch_prefill(running_batch)
@@ -561,6 +616,12 @@ def get_next_disagg_decode_batch_hybrid(
                 self.max_running_requests = saved_max_running
                 if hasattr(self, "is_mixed_chunk"):
                     self.is_mixed_chunk = saved_is_mixed_chunk
+                if has_chunked_prefill:
+                    self.chunked_prefill_size = saved_chunked_prefill
+                if has_max_prefill:
+                    self.max_prefill_tokens = saved_max_prefill
+                if has_dynamic_chunk_sizer:
+                    self.dynamic_chunk_sizer = saved_dynamic_chunk_sizer
             new_batch = prefill_plan.batch_to_run
             running_batch = prefill_plan.running_batch
 

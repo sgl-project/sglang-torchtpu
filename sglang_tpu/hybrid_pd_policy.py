@@ -99,25 +99,28 @@ def decide_hybrid_prefill_route(
     queue_tokens = max(0, int(inputs.local_prefill_queue_tokens))
     p0_inflight = max(0, int(inputs.p0_inflight_reqs))
 
-    if queue_tokens > cfg.q_local_max:
+    if queue_tokens > cfg.q_local_max or (
+        queue_tokens > 0 and queue_tokens + delta > cfg.q_local_max
+    ):
         return HybridRouteDecision(run_local=False, reason=REASON_OFFLOAD_BACKLOG)
 
     if prefix_hit <= 0:
         if (
             running_bs == 0
             and p0_inflight >= cfg.p0_spill_inflight
+            and cfg.t_cold_max > 0
             and delta <= cfg.t_cold_max
         ):
             return HybridRouteDecision(run_local=True, reason=REASON_COLD_IDLE_SPILL)
         return HybridRouteDecision(run_local=False, reason=REASON_OFFLOAD_MISS)
 
-    if delta > cfg.t_local_max:
+    if cfg.t_local_max <= 0 or delta > cfg.t_local_max:
         return HybridRouteDecision(run_local=False, reason=REASON_OFFLOAD_DELTA_CAP)
 
     if (
         cfg.b_busy_guard > 0
         and running_bs >= cfg.b_busy_guard
-        and delta > cfg.t_busy_max
+        and (cfg.t_busy_max <= 0 or delta > cfg.t_busy_max)
     ):
         return HybridRouteDecision(run_local=False, reason=REASON_OFFLOAD_BUSY_P90)
 
