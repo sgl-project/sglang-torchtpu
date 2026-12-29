@@ -11,15 +11,15 @@ def ordinary_compiled_forward(model_config, *, prefill_placement: bool = False) 
     """Generation forward whose staged inputs the TPU padder consumes.
 
     Callers that pass ``prefill_placement`` (prefill token placement, extend
-    lengths and their derived positions) include PP and DCP, whose prefill pads
-    to the same token buckets; the rest keep those exclusions. Other parallel
+    lengths and their derived positions) include PP, DCP and DP attention, whose
+    prefill pads to the same token buckets; the rest keep those exclusions. Other parallel
     paths and token-indexing models retain their placement contracts.
     """
     parallel = get_parallel()
     if (
         (parallel.pp_size != 1 and not prefill_placement)
         or parallel.attn_cp_size != 1
-        or parallel.attn_dp_size != 1
+        or (parallel.attn_dp_size != 1 and not prefill_placement)
         or (parallel.attn_dcp_size != 1 and not prefill_placement)
         or get_schedule().enable_mixed_chunk
     ):

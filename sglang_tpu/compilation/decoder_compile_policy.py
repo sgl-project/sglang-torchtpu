@@ -580,7 +580,48 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 (value + attn_tp_size - 1) // attn_tp_size * attn_tp_size
                 for value in global_num_tokens_for_logprob
             ]
+        if self._pads_dp_extend_to_bucket(
+            forward_batch, model_runner, cp_align_size=cp_align_size
+        ):
+            global_num_tokens = self._dp_extend_bucket_counts(
+                global_num_tokens,
+                attn_tp_size=attn_tp_size,
+                max_tokens_per_req=model_runner.req_to_token_pool.req_to_token.shape[1],
+            )
         return global_num_tokens, global_num_tokens_for_logprob
+
+    def _pads_dp_extend_to_bucket(
+        self, forward_batch: ForwardBatch, model_runner: Any, *, cp_align_size: int
+    ) -> bool:
+        # The shim pads a DP extend step to one token bucket on every rank. Padding
+        # to it here, instead of to the cross-rank max, keeps the peers' dummy and
+        # converted rows and the host-staged inputs at bucket shapes only.
+        return (
+            is_dp_attention_enabled()
+            and forward_batch.is_extend_in_batch
+            and forward_batch.spec_info is None
+            and model_runner.spec_algorithm.is_none()
+            and cp_align_size == 1
+            and self._cp_strategy is None
+            and self.t_bucketer is not None
+            and self.b_bucketer is not None
+        )
+
+    def _dp_extend_bucket_counts(
+        self,
+        global_num_tokens: list[int],
+        *,
+        attn_tp_size: int,
+        max_tokens_per_req: int,
+    ) -> list[int]:
+        # Same choice as the shim's DP extend bucket, so its padding is a no-op.
+        pad_b = _extend_batch_cap(self.t_bucketer, self.b_bucketer)
+        pad_t = self.t_bucketer.next_bucket(max(*global_num_tokens, pad_b))
+        # An idle peer runs one dummy request of this many tokens, which must fit
+        # one request's KV page table.
+        if pad_t % attn_tp_size != 0 or pad_t > max_tokens_per_req:
+            return global_num_tokens
+        return [pad_t] * len(global_num_tokens)
 
     def __init__(
         self,
@@ -1350,6 +1391,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             "extend_seq_lens",
             "extend_prefix_lens",
             "extend_start_loc",
+            # The DP bucket metadata is built on input_ids' device, the host here.
+            *_DP_COUNT_FIELDS,
         ):
             value = getattr(forward_batch, name, None)
             if isinstance(value, torch.Tensor) and value.device.type == "cpu":
