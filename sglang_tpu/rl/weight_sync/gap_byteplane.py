@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Lossless BF16-to-BF16 gap-byteplane + zstd wire codec (TBD1 v1).
 
-Wire format matches ``sglang_tpu/rl/weight_sync/gap_byteplane.py`` byte for byte:
+Wire format matches the miles tpu-delta sender (TBD1 v1):
   - Fixed frame header (little-endian): magic(4s) msg_type(u8) stream_id(16s)
     base_version(u32) target_version(u32) payload_len(u64).
   - MSG_SHARD payload: meta_len(u32) + UTF-8 JSON meta + raw body bytes.
@@ -309,13 +309,27 @@ def _get_c_lib():
         try:
             digest = hashlib.sha256(_C_SRC.encode("utf-8")).hexdigest()[:12]
             base_dir = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
-            so_path = os.path.join(base_dir, f"tpu_delta_gap_{digest}.so")
-            if not os.path.exists(so_path):
-                tmp_c = os.path.join(
-                    base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.c"
+            uid = os.getuid()
+            so_dir = os.path.join(base_dir, f"tpu_delta_gap_uid{uid}")
+            os.makedirs(so_dir, mode=0o700, exist_ok=True)
+            st = os.lstat(so_dir)
+            if (
+                not os.path.isdir(so_dir)
+                or os.path.islink(so_dir)
+                or st.st_uid != uid
+                or (st.st_mode & 0o077) != 0
+            ):
+                logger.warning(
+                    "Refusing to load/compile C codec from insecure dir %s; falling back to NumPy",
+                    so_dir,
                 )
+                _LIB_LOADED = True
+                return None
+            so_path = os.path.join(so_dir, f"tpu_delta_gap_{digest}.so")
+            if not os.path.exists(so_path):
+                tmp_c = os.path.join(so_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.c")
                 tmp_so = os.path.join(
-                    base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.so"
+                    so_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.so"
                 )
                 with open(tmp_c, "w", encoding="utf-8") as f:
                     f.write(_C_SRC)

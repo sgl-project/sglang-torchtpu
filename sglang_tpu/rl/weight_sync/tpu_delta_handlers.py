@@ -16,7 +16,7 @@ from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
     DEFAULT_H2D_CHUNK_BYTES,
@@ -223,8 +223,6 @@ def _direct_copy_grouped_experts(
             )
         else:
             remaining.append((name, tensor))
-    # Clear caller references to already-bucketed tensors as soon as we process them.
-    weights.clear()
 
     sentinel: tuple[str, torch.Tensor, int] | None = None
     if not allow_empty and not remaining and eligible:
@@ -273,6 +271,16 @@ def init_receiver(
         raise ValueError(
             f"tpu-delta weight sync does not support pipeline parallelism (pp_size={pp_size})"
         )
+    attn_dp_size = int(getattr(parallel, "attn_dp_size", 1))
+    if attn_dp_size != 1:
+        raise ValueError(
+            f"tpu-delta weight sync does not support DP attention (attn_dp_size={attn_dp_size})"
+        )
+    attn_cp_size = int(getattr(parallel, "attn_cp_size", 1))
+    if attn_cp_size != 1:
+        raise ValueError(
+            f"tpu-delta weight sync does not support attention context parallelism (attn_cp_size={attn_cp_size})"
+        )
     ep_size = int(parallel.moe_ep_size)
     ep_rank = int(parallel.moe_ep_rank)
     if ep_size not in (1, context.tp_size):
@@ -289,6 +297,18 @@ def init_receiver(
         )
 
     runner = _target_runner(context)
+    disagg_mode = getattr(
+        getattr(runner, "server_args", None), "disaggregation_mode", None
+    )
+    if disagg_mode is None:
+        try:
+            disagg_mode = get_disagg().disaggregation_mode
+        except RuntimeError:
+            disagg_mode = None
+    if disagg_mode not in (None, "", "null"):
+        raise ValueError(
+            f"tpu-delta weight sync does not support PD disaggregation (disaggregation_mode={disagg_mode!r})"
+        )
     model_config = runner.model_config
     quantization = model_config.quantization
     if quantization is not None:
@@ -512,9 +532,9 @@ def install(
             chunk, d_cnt, fb_cnt, copy_s, unroll_s = _direct_copy_grouped_experts(
                 chunk,
                 direct_targets,
-                specs=receiver._specs,
-                ep_size=receiver._ep_size,
-                ep_rank=receiver._ep_rank,
+                specs=receiver.specs,
+                ep_size=receiver.ep_size,
+                ep_rank=receiver.ep_rank,
                 allow_empty=True,
             )
             direct_totals[0] += d_cnt
@@ -543,9 +563,9 @@ def install(
         final_weights, d_cnt, fb_cnt, copy_s, unroll_s = _direct_copy_grouped_experts(
             final_weights,
             direct_targets,
-            specs=receiver._specs,
-            ep_size=receiver._ep_size,
-            ep_rank=receiver._ep_rank,
+            specs=receiver.specs,
+            ep_size=receiver.ep_size,
+            ep_rank=receiver.ep_rank,
             allow_empty=False,
         )
         direct_totals[0] += d_cnt

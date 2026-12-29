@@ -54,7 +54,6 @@ import numpy as np
 import torch
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang_tpu.host_upload import get_batch_transfer
 
 logger = logging.getLogger(__name__)
 
@@ -576,7 +575,7 @@ class PreparedEngramUpload:
             self.transfer = _CpuTransfer(self.device, self.host_words)
             return
         if batch_transfer_mod is None:
-            batch_transfer_mod = get_batch_transfer()
+            from torch_tpu._internal import batch_transfer as batch_transfer_mod
         if self._sync_fn is None:
             from torch_tpu._internal.sync.sync import synchronize as _tpu_sync
 

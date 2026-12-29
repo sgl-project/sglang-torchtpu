@@ -75,7 +75,7 @@
     "test/registered/unit/hardware_backend/tpu/test_qk_norm_rope_hbm_safety.py"
   ],
   "torch_tpu._internal.batch_transfer": [
-    "sglang_tpu/host_upload.py"
+    "sglang_tpu/models/deepseek_v41/engram_host.py"
   ],
   "torch_tpu._internal.compile._backend": [
     "sglang_tpu/page_cache.py",

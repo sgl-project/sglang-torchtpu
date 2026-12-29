@@ -39,8 +39,21 @@ from sglang_tpu.tpu_platform import TpuSRTPlatform
 register_cpu_ci(est_time=75, suite="base-a-test-cpu")
 
 
-def _parallel(*, pp_size: int = 1, ep_size: int = 1, ep_rank: int = 0):
-    return SimpleNamespace(pp_size=pp_size, moe_ep_size=ep_size, moe_ep_rank=ep_rank)
+def _parallel(
+    *,
+    pp_size: int = 1,
+    ep_size: int = 1,
+    ep_rank: int = 0,
+    attn_dp_size: int = 1,
+    attn_cp_size: int = 1,
+):
+    return SimpleNamespace(
+        pp_size=pp_size,
+        moe_ep_size=ep_size,
+        moe_ep_rank=ep_rank,
+        attn_dp_size=attn_dp_size,
+        attn_cp_size=attn_cp_size,
+    )
 
 
 def _exec_config(*, ep_join_mode: str | None = None):
@@ -195,14 +208,18 @@ class TestGapByteplaneCodec(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("gap_1byte", 1024, [0, 3, 10, 250]),
-            ("gap_2byte", 100_000, [5, 40_000, 80_000]),
-            ("gap_3byte", 500_000, [10, 250_000, 499_999]),
-            ("gap_4byte", 17_000_000, [1, 16_900_000]),
+            ("gap_1byte_c", 1024, [0, 3, 10, 250], "0"),
+            ("gap_1byte_py", 1024, [0, 3, 10, 250], "1"),
+            ("gap_2byte_c", 100_000, [5, 40_000, 80_000], "0"),
+            ("gap_2byte_py", 100_000, [5, 40_000, 80_000], "1"),
+            ("gap_3byte_c", 500_000, [10, 250_000, 499_999], "0"),
+            ("gap_3byte_py", 500_000, [10, 250_000, 499_999], "1"),
+            ("gap_4byte_c", 17_000_000, [1, 16_900_000], "0"),
+            ("gap_4byte_py", 17_000_000, [1, 16_900_000], "1"),
         ]
     )
     def test_gap_width_roundtrip_and_idempotency(
-        self, _label: str, length: int, positions: list[int]
+        self, _label: str, length: int, positions: list[int], disable_c: str
     ) -> None:
         rng = np.random.default_rng(7)
         old_t = torch.zeros(length, dtype=torch.bfloat16)
@@ -211,20 +228,23 @@ class TestGapByteplaneCodec(CustomTestCase):
             new_t[idx] = torch.tensor(float(rng.normal()), dtype=torch.bfloat16)
         old_b = _u8(old_t)
         new_b = _u8(new_t)
-        enc, body = gap_byteplane.encode_gap_byteplane_zstd(
-            old_b, new_b, dtype_name="bfloat16"
-        )
-        self.assertEqual(enc, gap_byteplane.ENCODING_GAP_BP_ZSTD1)
-        self.assertLess(len(body), new_b.size)
+        with patch.dict(os.environ, {"TPU_DELTA_DISABLE_C_CODEC": disable_c}):
+            enc, body = gap_byteplane.encode_gap_byteplane_zstd(
+                old_b, new_b, dtype_name="bfloat16"
+            )
+            self.assertEqual(enc, gap_byteplane.ENCODING_GAP_BP_ZSTD1)
+            self.assertLess(len(body), new_b.size)
 
-        dst = old_b.copy()
-        cnt = gap_byteplane.apply_gap_byteplane_zstd(dst, body, dtype_name="bfloat16")
-        self.assertEqual(cnt, len(positions))
-        np.testing.assert_array_equal(dst, new_b)
+            dst = old_b.copy()
+            cnt = gap_byteplane.apply_gap_byteplane_zstd(
+                dst, body, dtype_name="bfloat16"
+            )
+            self.assertEqual(cnt, len(positions))
+            np.testing.assert_array_equal(dst, new_b)
 
-        # Idempotent double apply must leave identical bytes.
-        gap_byteplane.apply_gap_byteplane_zstd(dst, body, dtype_name="bfloat16")
-        np.testing.assert_array_equal(dst, new_b)
+            # Idempotent double apply must leave identical bytes.
+            gap_byteplane.apply_gap_byteplane_zstd(dst, body, dtype_name="bfloat16")
+            np.testing.assert_array_equal(dst, new_b)
 
     def test_corrupt_gap_payload_and_invalid_inputs_rejected(self) -> None:
         import zstandard
@@ -1386,6 +1406,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
         self.assertEqual(mock_reg.call_args.args[1]["stream_id"], stream_id)
         self.assertFalse(mock_reg.call_args.args[1]["tp_shard_non_expert"])
         self.assertTrue(mock_reg.call_args.args[1]["supports_relay"])
+        self.assertEqual(mock_reg.call_args.args[1]["protocol_version"], "TBD1")
 
         with patch.object(tpu_delta_receiver, "_register_endpoint") as mock_reg_tp:
             receiver_tp = tpu_delta_receiver.TpuDeltaReceiver(
@@ -1634,6 +1655,263 @@ class TestTpuDeltaReceiver(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
                 tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
         self.assertEqual(ctx.state, {})
+
+        for kwargs, pattern in (
+            ({"attn_dp_size": 2}, "DP attention"),
+            ({"attn_cp_size": 2}, "context parallelism"),
+        ):
+            with (
+                patch.object(
+                    tpu_delta_handlers,
+                    "get_parallel",
+                    return_value=_parallel(**kwargs),
+                ),
+                patch.object(
+                    tpu_delta_handlers, "get_exec", return_value=_exec_config()
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
+
+        pd_ctx = PluginWeightUpdateContext(
+            runners=[
+                (
+                    "target",
+                    SimpleNamespace(
+                        model=model,
+                        server_args=SimpleNamespace(disaggregation_mode="prefill"),
+                    ),
+                )
+            ],
+            tp_rank=0,
+            tp_size=1,
+            state={},
+        )
+        with (
+            patch.object(tpu_delta_handlers, "get_parallel", return_value=_parallel()),
+            patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
+        ):
+            with self.assertRaisesRegex(ValueError, "PD disaggregation"):
+                tpu_delta_handlers.init_receiver(context=pd_ctx, payload=payload)
+
+    def test_parse_raw_h2d_mode_rejects_removed_modes(self) -> None:
+        for ok in ("0", "3"):
+            with patch.dict(os.environ, {"TPU_DELTA_RAW_H2D": ok}):
+                self.assertEqual(tpu_delta_receiver._parse_raw_h2d_mode(), int(ok))
+        for bad in ("1", "2", "4", "foo"):
+            with patch.dict(os.environ, {"TPU_DELTA_RAW_H2D": bad}):
+                with self.assertRaisesRegex(ValueError, "must be 0 or 3"):
+                    tpu_delta_receiver._parse_raw_h2d_mode()
+
+    @parameterized.expand(
+        [
+            ("default_no_cb", False, False, False, False),
+            ("default_with_cb", True, False, False, False),
+            ("packed_no_cb", False, True, False, False),
+            ("packed_with_cb", True, True, False, False),
+            ("decode_unlock_drop_sync", True, False, True, True),
+        ]
+    )
+    def test_emit_grouped_experts_and_fast_flags_bit_exact(
+        self,
+        _label: str,
+        use_callback: bool,
+        packed: bool,
+        decode_unlock: bool,
+        drop_mid_sync: bool,
+    ) -> None:
+        stream_id = uuid.uuid4().hex
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        exp_name = "model.layers.0.mlp.experts.down_proj"
+        lin_name = "model.layers.0.norm.weight"
+        shapes = {exp_name: [4, 4, 4], lin_name: [64]}
+        dtypes = {exp_name: "bfloat16", lin_name: "bfloat16"}
+        env = {
+            "TPU_DELTA_RAW_H2D": "0",
+            "TPU_DELTA_PACKED_NONEXPERT": "1" if packed else "0",
+            "TPU_DELTA_DECODE_UNLOCK": "1" if decode_unlock else "0",
+            "TPU_DELTA_DROP_MID_SYNC": "1" if drop_mid_sync else "0",
+        }
+        with patch.dict(os.environ, env):
+            receiver = tpu_delta_receiver.TpuDeltaReceiver(
+                model=model,
+                controller_address="127.0.0.1:1",
+                job_name="eng0",
+                stream_id=stream_id,
+                weight_shapes=shapes,
+                weight_dtypes=dtypes,
+                tp_size=1,
+                tp_rank=0,
+                ep_size=1,
+                ep_rank=0,
+                bind_ip="127.0.0.1",
+                register_with_controller=False,
+            )
+            self.addCleanup(receiver.shutdown)
+            host, port_s = receiver.data_addr.rsplit(":", 1)
+            exp0 = (
+                torch.arange(64, dtype=torch.float32)
+                .reshape(4, 4, 4)
+                .to(torch.bfloat16)
+            )
+            lin0 = torch.arange(64, dtype=torch.float32).to(torch.bfloat16)
+
+            receiver.begin_receive(
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                is_full=True,
+                expected_senders=[0],
+            )
+            with socket.create_connection((host, int(port_s))) as sock:
+                for n, t in ((exp_name, exp0), (lin_name, lin0)):
+                    raw = _u8(t).tobytes()
+                    _send_shard(
+                        sock,
+                        stream_id=stream_id,
+                        base_version=gap_byteplane.FULL_BASE_VERSION,
+                        target_version=1,
+                        name=n,
+                        dtype_name="bfloat16",
+                        global_shape=shapes[n],
+                        dst_slice=None,
+                        encoding=gap_byteplane.ENCODING_FULL_RAW,
+                        body=raw,
+                        adler32=gap_byteplane.adler32_u32(raw),
+                    )
+                _send_done(
+                    sock,
+                    stream_id=stream_id,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=1,
+                    sender_rank=0,
+                    shard_count=2,
+                )
+            seen: dict[str, torch.Tensor] = {}
+
+            def _cb(chunk: list[tuple[str, torch.Tensor]]) -> None:
+                for k, v in chunk:
+                    seen[k] = v.clone()
+
+            out_v1 = receiver.install(
+                target_version=1,
+                timeout_s=5.0,
+                load_chunk=_cb if use_callback else None,
+                emit_grouped_experts=True,
+            )
+            for k, v in out_v1:
+                seen[k] = v.clone()
+            self.assertIn(exp_name, seen)
+            self.assertEqual(seen[exp_name].shape, (4, 4, 4))
+            self.assertTrue(
+                torch.equal(seen[exp_name].view(torch.int16), exp0.view(torch.int16))
+            )
+            self.assertTrue(
+                torch.equal(seen[lin_name].view(torch.int16), lin0.view(torch.int16))
+            )
+
+            # v=2 delta updates only exp_name; lin_name stays untouched.
+            exp1 = exp0.clone()
+            exp1[2, 1, 3] = 3.5
+            enc, body = gap_byteplane.encode_gap_byteplane_zstd(
+                _u8(exp0), _u8(exp1), dtype_name="bfloat16"
+            )
+            receiver.begin_receive(
+                stream_id=stream_id,
+                base_version=1,
+                target_version=2,
+                is_full=False,
+                expected_senders=[0],
+            )
+            with socket.create_connection((host, int(port_s))) as sock:
+                _send_shard(
+                    sock,
+                    stream_id=stream_id,
+                    base_version=1,
+                    target_version=2,
+                    name=exp_name,
+                    dtype_name="bfloat16",
+                    global_shape=shapes[exp_name],
+                    dst_slice=None,
+                    encoding=enc,
+                    body=body,
+                    adler32=gap_byteplane.adler32_u32(body),
+                )
+                _send_done(
+                    sock,
+                    stream_id=stream_id,
+                    base_version=1,
+                    target_version=2,
+                    sender_rank=0,
+                    shard_count=1,
+                )
+            seen_v2: dict[str, torch.Tensor] = {}
+
+            def _cb2(chunk: list[tuple[str, torch.Tensor]]) -> None:
+                for k, v in chunk:
+                    seen_v2[k] = v.clone()
+
+            out_v2 = receiver.install(
+                target_version=2,
+                timeout_s=5.0,
+                load_chunk=_cb2 if use_callback else None,
+                emit_grouped_experts=True,
+            )
+            for k, v in out_v2:
+                seen_v2[k] = v.clone()
+            self.assertEqual(list(seen_v2), [exp_name])
+            self.assertTrue(
+                torch.equal(seen_v2[exp_name].view(torch.int16), exp1.view(torch.int16))
+            )
+            if packed:
+                for dt, slab in receiver._packed_local_slabs.items():
+                    self.assertEqual(slab.data_ptr() % 64, 0)
+                    for name, (
+                        m_dt,
+                        off,
+                        _numel,
+                        _shape,
+                    ) in receiver._packed_local_map.items():
+                        if m_dt == dt:
+                            self.assertEqual((off * dt.itemsize) % 64, 0, name)
+
+    def test_direct_copy_grouped_experts_preserves_caller_list(self) -> None:
+        w = torch.nn.Parameter(torch.zeros((2, 4, 4), dtype=torch.bfloat16))
+        moe_layer = SimpleNamespace(
+            moe_ep_rank=0,
+            moe_ep_size=1,
+            moe_tp_size=1,
+            quant_config=None,
+            tpu_gmm_pad=None,
+            bf16_gmm_layout_applied=False,
+            use_flashinfer_trtllm_moe=False,
+            use_padded_loading=False,
+            enable_shared_expert_fusion=False,
+            num_fused_shared_experts=0,
+            uses_expert_location=False,
+            weight_load_method=SimpleNamespace(load_up_proj_weight_first=False),
+            w2_weight=w,
+        )
+        name = "model.layers.0.mlp.experts.down_proj"
+        src = torch.arange(32, dtype=torch.float32).reshape(2, 4, 4).to(torch.bfloat16)
+        spec = tpu_delta_receiver.build_receive_spec(
+            name, [2, 4, 4], "bfloat16", ep_size=1, ep_rank=0
+        )
+        caller_weights = [(name, src)]
+        rem, d_cnt, fb_cnt, _copy_s, _unroll_s = (
+            tpu_delta_handlers._direct_copy_grouped_experts(
+                caller_weights,
+                {name: (moe_layer, "w2_weight", False)},
+                specs={name: spec},
+                ep_size=1,
+                ep_rank=0,
+                allow_empty=True,
+            )
+        )
+        self.assertEqual(len(caller_weights), 1)
+        self.assertEqual(rem, [])
+        self.assertEqual((d_cnt, fb_cnt), (1, 0))
+        self.assertTrue(torch.equal(w.data.view(torch.int16), src.view(torch.int16)))
 
     def test_ring_relay_full_sync_three_engines_and_invalid_frames(self) -> None:
         stream_id = uuid.uuid4().hex
