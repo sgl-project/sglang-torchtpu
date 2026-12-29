@@ -54,8 +54,15 @@ jobs:
       - name: Create PR
         if: steps.changes.outputs.has_changes == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT_FOR_PULL_REQUEST }}
+          PAT_TOKEN: ${{ secrets.GH_PAT_FOR_PULL_REQUEST }}
+          FALLBACK_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [ -n "$PAT_TOKEN" ] && GH_TOKEN="$PAT_TOKEN" gh api user --silent 2>/dev/null; then
+            export GH_TOKEN="$PAT_TOKEN"
+          else
+            echo "::warning::GH_PAT_FOR_PULL_REQUEST is unset or expired (401); falling back to GITHUB_TOKEN"
+            export GH_TOKEN="$FALLBACK_TOKEN"
+          fi
           git config user.name "sglang-bot"
           git config user.email "sglang-bot@users.noreply.github.com"
           BRANCH_NAME="bot/update-tpu-est-time-$(date +%Y%m%d)"
@@ -74,8 +81,12 @@ jobs:
             echo
             echo "🤖 Generated with GitHub Actions"
           } > /tmp/pr_body.md
-          gh pr create \
-            --title "chore: update TPU CI est_time values" \
+          if ! gh pr create \
+            --title "[Chore] [TPU] ci: Update TPU CI est_time values" \
             --body-file /tmp/pr_body.md \
             --base main \
-            --head "$BRANCH_NAME"
+            --head "$BRANCH_NAME"; then
+            echo "::error::gh pr create failed; deleting pushed branch $BRANCH_NAME to avoid leaving an orphan branch"
+            git push origin --delete "$BRANCH_NAME" || true
+            exit 1
+          fi

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import sys
 import tempfile
 import threading
 import time
@@ -34,6 +35,19 @@ from sglang_tpu.rl.weight_sync import handlers, tpu_sync_receiver
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=80, suite="base-a-test-cpu")
+
+# A standalone CPU test can share imports across fresh Gloo ranks without
+# forking the threaded test process. Leave other test runners' settings alone.
+_GLOO_START_METHOD = "spawn"
+if __name__ == "__main__" and sys.platform == "linux":
+    torch.multiprocessing.set_forkserver_preload(
+        [
+            "sglang.test.test_utils",
+            "sglang.srt.models.inkling",
+            "sglang_tpu.tpu_platform",
+        ]
+    )
+    _GLOO_START_METHOD = "forkserver"
 
 
 class _FakeSynchronizer:
@@ -802,7 +816,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         self, _case: str, world: int, release_staging_hbm: bool, mode: str
     ) -> None:
         with tempfile.TemporaryDirectory(prefix="tpu-sync-tp-gloo-") as directory:
-            spawn_ctx = torch.multiprocessing.spawn(
+            spawn_ctx = torch.multiprocessing.start_processes(
                 _gloo_install_worker,
                 args=(
                     world,
@@ -811,6 +825,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                     mode,
                 ),
                 nprocs=world,
+                start_method=_GLOO_START_METHOD,
                 join=False,
             )
             deadline = time.monotonic() + 90

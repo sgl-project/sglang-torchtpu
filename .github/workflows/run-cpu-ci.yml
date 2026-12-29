@@ -80,7 +80,7 @@ jobs:
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
       caller_inputs: ${{ toJson(inputs) }}
       partitions: ${{ needs.check-changes.outputs.partitions }}
-      run_timeout_minutes: '15'
+      run_timeout_minutes: '11'
 
   # Its own job, so the stage keeps the read-only token: only this job, which
   # runs main's code and no PR code, can write to the PR's comments.

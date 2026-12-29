@@ -19,7 +19,6 @@ import argparse
 import ast
 import glob
 import json
-import os
 import sys
 
 from test_names import names_from_path
@@ -39,8 +38,14 @@ def _scan(root, suite, nightly_only, launch_var="MULTIHOST_LAUNCH"):
     """
     found = {}
     for path in glob.glob(f"{root}/**/*.py", recursive=True):
+        with open(path) as f:
+            source = f.read()
+        # Only a direct register_tpu_ci call can match below. Let Python
+        # normalize non-ASCII identifiers before ruling them out.
+        if source.isascii() and "register_tpu_ci" not in source:
+            continue
         try:
-            tree = ast.parse(open(path).read())
+            tree = ast.parse(source)
         except SyntaxError:
             continue
         launch, registered = None, False
