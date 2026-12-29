@@ -44,7 +44,12 @@ HIDDEN, EXPERTS, TOP_K, MOE_WIDTH = 256, 8, 2, 128
 
 def _has_tpu():
     try:
-        return torch.tpu.device_count() > 0
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        return (
+            acc is not None
+            and acc.type == "tpu"
+            and torch.accelerator.device_count() > 0
+        )
     except Exception:
         return False
 

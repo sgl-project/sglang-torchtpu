@@ -44,10 +44,13 @@ TOKENS, ROWS, HEADS, FFN = 1797, 1800, 32, 8192
 
 
 def _has_tpu() -> bool:
-    # torch_tpu adds torch.tpu where it finds a TPU.
-    tpu = getattr(torch, "tpu", None)
     try:
-        return tpu is not None and tpu.device_count() > 0
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        return (
+            acc is not None
+            and acc.type == "tpu"
+            and torch.accelerator.device_count() > 0
+        )
     except RuntimeError:
         return False
 
