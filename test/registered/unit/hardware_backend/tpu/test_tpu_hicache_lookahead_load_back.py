@@ -2099,6 +2099,55 @@ class TestHiCacheReadinessDeferGate:
             assert stats.defer_start_miss_inflight_cap == 1
             assert stats.defer_inflight == 1
 
+    def test_stamp_and_lookahead_logs_stats_on_pd_prefill_path(self):
+        """PD prefill loops call get_new_batch_prefill() without
+        get_next_batch_to_run(); stamp_and_lookahead_after_prefill_build()
+        must emit the periodic lookahead stats line on that path."""
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=0, full_evictable=0)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[],
+            _tpu_hicache_pre_build_seq=-1,
+        )
+        batch = SimpleNamespace(hicache_consumer_index=0)
+        plan = SimpleNamespace(batch_to_run=batch, running_batch=None)
+        stats = hicache_lookahead_load_back._get_lookahead_stats(tree)
+        stats.last_log_t = 0.0
+        now_box = [100.0]
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                hicache_lookahead_load_back,
+                "_is_tp0",
+                return_value=True,
+            ),
+            patch.object(
+                hicache_lookahead_load_back.time,
+                "monotonic",
+                side_effect=lambda: now_box[0],
+            ),
+            patch.object(hicache_lookahead_load_back.logger, "info") as mock_info,
+        ):
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                plan, scheduler
+            )
+            assert mock_info.call_count == 1
+            assert "TPU HiCache lookahead/defer:" in mock_info.call_args.args[0]
+
+            # Immediate repeat within the 60s window is a no-op.
+            now_box[0] = 105.0
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                plan, scheduler
+            )
+            assert mock_info.call_count == 1
+
 
 if __name__ == "__main__":
     unittest.main()

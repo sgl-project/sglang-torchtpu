@@ -170,6 +170,10 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
         + stats.defer_cap_fallback
         + stats.defer_chunked_bypass
         + stats.defer_no_ack_start_miss
+        + stats.la_skip_budget
+        + stats.la_skip_resident
+        + stats.la_skip_quota
+        + stats.la_skip_load_back
         + counter.wait_sync_count
         + counter.wait_watermark_sync_count
     )
@@ -1243,6 +1247,10 @@ def stamp_and_lookahead_after_prefill_build(result, scheduler, *args, **kwargs):
             scheduler._tpu_lookahead_last_scan_key = _lookahead_scan_key(
                 scheduler, controller, running_batch
             )
+    # PD prefill loops (e.g. event_loop_pp_disagg_prefill) call
+    # get_new_batch_prefill() directly without get_next_batch_to_run(), so
+    # also tick the 60s stats logger here (single monotonic-time guard).
+    _maybe_log_lookahead_stats(tree_cache, counter)
     return None
 
 
