@@ -48,6 +48,8 @@ class TpuSchedulerExtension(SchedulerExtension):
         # waiting request, matched once.
         self.chunk_cost = None
         self.chunk_spread = None
+        # The step limit of the admission pass under way.
+        self.step_limit = None
         self.chunked_prefill_size = None
         self.cached_prefix: dict[str, int] = {}
         self._inflight_kv_write_page_ids: Optional[torch.Tensor] = None
@@ -259,6 +261,15 @@ class TpuSchedulerExtension(SchedulerExtension):
                 # The scheduler sets its admission cap once, before this call.
                 self.chunked_prefill_size = chunked_prefill_size
 
+    def prefill_chunk_sharer(self, sharer):
+        if self.chunk_cost is None or sharer is None:
+            return sharer
+        from sglang_tpu.pp_chunk_scheduler import PipelineChunkSharer
+
+        return PipelineChunkSharer(
+            sharer, cost=self.chunk_cost, step_limit=lambda: self.step_limit
+        )
+
     def prefill_adder_options(
         self, adder_cls, *, waiting_queue, chunked_req, mbs, last_mbs, tree_cache
     ):
@@ -280,6 +291,7 @@ class TpuSchedulerExtension(SchedulerExtension):
             last_mbs=last_mbs,
             tree_cache=tree_cache,
         )
+        self.step_limit = step_limit
         return TpuPipelinePrefillAdder, {
             "cost": self.chunk_cost,
             "step_limit": step_limit,

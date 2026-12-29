@@ -750,6 +750,10 @@ class Scheduler(
 
         # Init schedule policy and new token estimation
         self.init_schedule_policy()
+        # A backend whose prefill step is not bound by its tokens shares it its own way.
+        self.policy._chunk_sharer = self.scheduler_extension.prefill_chunk_sharer(
+            self.policy._chunk_sharer
+        )
 
         # Init watchdog, memory saver, input blocker and recv skipper
         self.init_watch_dog_memory_saver_input_blocker()
