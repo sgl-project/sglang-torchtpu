@@ -66,6 +66,10 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup
+from sglang.srt.mem_cache.pool_host.base import (
+    host_memory_allocating_ranks_scope,
+    ranks_per_host,
+)
 from sglang.srt.mem_cache.registry import TreeCacheBuildContext
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -748,6 +752,20 @@ def _sync_opaque_host_tokens(
     return int(limits[0].item()), int(limits[1].item())
 
 
+def _opaque_draft_allocating_ranks(*, decode_attn_tp: int, peer_attn_tp: int) -> int:
+    """Return how many local Decode ranks allocate the opaque ``DRAFT_SWA`` pool.
+
+    Only Decode ranks paired with the last Prefill PP stage allocate
+    ``draft_swa_host_pool`` (``peer_attn_tp`` ranks per Decode attention-TP
+    group). On a host with ``local_ranks = ranks_per_host()`` ranks, there are
+    ``ceil(local_ranks / decode_attn_tp)`` local groups, clamped to
+    ``local_ranks`` when a single peer stage spans an entire host or more.
+    """
+    local_ranks = ranks_per_host()
+    groups_per_host = (local_ranks + decode_attn_tp - 1) // decode_attn_tp
+    return max(1, min(local_ranks, peer_attn_tp * groups_per_host))
+
+
 def _build_opaque_pp_host_stack(
     *,
     cache: UnifiedRadixCache,
@@ -1004,16 +1022,23 @@ def _build_opaque_pp_host_stack(
     ]
     sidecars: list[SidecarPoolSpec] = []
     if peer_draft_swa_dev is not None:
-        draft_swa_host_pool = host_cls(
-            peer_draft_swa_dev,
-            host_to_device_ratio=memory.hicache_ratio,
-            host_size=0,
-            page_size=page_size,
-            layout=memory.hicache_mem_layout,
-            allocator_type=allocator_type,
-            pool_label="draft_swa",
-            host_tokens=swa_host_pool.size,
+        # Only Decode ranks mapped to the last paired Prefill PP stage allocate
+        # draft_swa_host_pool (e.g. 1 of 8 local ranks for TP8/PP8).
+        draft_alloc_ranks = _opaque_draft_allocating_ranks(
+            decode_attn_tp=decode_attn_tp,
+            peer_attn_tp=peer_attn_tp,
         )
+        with host_memory_allocating_ranks_scope(draft_alloc_ranks):
+            draft_swa_host_pool = host_cls(
+                peer_draft_swa_dev,
+                host_to_device_ratio=memory.hicache_ratio,
+                host_size=0,
+                page_size=page_size,
+                layout=memory.hicache_mem_layout,
+                allocator_type=allocator_type,
+                pool_label="draft_swa",
+                host_tokens=swa_host_pool.size,
+            )
         draft_mapping = {i: i for i in range(peer_draft_swa_dev.layer_num)}
         entries.append(
             hybrid_pool_assembler.build_pool_entry(

@@ -312,6 +312,92 @@ class TestTpuDMAKVTransfer(CustomTestCase):
         self.assertEqual(stage_5_layers.size, 12 * 128)
         self.assertEqual(ratio_pool.size, (2048 // 128 + 1) * 128)
 
+    def test_single_rank_draft_swa_pool_passes_preflight_in_tight_budget_scope(self):
+        """Reproduces PP8/TP8 rank-7 DRAFT_SWA preflight rejection when 7 peers
+        allocate 0 GB for draft_swa and real host RAM still has >200 GB free."""
+        pool_cls = tpu_dma_host_kv_pool_cls(ENGINE)
+        gb = 10**9
+        # 5 BF16 layers, 20480 B/tok -> 1,540,096 tokens (~31.54 GB) on rank 7.
+        draft_dev = SimpleNamespace(
+            store_dtype=torch.bfloat16,
+            size=2048,
+            start_layer=0,
+            end_layer=5,
+            layer_num=5,
+            page_buffers=Mock(
+                return_value=[
+                    torch.empty((1, 256, 8, 2, 128), dtype=torch.bfloat16)
+                    for _ in range(5)
+                ]
+            ),
+        )
+        draft_tokens = 1_540_096
+        rank_budget = int(109.59 * gb)
+        full_plus_swa = int((67.08 + 15.77) * gb)
+
+        with patch.object(host_base, "ranks_per_host", return_value=8):
+            # Without subset-rank scoping, 31.54 GB > 26.74 GB remaining/rank fails.
+            with host_base.host_memory_budget_scope(rank_budget - full_plus_swa):
+                with self.assertRaisesRegex(
+                    ValueError, "Not enough host memory available"
+                ):
+                    pool_cls(
+                        draft_dev,
+                        host_to_device_ratio=0.0,
+                        host_size=0,
+                        page_size=256,
+                        layout="page_first_fused",
+                        pool_label="draft_swa",
+                        host_tokens=draft_tokens,
+                    )
+
+            # With 1 allocating rank, 31.54 GB <= 213.92 GB host remaining succeeds.
+            with host_base.host_memory_budget_scope(rank_budget - full_plus_swa):
+                with host_base.host_memory_allocating_ranks_scope(1):
+                    pool = pool_cls(
+                        draft_dev,
+                        host_to_device_ratio=0.0,
+                        host_size=0,
+                        page_size=256,
+                        layout="page_first_fused",
+                        pool_label="draft_swa",
+                        host_tokens=draft_tokens,
+                    )
+                self.assertEqual(pool.size_per_token, 20_480)
+                expected_bytes = draft_tokens * pool.size_per_token
+                rem = host_base.host_memory_preflight([], book=False).available_bytes
+                self.assertEqual(
+                    rem,
+                    (rank_budget - full_plus_swa) - (expected_bytes + 7) // 8,
+                )
+
+    def test_opaque_decode_draft_allocating_ranks_topologies(self):
+        from sglang_tpu.pd_decode_swa_hicache import _opaque_draft_allocating_ranks
+
+        cases = (
+            ("tp8_peer_pp8_single_host", 8, 8, 1, 1),
+            ("tp8_peer_pp4_single_host", 8, 8, 2, 2),
+            ("dp2_tp4_peer_pp4_single_host", 8, 4, 1, 2),
+            ("dp2_tp4_peer_pp2_single_host", 8, 4, 2, 4),
+            ("tp16_peer_pp8_two_hosts", 8, 16, 2, 2),
+            ("tp32_peer_pp2_four_hosts", 8, 32, 16, 8),
+            ("single_process_unit_test", 1, 8, 1, 1),
+        )
+        for name, local_ranks, decode_attn_tp, peer_attn_tp, expected in cases:
+            with (
+                self.subTest(case=name),
+                patch(
+                    "sglang_tpu.pd_decode_swa_hicache.ranks_per_host",
+                    return_value=local_ranks,
+                ),
+            ):
+                self.assertEqual(
+                    _opaque_draft_allocating_ranks(
+                        decode_attn_tp=decode_attn_tp, peer_attn_tp=peer_attn_tp
+                    ),
+                    expected,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
