@@ -10,9 +10,9 @@ padded decoder outputs back to real request shapes.
 from __future__ import annotations
 
 import contextlib as _contextlib
-import contextvars as _contextvars
 import functools
 import inspect
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
@@ -119,20 +119,29 @@ _DEFAULT_KWARG_TYPES = (type(None), bool, int, float, str)
 # attention a model forward also holds the MoE's world collectives, so
 # attention-group Pallas ops built inside it take a mesh over the whole TP
 # group; ops outside keep their attention group's own mesh.
-_IN_MODEL_FORWARD = _contextvars.ContextVar("in_model_forward", default=False)
+# The scheduler enters this synchronous scope outside the graph. Dynamo can
+# guard a thread-local bool, but cannot trace ContextVar.get(). A constant
+# would incorrectly reuse the forward mesh for a standalone sampler.
+class _ForwardState(threading.local):
+    def __init__(self):
+        self.active = False
+
+
+_FORWARD_STATE = _ForwardState()
 
 
 @_contextlib.contextmanager
 def in_model_forward():
-    token = _IN_MODEL_FORWARD.set(True)
+    previous = _FORWARD_STATE.active
+    _FORWARD_STATE.active = True
     try:
         yield
     finally:
-        _IN_MODEL_FORWARD.reset(token)
+        _FORWARD_STATE.active = previous
 
 
 def in_model_forward_active() -> bool:
-    return _IN_MODEL_FORWARD.get()
+    return _FORWARD_STATE.active
 
 
 def _extend_batch_cap(
@@ -1446,7 +1455,7 @@ class CompiledForwardShim:
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             elif torch.compiler.is_compiling():
                 # Fused draft loops enter the context outside the graph. Mutating
-                # a ContextVar here would break the graph at every draft step.
+                # the forward scope here would repeat it at every draft step.
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             else:
                 with in_model_forward():

@@ -10,6 +10,7 @@ All patches are idempotent.
 from __future__ import annotations
 
 import importlib
+import math
 import os
 from collections.abc import Sequence
 
@@ -158,6 +159,32 @@ def build_slicebuilder_addresses(
     return ",".join(
         f"{host}:{base_port + i}" for host in hosts for i in range(devices_per_host)
     )
+
+
+def validate_shared_slice_topology(num_devices: int) -> None:
+    """Accept a full device topology or a chip grid we can expand for the slice."""
+
+    def dimensions(name: str, separator: str) -> tuple[int, ...]:
+        value = os.environ.get(name)
+        if not value:
+            return ()
+        parts = value.split(separator)
+        if not all(p.isdecimal() and int(p) > 0 for p in parts):
+            raise ValueError(f"Invalid {name} dimensions: {value!r}")
+        return tuple(map(int, parts))
+
+    devices = dimensions("TORCH_TPU_TOPOLOGY", ",")
+    chips = dimensions("TPU_TOPOLOGY", "x")
+    if not devices and not chips:
+        raise ValueError(
+            "Multi-host shared slices require TORCH_TPU_TOPOLOGY or TPU_TOPOLOGY"
+        )
+    if devices and (len(devices) not in (3, 4) or math.prod(devices) != num_devices):
+        raise ValueError(f"TORCH_TPU_TOPOLOGY must cover {num_devices} devices")
+    if chips and (len(chips) != 3 or num_devices % math.prod(chips)):
+        raise ValueError(f"TPU_TOPOLOGY cannot describe {num_devices} devices")
+    if devices and chips and chips != devices[:3]:
+        raise ValueError("TPU_TOPOLOGY disagrees with TORCH_TPU_TOPOLOGY")
 
 
 def _set_torch_tpu_topology_env_multihost(
@@ -318,17 +345,30 @@ def _prepare_tpu_env(
         # the whole slice on localhost -> PJRT device binding aborts. The helper
         # then recomputes from the real node IPs; recompute is idempotent.
         os.environ.pop("TORCH_TPU_SLICEBUILDER_ADDRESSES", None)
-        os.environ.pop("TORCH_TPU_TOPOLOGY", None)
+        devices_per_host = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
+        # Independent engines can inherit a full-slice device grid without
+        # TPU_TOPOLOGY. Keep it across both parent and worker setup.
+        multi_engine = envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get()
+        if multi_engine:
+            validate_shared_slice_topology(len(hosts) * devices_per_host)
+        if not multi_engine or not os.environ.get("TORCH_TPU_TOPOLOGY"):
+            os.environ.pop("TORCH_TPU_TOPOLOGY", None)
         _set_torch_tpu_topology_env_multihost(
             hosts,
             base_port=int(os.environ.get("TORCH_TPU_BASE_PORT", 8070)),
-            devices_per_host=int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8)),
+            devices_per_host=devices_per_host,
             tpu_topology=os.environ.get("TPU_TOPOLOGY", ""),
         )
     elif "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ:
         # Single-host picks random free ports, so it must be computed once and
         # inherited by child ranks -- don't clobber an already-set value.
         _set_torch_tpu_topology_env_single(world_size)
+
+    if resolve_single_host_topology and envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+        # Only in workers, after placement and endpoint construction but before
+        # even topology discovery can import TorchTPU. Separate parents cannot
+        # share its PID-keyed local store; let each rank use the world store.
+        os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
 
     if (
         len(hosts) <= 1

@@ -198,6 +198,7 @@ def test_keyed_inputs_drop_only_placement_and_secrets():
         "SGLANG_GRPC_PORT": "1",
         "SGLANG_TPU_LOWERED_GRAPH_KEY_SALT": "pod-a",
         "SGLANG_RUN_ID": "sglang-run-1792005736.1178446-98414985",
+        "SGLANG_TPU_ICI_SLICE_ID": "tpu-slice-93ddc72e-5225-40f8-9328-b68ba688374b",
         "HOME": "/root",
         # In a singleton torch world these tell engines on different chips
         # apart; an entry's executable runs only on its own chips.
