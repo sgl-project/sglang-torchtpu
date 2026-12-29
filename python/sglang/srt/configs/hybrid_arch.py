@@ -76,11 +76,11 @@ def mamba2_config(model_config: ModelConfig):
         | FalconMambaConfig,
     ):
         return config
+    # Every layer has conv state; cache params need the runtime exec config.
     if isinstance(config, InklingModelConfig):
-        return config if config.mamba2_cache_params is not None else None
+        return config
     if isinstance(config, InklingMMConfig):
-        text_config = config.text_config
-        return text_config if text_config.mamba2_cache_params is not None else None
+        return config.text_config
     if isinstance(config, NemotronH_Nano_VL_V2_Config):
         return config.llm_config
 

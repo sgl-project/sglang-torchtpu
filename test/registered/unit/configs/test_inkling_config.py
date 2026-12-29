@@ -1,10 +1,12 @@
 """Output-only precision must not promote CPU head operands to FP32."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 from torch import nn
 
+from sglang.srt.configs.hybrid_arch import mamba2_config
 from sglang.srt.configs.inkling import InklingModelConfig
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.runtime_context import reset_context
@@ -54,6 +56,16 @@ class TestInklingHeadPrecision(CustomTestCase):
             rtol=0,
             atol=0,
         )
+
+
+class TestInklingHybridDetection(CustomTestCase):
+    def test_detects_conv_state_before_exec_config_is_published(self):
+        """Conv-state detection runs before the exec config is published."""
+        reset_context()
+        self.addCleanup(reset_context)
+        config = InklingModelConfig(vocab_size=2)
+        model_config = SimpleNamespace(hf_config=config, is_draft_model=False)
+        self.assertIs(mamba2_config(model_config), config)
 
 
 if __name__ == "__main__":
