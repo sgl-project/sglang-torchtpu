@@ -177,8 +177,6 @@ ${WEIGHTS_VOLUME}
                     - name: tmp
                       mountPath: /tmp
 ${WEIGHTS_MOUNT}
-                  securityContext:
-                    privileged: true
     - name: decode
       replicas: 1
       template:
@@ -291,5 +289,3 @@ ${WEIGHTS_VOLUME}
                     - name: tmp
                       mountPath: /tmp
 ${WEIGHTS_MOUNT}
-                  securityContext:
-                    privileged: true
