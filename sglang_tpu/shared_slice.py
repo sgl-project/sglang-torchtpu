@@ -18,7 +18,7 @@ import os
 import uuid
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 import torch.distributed as dist
@@ -291,6 +291,7 @@ class _State:
     store: Optional[dist.Store] = None
     slice_rank: int = -1
     session: Optional[EngineSession] = None
+    original_pallas_mesh: Optional[Callable] = None
 
 
 # a worker process joins the slice once, at backend init, before any weight-update group exists
@@ -312,8 +313,12 @@ def set_engine_session(session: EngineSession) -> None:
 
 
 def clear_engine_session(session: EngineSession) -> None:
-    if _state.session is session:
-        _state.session = None
+    if _state.session is not session:
+        return
+    if _state.original_pallas_mesh is not None:
+        torch.tpu.pallas.get_pallas_mesh = _state.original_pallas_mesh
+        _state.original_pallas_mesh = None
+    _state.session = None
 
 
 def default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
@@ -331,6 +336,7 @@ def default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
             process_group = tp_group
         return original(axis_names, mesh_shape, process_group)
 
+    _state.original_pallas_mesh = original
     torch.tpu.pallas.get_pallas_mesh = get_pallas_mesh
 
 

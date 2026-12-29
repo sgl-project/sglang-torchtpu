@@ -435,7 +435,15 @@ def test_borrowed_group_survives_cleanup_and_next_world_is_ordinary(monkeypatch)
     try:
         borrowed = dist.new_group([0], backend="gloo")
         session = shared_slice.EngineSession(0, 1, {(0,): borrowed})
+        # Exercise the real mesh override without initializing TPU hardware.
+        monkeypatch.setitem(sys.modules, "torch_tpu", SimpleNamespace())
+        original = Mock()
+        pallas = SimpleNamespace(get_pallas_mesh=original)
+        monkeypatch.setattr(torch, "tpu", SimpleNamespace(pallas=pallas), raising=False)
+        shared_slice.default_pallas_mesh_to_engine(borrowed, 1)
         shared_slice.set_engine_session(session)
+        pallas.get_pallas_mesh(("tp",))
+        original.assert_called_once_with(("tp",), None, borrowed)
         publish_build_topology(tp_size=1, pp_size=1)
         parallel_state.init_distributed_environment(
             world_size=1, rank=0, local_rank=0, backend="tpu_dist"
@@ -463,6 +471,7 @@ def test_borrowed_group_survives_cleanup_and_next_world_is_ordinary(monkeypatch)
         world = parallel_state.get_world_group()
         assert type(world) is parallel_state.GroupCoordinator
         assert world.device_group is not borrowed
+        assert pallas.get_pallas_mesh is original
     finally:
         parallel_state.destroy_distributed_environment()
 
