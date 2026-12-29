@@ -28,6 +28,14 @@ How: Registers optional ``HookType.AROUND`` wrappers when configured (> 0):
        backing tree or incremental seen session), and short prompts preallocate
        ahead of heavy cold starts with independent per-tier caps and HBM/usage
        safety gates.
+     - ``SGLANG_TPU_DECODE_DEFER_PREALLOC`` wraps
+       ``SchedulerDisaggregationDecodeMixin.process_decode_queue`` (activating
+       core's native ``defer_prealloc=True`` seam on single-stage overlap
+       decode so ``move_transferred`` runs before ``run_batch`` and
+       ``_preallocate_new_requests`` overlaps with the launched TPU forward)
+       and ``SchedulerDisaggregationDecodeMixin._preallocate_new_requests``
+       (entering ``KVFreeFence.launched_pending_batch`` while running between
+       ``run_batch`` and ``on_forward_launched``).
      Zero hooks are registered when all env vars are unset or disabled.
 Upstream PR or issue: none (TPU P/D tail-latency pacing hook; candidate seam on
                       DecodePreallocQueue / SchedulerDisaggregationDecodeMixin).
@@ -1643,6 +1651,79 @@ def make_prealloc_inflight_cap(
     return _cap_prealloc_inflight
 
 
+def make_defer_decode_prealloc_hook() -> Callable[..., Any]:
+    """Build an AROUND hook for ``SchedulerDisaggregationDecodeMixin.process_decode_queue``.
+
+    Activates core's native ``defer_prealloc=True`` seam on single-stage
+    overlap disaggregated Decode so ``move_transferred`` runs ahead of
+    ``run_batch(batch)`` and ``_preallocate_new_requests()`` (handshake drain,
+    Gloo ``all_reduce``, radix match/evict, prealloc, and prefix offer) runs
+    immediately after ``run_batch(batch)`` while the TPU executes the launched
+    forward asynchronously.
+
+    Falls back unchanged to the caller's ``defer_prealloc`` flag whenever
+    ``defer_prealloc`` is already ``True``, overlap is disabled
+    (``event_loop_normal_disagg_decode`` ignores the return value),
+    ``pp_size > 1`` (PP decode uses ``event_loop_pp_disagg_decode``),
+    HiSparse is enabled, or ``disaggregation_decode_host_receive_threshold != 1``.
+    """
+
+    def _defer_decode_prealloc(
+        original_fn: Callable[..., Any],
+        self: Any,
+        defer_prealloc: bool = False,
+        *args: Any,
+        **kwargs: Any,
+    ) -> bool:
+        from sglang.srt.runtime_context import get_disagg, get_parallel
+
+        if (
+            defer_prealloc
+            or not bool(getattr(self, "enable_overlap", False))
+            or get_parallel().pp_size > 1
+            or getattr(self, "enable_hisparse", False)
+            or get_disagg().disaggregation_decode_host_receive_threshold != 1
+        ):
+            return original_fn(self, defer_prealloc=defer_prealloc, *args, **kwargs)
+
+        return bool(original_fn(self, defer_prealloc=True, *args, **kwargs))
+
+    _defer_decode_prealloc.__name__ = "defer_decode_prealloc"
+    return _defer_decode_prealloc
+
+
+def make_defer_prealloc_fence_hook() -> Callable[..., Any]:
+    """Build an AROUND hook for ``SchedulerDisaggregationDecodeMixin._preallocate_new_requests``.
+
+    In ``event_loop_overlap_disagg_decode``, deferred preallocation runs after
+    ``self.run_batch(batch)`` and before ``on_forward_launched(result)``.
+    Entering ``KVFreeFence.launched_pending_batch()`` ensures the fence can
+    safely synchronize and release pages freed and tagged for that
+    already-launched forward when eviction + allocation hits HBM pressure,
+    while preserving full hold protection on the fast path.
+    """
+
+    def _defer_prealloc_fence(
+        original_fn: Callable[..., Any],
+        self: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        fence = getattr(self, "kv_free_fence", None)
+        launched_ctx = (
+            getattr(fence, "launched_pending_batch", None)
+            if fence is not None
+            else None
+        )
+        if callable(launched_ctx):
+            with launched_ctx():
+                return original_fn(self, *args, **kwargs)
+        return original_fn(self, *args, **kwargs)
+
+    _defer_prealloc_fence.__name__ = "defer_prealloc_fence"
+    return _defer_prealloc_fence
+
+
 def hook_specs(
     *,
     max_admit_per_step: int | None = None,
@@ -1656,6 +1737,7 @@ def hook_specs(
     max_prealloc_hbm_ratio: float | None = None,
     prealloc_max_full_usage: float | None = None,
     prealloc_tier0_bypass_slots: int | None = None,
+    defer_decode_prealloc: bool | None = None,
 ) -> list[tuple[str, Any, HookType]]:
     """Return enabled AROUND pacing hook specs."""
     admit_limit = (
@@ -1713,7 +1795,27 @@ def hook_specs(
         if prealloc_tier0_bypass_slots is None
         else int(prealloc_tier0_bypass_slots)
     )
+    defer_prealloc = (
+        envs.SGLANG_TPU_DECODE_DEFER_PREALLOC.get()
+        if defer_decode_prealloc is None
+        else bool(defer_decode_prealloc)
+    )
     specs: list[tuple[str, Any, HookType]] = []
+    if defer_prealloc:
+        specs.append(
+            (
+                "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue",
+                make_defer_decode_prealloc_hook(),
+                HookType.AROUND,
+            )
+        )
+        specs.append(
+            (
+                "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin._preallocate_new_requests",
+                make_defer_prealloc_fence_hook(),
+                HookType.AROUND,
+            )
+        )
     if admit_limit > 0 or sigma_seq_limit > 0:
         specs.append(
             (

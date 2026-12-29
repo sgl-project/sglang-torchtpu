@@ -1935,3 +1935,530 @@ def test_physical_kv_fit_guard_prevents_hol_blocking_and_prunes_aborted(monkeypa
     assert "aborted-req" not in state.first_seen_dispatch
     assert "aborted-req" not in state.probe_cache
     assert [dr.req.rid for dr in q.queue.items()] == ["c-600k-aged"]
+
+
+def test_defer_decode_prealloc_default_off_registers_zero_hooks():
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.hooks import _collect_runtime_hooks
+
+    assert tpu_envs.SGLANG_TPU_DECODE_DEFER_PREALLOC.get() is False
+    assert hook_specs() == []
+    targets = {target for target, _, _ in _collect_runtime_hooks()}
+    assert (
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue"
+        not in targets
+    )
+    assert (
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin._preallocate_new_requests"
+        not in targets
+    )
+
+
+def test_defer_decode_prealloc_registration():
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.hooks import _collect_runtime_hooks
+
+    with tpu_envs.SGLANG_TPU_DECODE_DEFER_PREALLOC.override(True):
+        specs = hook_specs()
+        assert len(specs) == 2
+        assert {t.rsplit(".", 1)[-1] for t, _, _ in specs} == {
+            "process_decode_queue",
+            "_preallocate_new_requests",
+        }
+        assert all(ht is HookType.AROUND for _, _, ht in specs)
+
+        runtime_targets = {target for target, _, _ in _collect_runtime_hooks()}
+        assert (
+            "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue"
+            in runtime_targets
+        )
+        assert (
+            "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin._preallocate_new_requests"
+            in runtime_targets
+        )
+
+
+@pytest.mark.parametrize(
+    ("polling_interval", "polling_count", "retracted", "expected_ret", "expected_ops"),
+    [
+        # Polling step, no retractions: defers prealloc and runs move_transferred.
+        (4, 3, [], True, ["move_transferred"]),
+        # Non-polling step: skips both and returns False.
+        (4, 0, [], False, []),
+        # Polling step with retracted requests: runs move_transferred only, returns False.
+        (4, 3, ["retracted-req"], False, ["move_transferred"]),
+    ],
+    ids=[
+        "polling_step_defers_prealloc",
+        "non_polling_step_returns_false",
+        "retracted_queue_returns_false",
+    ],
+)
+def test_defer_decode_prealloc_overlap_pp1_returns_due_status(
+    monkeypatch,
+    polling_interval: int,
+    polling_count: int,
+    retracted: list[str],
+    expected_ret: bool,
+    expected_ops: list[str],
+):
+    from sglang.srt import runtime_context
+    from sglang.srt.disaggregation import decode as decode_mod
+    from sglang.srt.disaggregation.decode import SchedulerDisaggregationDecodeMixin
+    from sglang_tpu.hooks.decode_admission_pacing import (
+        make_defer_decode_prealloc_hook,
+    )
+
+    fake_disagg = lambda: SimpleNamespace(
+        disaggregation_decode_host_receive_threshold=1,
+        disaggregation_decode_enable_offload_kvcache=False,
+        disaggregation_decode_polling_interval=polling_interval,
+    )
+    monkeypatch.setattr(runtime_context, "get_disagg", fake_disagg)
+    monkeypatch.setattr(decode_mod, "get_disagg", fake_disagg)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(pp_size=1),
+    )
+
+    ops: list[str] = []
+    observed_defer_args: list[bool] = []
+    real_pdq = SchedulerDisaggregationDecodeMixin.process_decode_queue
+
+    def _spy_pdq(self, defer_prealloc: bool = False) -> bool:
+        observed_defer_args.append(defer_prealloc)
+        return real_pdq(self, defer_prealloc=defer_prealloc)
+
+    sched = SimpleNamespace(
+        enable_overlap=True,
+        enable_hisparse=False,
+        enable_decode_hicache=False,
+        scheduler_stage_metrics=None,
+        tree_cache=SimpleNamespace(linker=None),
+        polling_count=polling_count,
+        polling_interval=polling_interval,
+        waiting_queue=[],
+        disagg_decode_prealloc_queue=SimpleNamespace(
+            retracted_queue=retracted,
+            publish_pending_destinations=lambda: None,
+            move_resumed=lambda _wq: None,
+        ),
+        disagg_decode_transfer_queue=SimpleNamespace(
+            resolve_deferred_releases=lambda: None,
+            publish_pending_metadata=lambda: None,
+            move_transferred=lambda _wq: (ops.append("move_transferred"), [])[1],
+        ),
+        _preallocate_new_requests=lambda: ops.append("preallocate"),
+    )
+
+    hook = make_defer_decode_prealloc_hook()
+    ret = hook(_spy_pdq, sched, defer_prealloc=False)
+    assert observed_defer_args == [True]
+    assert ret is expected_ret
+    assert ops == expected_ops
+
+
+@pytest.mark.parametrize(
+    (
+        "caller_defer",
+        "enable_overlap",
+        "pp_size",
+        "enable_hisparse",
+        "host_receive_threshold",
+        "expected_defer_arg",
+    ),
+    [
+        # Already deferred by caller -> pass through True unchanged.
+        (True, True, 1, False, 1, True),
+        # Non-overlap mode (event_loop_normal_disagg_decode ignores return value) -> False.
+        (False, False, 1, False, 1, False),
+        # PP > 1 (event_loop_pp_disagg_decode) -> False.
+        (False, True, 2, False, 1, False),
+        # HiSparse enabled -> False.
+        (False, True, 1, True, 1, False),
+        # Host receive threshold != 1 -> False.
+        (False, True, 1, False, 0.5, False),
+    ],
+    ids=[
+        "caller_already_deferred",
+        "non_overlap_falls_back",
+        "pp_gt_1_falls_back",
+        "hisparse_falls_back",
+        "host_receive_threshold_falls_back",
+    ],
+)
+def test_defer_decode_prealloc_safety_guards_fallback(
+    monkeypatch,
+    caller_defer: bool,
+    enable_overlap: bool,
+    pp_size: int,
+    enable_hisparse: bool,
+    host_receive_threshold: float,
+    expected_defer_arg: bool,
+):
+    from sglang.srt import runtime_context
+    from sglang_tpu.hooks.decode_admission_pacing import (
+        make_defer_decode_prealloc_hook,
+    )
+
+    monkeypatch.setattr(
+        runtime_context,
+        "get_disagg",
+        lambda: SimpleNamespace(
+            disaggregation_decode_host_receive_threshold=host_receive_threshold
+        ),
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(pp_size=pp_size),
+    )
+
+    seen_defer: list[bool] = []
+    preallocated: list[bool] = []
+
+    def _orig_pdq(self, defer_prealloc: bool = False) -> bool:
+        seen_defer.append(defer_prealloc)
+        if not defer_prealloc:
+            preallocated.append(True)
+            return False
+        return True
+
+    sched = SimpleNamespace(
+        enable_overlap=enable_overlap,
+        enable_hisparse=enable_hisparse,
+    )
+    hook = make_defer_decode_prealloc_hook()
+    ret = hook(_orig_pdq, sched, defer_prealloc=caller_defer)
+    assert seen_defer == [expected_defer_arg]
+    assert ret is expected_defer_arg
+    assert preallocated == ([] if expected_defer_arg else [True])
+
+
+def test_defer_decode_prealloc_end_to_end_overlap_ordering_and_kv_free_fence(
+    monkeypatch,
+):
+    """End-to-end ordering + real KVFreeFence test over the real
+    ``event_loop_overlap_disagg_decode`` and ``process_decode_queue`` methods:
+    1. ``move_transferred`` runs before ``run_batch``.
+    2. ``_preallocate_new_requests`` runs AFTER ``run_batch`` and BEFORE
+       ``kv_free_fence.on_forward_launched``.
+    3. Fast-path prealloc holds recently freed pages at tag N and allocates
+       free pages with zero device sync, releasing tag-N pages on
+       ``on_forward_done``.
+    4. High-pressure eviction inside deferred prealloc safely synchronizes
+       and releases tag-N pages via ``launched_pending_batch()`` without
+       failing allocation or violating ``on_forward_launched`` /
+       ``on_forward_done`` invariants.
+    5. Idle steps (``batch is None``) still run deferred prealloc immediately.
+    """
+    from types import MethodType
+
+    import torch
+
+    from sglang.srt import runtime_context
+    from sglang.srt.disaggregation import decode as decode_mod
+    from sglang.srt.disaggregation.decode import (
+        SchedulerDisaggregationDecodeMixin,
+        alloc_for_decode_prealloc,
+    )
+    from sglang.srt.managers.schedule_batch import ReqKvInfo
+    from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+    from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+    from sglang_tpu.hooks.decode_admission_pacing import (
+        make_defer_decode_prealloc_hook,
+        make_defer_prealloc_fence_hook,
+    )
+    from sglang_tpu.kv_free_fence import install_kv_free_fence
+
+    fake_disagg = lambda: SimpleNamespace(
+        disaggregation_decode_host_receive_threshold=1,
+        disaggregation_decode_enable_offload_kvcache=False,
+        disaggregation_decode_polling_interval=2,
+    )
+    monkeypatch.setattr(runtime_context, "get_disagg", fake_disagg)
+    monkeypatch.setattr(decode_mod, "get_disagg", fake_disagg)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(pp_size=1),
+    )
+
+    page = 4
+    num_pages = 4
+    sync_log: list[str] = []
+    allocator = TpuPagedTokenToKVPoolAllocator(
+        size=num_pages * page,
+        page_size=page,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=None,
+        need_sort=False,
+    )
+    fence = install_kv_free_fence(
+        allocator,
+        synchronize_device=lambda: sync_log.append("device_sync"),
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+        copies_draft_tail=False,
+    )
+    storage = kv_storage_of(
+        ReqToTokenPool(
+            size=4,
+            max_context_len=num_pages * page,
+            device="cpu",
+            enable_memory_saver=False,
+        ),
+        allocator,
+    )
+
+    def _pages_of(locs: torch.Tensor) -> set[int]:
+        return set((locs[::page] // page).tolist())
+
+    def _do_prealloc(n_pages: int) -> torch.Tensor | None:
+        return alloc_for_decode_prealloc(
+            storage,
+            allocator,
+            req=SimpleNamespace(kv=ReqKvInfo()),
+            fill_len=n_pages * page,
+            delta_len=n_pages * page,
+            prefix_len=0,
+            total_prefix_len=0,
+            prefix_indices=None,
+            uses_swa_tail=False,
+            window_tails={},
+        )
+
+    # Pre-allocate 2 pages owned by active / recently finished requests.
+    held_fast_locs = allocator.alloc(page)
+    held_pressure_locs = allocator.alloc(page)
+    assert held_fast_locs is not None and held_pressure_locs is not None
+
+    step_traces: dict[int, list[str]] = {}
+    prealloc_allocs: dict[int, torch.Tensor | None] = {}
+    # 5 iterations:
+    # 1: non-polling, active batch -> forward 1 launched
+    # 2: polling, active batch -> fast-path deferred prealloc (frees 1 page
+    #    held at tag 2, allocates 1 free page without device sync)
+    # 3: non-polling, active batch -> processes forward 2 -> releases tag-2 page
+    # 4: polling, active batch -> pressure deferred prealloc (frees 1 page held
+    #    at tag 4, allocates 3 pages requiring tag-4 page -> device syncs & succeeds!)
+    # 5: non-polling, idle (batch=None) -> processes forward 4 cleanly
+    # 6: polling, idle (batch=None) -> deferred prealloc runs in else branch
+    total_steps = 6
+    idle_steps = {5, 6}
+    step_num = [0]
+
+    defer_hook = make_defer_decode_prealloc_hook()
+    fence_hook = make_defer_prealloc_fence_hook()
+    orig_pdq = SchedulerDisaggregationDecodeMixin.process_decode_queue
+
+    # Instrument fence lifecycle methods to record exact ordering while
+    # invoking the real KVFreeFence implementation.
+    orig_on_formed = fence.on_batch_formed
+    orig_on_launched = fence.on_forward_launched
+    orig_on_done = fence.on_forward_done
+
+    def _traced_on_formed():
+        step_traces[step_num[0]].append("on_batch_formed")
+        return orig_on_formed()
+
+    def _traced_on_launched(res):
+        step_traces[step_num[0]].append("on_forward_launched")
+        return orig_on_launched(res)
+
+    def _traced_on_done(res):
+        step_traces[step_num[0]].append("on_forward_done")
+        return orig_on_done(res)
+
+    fence.on_batch_formed = _traced_on_formed
+    fence.on_forward_launched = _traced_on_launched
+    fence.on_forward_done = _traced_on_done
+
+    class _FakeBatch:
+        def __init__(self, step: int) -> None:
+            self.step = step
+
+        def copy(self):
+            return self
+
+    class _FakeScheduler:
+        enable_overlap = True
+        enable_hisparse = False
+        enable_decode_hicache = False
+        scheduler_stage_metrics = None
+        gracefully_exit = False
+        chunked_req = None
+        running_batch = None
+        pause_state = SimpleNamespace(paused=False)
+        tree_cache = SimpleNamespace(linker=None)
+        waiting_queue: list[object] = []
+        kv_free_fence = fence
+        ngram_embedding_manager = SimpleNamespace(
+            prepare_for_forward=lambda batch, chunked_req=None: batch
+        )
+        invariant_checker = SimpleNamespace(run=lambda _phase, _batch: None)
+
+        def __init__(self) -> None:
+            self.disagg_decode_prealloc_queue = SimpleNamespace(
+                retracted_queue=[],
+                prefetch_prefill_dp_rank_queries=lambda: None,
+                publish_pending_destinations=lambda: None,
+                move_resumed=lambda _wq: None,
+            )
+            self.disagg_decode_transfer_queue = SimpleNamespace(
+                staging_handler=None,
+                resolve_deferred_releases=lambda: None,
+                publish_pending_metadata=lambda: None,
+                move_transferred=self._move_transferred,
+            )
+
+        def _move_transferred(self, _wq):
+            step_traces[step_num[0]].append("move_transferred")
+            return []
+
+        def increment_scheduler_iterations(self):
+            step_num[0] += 1
+            step_traces[step_num[0]] = []
+
+        def ingest_requests(self):
+            pass
+
+        def should_process_last_batch_early(self, _last_batch):
+            return False
+
+        def get_next_disagg_decode_batch_to_run(self, running_batch=None):
+            step_traces[step_num[0]].append("get_next_batch")
+            b = None if step_num[0] in idle_steps else _FakeBatch(step_num[0])
+            return SimpleNamespace(running_batch=b, batch_to_run=b)
+
+        def _flush_staging_scatters(self):
+            pass
+
+        def _apply_war_barrier(self):
+            pass
+
+        def run_batch(self, batch):
+            step_traces[step_num[0]].append(f"run_batch:{batch.step}")
+            return SimpleNamespace(
+                step=batch.step,
+                copy_done=SimpleNamespace(
+                    query=lambda: False,
+                    synchronize=lambda: None,
+                ),
+            )
+
+        def _raw_preallocate(self):
+            s = step_num[0]
+            step_traces[s].append(f"preallocate:{s}")
+            if s == 2:
+                # Fast path: evict 1 recently written page (held at tag 2),
+                # allocate 1 from free_pages without any device sync.
+                allocator.free(held_fast_locs)
+                assert allocator.held_pages.num_pages == 1
+                locs = _do_prealloc(1)
+                assert locs is not None
+                assert not (_pages_of(locs) & _pages_of(held_fast_locs))
+                assert sync_log == []
+                prealloc_allocs[s] = locs
+                # Free the allocated page once forward 2 retires in step 3
+                # by keeping track of it on self.
+                self._step2_locs = locs
+            elif s == 4:
+                # High-pressure path: free step2's page (held at tag 4) +
+                # held_pressure_locs (held at tag 4), then demand all 4 pages
+                # -> requires releasing tag-4 pages via launched_pending_batch!
+                allocator.free(self._step2_locs)
+                allocator.free(held_pressure_locs)
+                assert allocator.held_pages.num_pages >= 2
+                locs = _do_prealloc(num_pages)
+                assert locs is not None
+                assert _pages_of(held_pressure_locs) <= _pages_of(locs)
+                assert sync_log == ["device_sync"]
+                prealloc_allocs[s] = locs
+                allocator.free(locs)
+            elif s == 6:
+                # Idle deferred prealloc (batch is None).
+                locs = _do_prealloc(1)
+                assert locs is not None
+                prealloc_allocs[s] = locs
+                allocator.free(locs)
+
+        def _preallocate_new_requests(self):
+            return fence_hook(lambda s: s._raw_preallocate(), self)
+
+        def process_decode_queue(self, defer_prealloc: bool = False) -> bool:
+            return defer_hook(orig_pdq, self, defer_prealloc=defer_prealloc)
+
+        def process_batch_result(self, batch, result):
+            step_traces[step_num[0]].append(f"process_result:{batch.step}")
+            self.kv_free_fence.on_forward_done(result)
+
+        def launch_batch_sample_if_needed(self, _res, _batch):
+            if step_num[0] >= total_steps:
+                self.gracefully_exit = True
+
+        def on_idle(self):
+            step_traces[step_num[0]].append("on_idle")
+
+    sched = _FakeScheduler()
+    sched.event_loop_overlap_disagg_decode = MethodType(
+        SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode,
+        sched,
+    )
+    sched.event_loop_overlap_disagg_decode()
+
+    # Step 2 (polling, active): move_transferred precedes run_batch, and
+    # preallocate runs strictly AFTER run_batch and BEFORE on_forward_launched.
+    assert step_traces[2] == [
+        "move_transferred",
+        "get_next_batch",
+        "on_batch_formed",
+        "run_batch:2",
+        "preallocate:2",
+        "on_forward_launched",
+        "process_result:1",
+        "on_forward_done",
+    ]
+    # Step 3 retired forward 2 (releasing tag-2 held page).
+    assert "on_forward_done" in step_traces[3]
+    # Step 4 (polling, high-pressure eviction): same exact ordering, device sync
+    # released tag-4 pages cleanly, and on_forward_launched + step 5's
+    # on_forward_done completed with zero fence errors.
+    assert step_traces[4] == [
+        "move_transferred",
+        "get_next_batch",
+        "on_batch_formed",
+        "run_batch:4",
+        "preallocate:4",
+        "on_forward_launched",
+        "process_result:3",
+        "on_forward_done",
+    ]
+    assert step_traces[5] == [
+        "get_next_batch",
+        "process_result:4",
+        "on_forward_done",
+    ]
+    # Step 6 (polling, idle): deferred prealloc still runs in the else branch.
+    assert step_traces[6] == [
+        "move_transferred",
+        "get_next_batch",
+        "preallocate:6",
+        "on_idle",
+    ]
+    assert allocator.held_pages.num_pages == 0
+    assert fence._in_flight == type(fence._in_flight)()
+
+
+def test_defer_decode_prealloc_excluded_from_compile_cache_key():
+    from sglang_tpu import compile_cache
+    from sglang_tpu.envs import envs as tpu_envs
+
+    with tpu_envs.SGLANG_TPU_DECODE_DEFER_PREALLOC.override(False):
+        digest_off = compile_cache.tpu_kernel_inputs_digest()
+    with tpu_envs.SGLANG_TPU_DECODE_DEFER_PREALLOC.override(True):
+        digest_on = compile_cache.tpu_kernel_inputs_digest()
+    assert digest_on == digest_off
