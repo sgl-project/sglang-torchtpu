@@ -4081,9 +4081,9 @@ class ServingChatTestCase(CustomTestCase):
             first_chunk_call.tool_index = 0
             first_chunk_call.name = "get_weather"
             first_chunk_call.parameters = ""
-            parser_instance.parse_stream_chunk.side_effect = [
-                ("", [first_chunk_call]),
-                ("", []),
+            parser_instance.parse_stream_segments.side_effect = [
+                [("", [first_chunk_call])],
+                [("", [])],
             ]
 
             async def collect_first_tool_chunk():

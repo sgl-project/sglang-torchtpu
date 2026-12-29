@@ -239,7 +239,7 @@ class FunctionCallParser:
         Each segment is sent text first, then calls; the segments are in
         generation order.
         """
-        if not self.tools:
+        if not self.tools and not self.detector.parses_without_tools():
             return [(chunk_text, [])]
         return [
             (result.normal_text, result.calls)
