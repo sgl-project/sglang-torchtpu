@@ -48,6 +48,7 @@ import torch
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.mamba_pool import TpuMambaPool
+from sglang_tpu.unified_dsa_kda_ops import gather_page_rows, scatter_page_rows
 
 logger = logging.getLogger(__name__)
 
@@ -361,10 +362,10 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         for buf, cols, heads in lay.placement[layer_idx]:
             nope, index = self._buffers(buf)
             k = len(cols)
-            pages = units[:, cols[0] : cols[0] + k].reshape(-1).long()
-            rec = nope.index_select(0, pages).reshape(b, k, d_k, -1)
+            pages = units[:, cols[0] : cols[0] + k].reshape(-1)
+            rec = gather_page_rows(nope, pages).reshape(b, k, d_k, -1)
             rec = rec.view(torch.float32)[..., :d_v]
-            conv = index.index_select(0, pages).reshape(b, k, -1)
+            conv = gather_page_rows(index, pages).reshape(b, k, -1)
             conv = conv[..., : lay.conv_chunk_bytes].view(torch.float32)
             if tuple(heads) == tuple(range(n_v)):
                 whole = (conv, rec)
@@ -399,7 +400,7 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         for buf, cols, heads in lay.placement[layer_idx]:
             nope, index = self._buffers(buf)
             k = len(cols)
-            pages = units[:, cols[0] : cols[0] + k].reshape(-1).long()
+            pages = units[:, cols[0] : cols[0] + k].reshape(-1)
             if tuple(heads) == tuple(range(n_v)):
                 rec_h, conv_h = rec, conv
             else:
@@ -410,12 +411,12 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
                 rec_bytes = torch.nn.functional.pad(
                     rec_bytes, (0, row_bytes - rec_bytes.shape[-1])
                 )
-            nope.index_copy_(0, pages, rec_bytes.reshape(b * k, *nope.shape[1:]))
+            scatter_page_rows(nope, pages, rec_bytes.reshape(b * k, *nope.shape[1:]))
             conv_bytes = conv_h.contiguous().view(torch.uint8)
             conv_bytes = torch.nn.functional.pad(
                 conv_bytes, (0, lay.index_page_bytes - lay.conv_chunk_bytes)
             )
-            index.index_copy_(0, pages, conv_bytes.reshape(b * k, *index.shape[1:]))
+            scatter_page_rows(index, pages, conv_bytes.reshape(b * k, *index.shape[1:]))
 
     # -- slot copies (radix copy-on-write) --
 
@@ -491,10 +492,8 @@ def compiled_page_copy():
     pools = _CallStates()
 
     def copy(src, dst):
-        src = src.long()
-        dst = dst.long()
         for buf in pools.states:
-            buf.index_copy_(0, dst, buf.index_select(0, src))
+            scatter_page_rows(buf, dst, gather_page_rows(buf, src))
         return src[:1]
 
     compiled = direct_compile(
