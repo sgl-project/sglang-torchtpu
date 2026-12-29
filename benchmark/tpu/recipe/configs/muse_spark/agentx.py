@@ -207,7 +207,7 @@ def config_for(
             "mem_fraction_static": 0.95,
             "swa_full_tokens_ratio": 0.0625,
             "enable_hierarchical_cache": True,
-            "hicache_io_backend": "raiden",
+            "hicache_io_backend": "tpu-sync",
             "hicache_mem_layout": "page_first_fused",
             # Host pool = ratio x device pool per rank; an explicit size (GB per
             # rank) overrides the ratio.

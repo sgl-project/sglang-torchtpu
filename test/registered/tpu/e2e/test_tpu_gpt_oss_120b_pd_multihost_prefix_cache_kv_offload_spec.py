@@ -89,7 +89,7 @@ QUANTIZATION = ""
 KV_CACHE_DTYPE = "bfloat16"
 MAX_TOTAL_TOKENS = 8192
 MAX_RUNNING_REQUESTS = 16
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 HICACHE_RATIO = "2"
 CACHE_TARGET_WORDS = int(E("CACHE_PROBE_TARGET_WORDS", "2048"))
 CACHE_FILLER_WORDS = int(E("CACHE_PROBE_FILLER_WORDS", "2048"))
@@ -281,7 +281,7 @@ def build_prefill_env(
         "--hicache-ratio",
         values.get("HICACHE_RATIO", HICACHE_RATIO),
         "--hicache-io-backend",
-        "raiden",
+        "tpu-sync",
         "--hicache-mem-layout",
         "page_first_fused",
         "--enable-cache-report",
@@ -649,7 +649,9 @@ class TestPdGptOss120bConfiguration(unittest.TestCase):
     def test_both_engines_use_raiden_transfer_backend(self) -> None:
         for env_fn in (build_prefill_env, build_decode_env):
             env = env_fn(2, env={})
-            self.assertIn("--disaggregation-transfer-backend raiden", env["EXTRA_ARGS"])
+            self.assertIn(
+                "--disaggregation-transfer-backend tpu-sync", env["EXTRA_ARGS"]
+            )
             self.assertIn("--skip-server-warmup", env["EXTRA_ARGS"])
             self.assertIn("--sampling-backend pytorch", env["EXTRA_ARGS"])
             self.assertIn("--reasoning-parser gpt-oss", env["EXTRA_ARGS"])
@@ -681,7 +683,7 @@ class TestPdGptOss120bConfiguration(unittest.TestCase):
             self.assertEqual(env["TPU_COMPILE_BS"], "1 2 4 16")
         prefill_args = build_prefill_env(2, env={})["EXTRA_ARGS"]
         self.assertIn("--enable-hierarchical-cache", prefill_args)
-        self.assertIn("--hicache-io-backend raiden", prefill_args)
+        self.assertIn("--hicache-io-backend tpu-sync", prefill_args)
         self.assertIn("--hicache-mem-layout page_first_fused", prefill_args)
         self.assertIn("--enable-cache-report", prefill_args)
 

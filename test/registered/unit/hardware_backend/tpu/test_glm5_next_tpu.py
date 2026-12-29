@@ -173,7 +173,7 @@ class TestGlm5NextTpu(unittest.TestCase):
         self.assertEqual(args["mamba_radix_cache_strategy"], "extra_buffer")
         self.assertEqual(args["hybrid_cache_checkpoints_level"], 2)
         self.assertTrue(args["enable_hierarchical_cache"])
-        self.assertEqual(args["hicache_io_backend"], "raiden")
+        self.assertEqual(args["hicache_io_backend"], "tpu-sync")
         host_states = round(args["max_mamba_cache_size"] * args["hicache_ratio"])
         self.assertLessEqual(
             args["max_total_tokens"], host_states * args["context_length"]

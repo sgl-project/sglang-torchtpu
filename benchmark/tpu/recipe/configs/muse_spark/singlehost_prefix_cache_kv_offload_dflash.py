@@ -22,7 +22,7 @@ CONFIG["server_args"].update(
     speculative_draft_model_path="/weights/Muse-Spark-Open-DFlash2",
     speculative_num_draft_tokens=8,
     enable_hierarchical_cache=True,
-    hicache_io_backend="raiden",
+    hicache_io_backend="tpu-sync",
     hicache_mem_layout="page_first_fused",
     hicache_write_policy="write_through",
     hicache_ratio=3,
