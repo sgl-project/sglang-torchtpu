@@ -12,6 +12,7 @@ from typing import Any
 
 import torch
 
+from sglang.srt.layers.quantization.fp8 import _require_fp4_dtype
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -61,8 +62,10 @@ def prepare_tpu_online_fp8_moe_weights(
     )
 
 
-def finalize_tpu_fp8_moe_after_loading(method: Any, layer: torch.nn.Module) -> None:
-    """Run fused-RS selection and dispatcher quant config setup after online TPU FP8 MoE.
+def finalize_tpu_fp8_moe_after_loading(
+    method: Any, layer: torch.nn.Module, *, fp4_experts: bool
+) -> None:
+    """Run fused-RS selection and dispatcher quant config setup after online TPU FP8 or FP4 MoE.
 
     Mirrors the fused-RS selection of TpuFp8MoEMethod._prepare_weights_for_backend
     and the dispatcher setup of Fp8MoEMethod.process_weights_after_loading, which
@@ -105,7 +108,8 @@ def finalize_tpu_fp8_moe_after_loading(method: Any, layer: torch.nn.Module) -> N
             else {
                 **build_dispatcher_quant_config(
                     layer,
-                    layer.w13_weight.dtype,
+                    # Semantic, as core reports its own uint8-packed FP4 experts.
+                    _require_fp4_dtype() if fp4_experts else layer.w13_weight.dtype,
                     method._aiter_moe_quant_type(),
                     gate_up_interleaved=getattr(
                         layer, "_aiter_gate_up_interleaved", None

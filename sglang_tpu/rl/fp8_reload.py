@@ -11,7 +11,8 @@ fp8_reload_hooks
   How: Before post-processing, record each weight/scale's checkpoint shape. Since
        post-processing keeps every Parameter object (dropped scales are parked),
        restore gives those same objects, loaders included, their checkpoint shapes
-       back. Online channelwise MoE post-processing runs rl.online_fp8_moe. Restored
+       back. Online channelwise MoE post-processing runs rl.online_fp8_moe, or
+       rl.online_fp4_moe with SGLANG_TPU_ONLINE_FP4_EXPERTS=1. Restored
        weights start as NaN, and postprocess_weights fails the reload if one stays
        unwritten.
   Upstream PR or issue: sgl-project/sglang-torchtpu#2431 (TPU online FP8 RL weight reload).
@@ -96,6 +97,11 @@ def process_fp8_moe_after_load(original_fn, self, layer):
         queue_reload_sentinel_checks,
         record_reload_shapes,
     )
+    from sglang_tpu.rl.online_fp4_moe import (
+        online_fp4_experts_enabled,
+        prepare_tpu_online_fp4_moe_weights,
+        refuse_online_fp4_experts,
+    )
     from sglang_tpu.rl.online_fp8_moe import (
         finalize_tpu_fp8_moe_after_loading,
         prepare_tpu_online_fp8_moe_weights,
@@ -104,10 +110,18 @@ def process_fp8_moe_after_load(original_fn, self, layer):
     queue_reload_sentinel_checks(layer)
     if not self.is_fp4_expert and not self.use_mxfp8:
         record_reload_shapes(layer, MOE_RELOAD_PARAMS)
+    fp4_experts = online_fp4_experts_enabled()
     if _is_online_channelwise_moe(self):
-        prepare_tpu_online_fp8_moe_weights(layer)
-        finalize_tpu_fp8_moe_after_loading(self, layer)
+        if fp4_experts:
+            prepare_tpu_online_fp4_moe_weights(layer)
+        else:
+            prepare_tpu_online_fp8_moe_weights(layer)
+        finalize_tpu_fp8_moe_after_loading(self, layer, fp4_experts=fp4_experts)
         return None
+    if fp4_experts:
+        refuse_online_fp4_experts(
+            "a block-FP8, FP8-serialized, MXFP8 or FP4-checkpoint MoE layer"
+        )
     return original_fn(self, layer)
 
 
