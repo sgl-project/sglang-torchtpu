@@ -91,6 +91,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _decode_top_logprob_rows(rows: list) -> list:
+    """Store a decode step's top logprob rows: NumPy arrays when every row is a host
+    tensor of one width, else lists of Python numbers.
+
+    A request keeps one row per output token until it finishes, so lists cost
+    2 * k Python objects per token; under RL top-k collection that is ~10^8
+    objects per scheduler, and garbage collection over them stalls decode.
+    """
+    if not all(torch.is_tensor(r) and r.device.type == "cpu" for r in rows) or (
+        len({r.shape for r in rows}) != 1
+    ):
+        return [r.tolist() for r in rows]
+    # A request can outlive the batch or reuse its pinned buffer. Keep only its row.
+    # NumPy cannot represent BF16 directly. Widening it already makes a copy.
+    return [
+        r.float().numpy() if r.dtype == torch.bfloat16 else r.numpy().copy()
+        for r in rows
+    ]
+
+
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     """Return the padded per-request width in flattened speculative output."""
     stride = result.speculative_output_stride
@@ -1324,12 +1344,12 @@ class SchedulerBatchResultProcessor:
         if batch.return_logprob:
             next_token_logprobs = logits_output.next_token_logprobs.tolist()
             if logits_output.next_token_top_logprobs_val:
-                logits_output.next_token_top_logprobs_val = [
-                    v.tolist() for v in logits_output.next_token_top_logprobs_val
-                ]
-                logits_output.next_token_top_logprobs_idx = [
-                    x.tolist() for x in logits_output.next_token_top_logprobs_idx
-                ]
+                logits_output.next_token_top_logprobs_val = _decode_top_logprob_rows(
+                    logits_output.next_token_top_logprobs_val
+                )
+                logits_output.next_token_top_logprobs_idx = _decode_top_logprob_rows(
+                    logits_output.next_token_top_logprobs_idx
+                )
 
             if logits_output.next_token_token_ids_logprobs_val:
                 logits_output.next_token_token_ids_logprobs_val = [
