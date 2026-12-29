@@ -19,7 +19,13 @@ from unittest.mock import MagicMock, patch  # noqa: E402
 
 import torch  # noqa: E402
 
-from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E402
+from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
+from sglang.srt.managers.scheduler_pp_mixin import (  # noqa: E402
+    PPBatchMetadata,
+    SchedulerPPMixin,
+    _pp_exchange_outputs_before_forward,
+)
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa: E402
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (  # noqa: E402
     SpecAuxHiddenStateConfig,
@@ -36,6 +42,8 @@ from sglang_tpu.compilation.decoder_compile_policy import (  # noqa: E402
 )
 from sglang_tpu.hooks import pp_output_copy  # noqa: E402
 from sglang_tpu.hooks.pp_output_copy import PPOutputCopies  # noqa: E402
+from sglang_tpu.pp_buffered import PPBufferedHandoff  # noqa: E402
+from sglang_tpu.pp_wave import PPWave  # noqa: E402
 from sglang_tpu.scheduler_extension import TpuSchedulerExtension  # noqa: E402
 
 
@@ -159,7 +167,7 @@ class TestStreamFences(_StreamPatchedTestCase):
             scheduler.schedule_stream
         )
 
-    def _recv_outputs(self, scheduler):
+    def _recv_outputs(self, scheduler, mb_metadata=(None, None)):
         target = SimpleNamespace(
             forward_mode=SimpleNamespace(is_prebuilt=lambda: False)
         )
@@ -167,16 +175,18 @@ class TestStreamFences(_StreamPatchedTestCase):
         scheduler._pp_recv_dict_from_prev_stage = MagicMock(
             return_value=(received, None)
         )
-        self.batch_result = SimpleNamespace(logits_output=None)
+        self.batch_result = SimpleNamespace(
+            logits_output=None, routed_experts_output=None
+        )
         scheduler._pp_prep_batch_result = MagicMock(return_value=self.batch_result)
         scheduler._pp_send_output_to_next_stage = MagicMock(return_value=[])
         # Send/recv order follows pp_rank parity; an even stage sends first.
         with get_parallel().override(pp_rank=0, pp_size=2):
             return scheduler._pp_send_recv_and_preprocess_output_tensors(
-                next_first_rank_mb_id=0,
-                next_mb_id=0,
-                mbs=[target],
-                mb_metadata=[None],
+                next_first_rank_mb_id=1,
+                next_mb_id=1,
+                mbs=[target, target],
+                mb_metadata=list(mb_metadata),
                 last_rank_comm_queue=[],
                 pp_outputs=None,
             )
@@ -193,6 +203,20 @@ class TestStreamFences(_StreamPatchedTestCase):
         self.assertIs(batch_result, self.batch_result)
         d2h_event.record.assert_called_once()
         self.assertEqual(send_work, [])
+
+    def test_host_kept_outputs_wait_for_the_received_micro_batchs_forward(self):
+        scheduler = _single_queue_scheduler()
+        scheduler._pp_wave = PPBufferedHandoff.__new__(PPBufferedHandoff)
+        scheduler._pp_spec_relay = False
+        done, other = object(), object()
+        metadata = [
+            PPBatchMetadata(can_run_cuda_graph=False, forward_done=other),
+            PPBatchMetadata(can_run_cuda_graph=False, forward_done=done),
+        ]
+
+        _, _, d2h_event, _ = self._recv_outputs(scheduler, metadata)
+
+        self.assertIs(d2h_event, done)
 
     def test_output_receive_still_fences_streams_when_they_exist(self):
         scheduler = _single_queue_scheduler()
@@ -446,6 +470,256 @@ class TestWaveBuffers(_StreamPatchedTestCase):
         self.assertEqual(proxy["hidden_states"].dtype, torch.float32)
         self.assertEqual(proxy["residual"].dtype, torch.float32)
         self.assertEqual(proxy[AUX_HIDDEN_STATES_PROXY_KEY].dtype, torch.bfloat16)
+
+
+def _extend_batch(extend: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        forward_mode=SimpleNamespace(is_extend=lambda: extend),
+        is_extend_in_batch=extend,
+    )
+
+
+def _exchange_first(batch, *, buffered, spec_relay=False, is_last_rank=False):
+    return _pp_exchange_outputs_before_forward(
+        cur_batch=batch,
+        spec_relay=spec_relay,
+        is_last_rank=is_last_rank,
+        async_batch_depth=1,
+        buffered_handoff=buffered,
+    )
+
+
+class TestExchangeOrder(CustomTestCase):
+    """Whether a stage exchanges the last stage's outputs before launching its
+    forward: over the lockstep wave always, over the buffered hand-off only for a
+    verify round."""
+
+    def _iteration_order(self, handoff, depth):
+        scheduler = MagicMock()
+        scheduler.pp_group.is_last_rank = False
+        scheduler.pause_state.may_launch.return_value = True
+        scheduler._pp_spec_relay = False
+        scheduler._pp_wave = handoff
+        scheduler._pp_hands_off_after_launch.side_effect = lambda: (
+            SchedulerPPMixin._pp_hands_off_after_launch(scheduler)
+        )
+        scheduler.pp_loop_size = 2 + depth
+        scheduler.mbs = [None] * scheduler.pp_loop_size
+        scheduler.running_mbs = [None] * scheduler.pp_loop_size
+        scheduler.last_mbs = [None] * scheduler.pp_loop_size
+        scheduler.get_next_batch_to_run.return_value = SimpleNamespace(
+            running_batch=None, batch_to_run=_extend_batch(True)
+        )
+        scheduler.increment_scheduler_iterations.side_effect = [None, StopIteration]
+        scheduler._pp_launch_batch.return_value = (None, None)
+        relay = scheduler._pp_commit_send_output_work_and_preprocess_output_tensors
+        relay.return_value = (None, None, None)
+
+        with get_parallel().override(pp_rank=0, pp_size=2, pp_async_batch_depth=depth):
+            with self.assertRaises(StopIteration):
+                SchedulerPPMixin.event_loop_pp(scheduler)
+
+        actions = {
+            "_pp_launch_batch": "launch",
+            "_pp_commit_send_output_work_and_preprocess_output_tensors": "relay",
+        }
+        return [actions[name] for name, _, _ in scheduler.mock_calls if name in actions]
+
+    def test_buffered_pp2_depth_two_launches_before_relay(self):
+        buffered = PPBufferedHandoff.__new__(PPBufferedHandoff)
+        self.assertEqual(self._iteration_order(buffered, 2), ["launch", "relay"])
+
+    def test_lockstep_pp2_depth_one_relays_before_launch(self):
+        wave = PPWave.__new__(PPWave)
+        self.assertEqual(self._iteration_order(wave, 1), ["relay", "launch"])
+
+    def test_wave_exchanges_before_every_forward(self):
+        for last in (False, True):
+            for batch in (_extend_batch(True), _extend_batch(False), None):
+                with self.subTest(last=last, batch=batch):
+                    self.assertTrue(
+                        _exchange_first(batch, buffered=False, is_last_rank=last)
+                    )
+
+    def test_buffered_extend_launches_before_the_exchange(self):
+        for last in (False, True):
+            with self.subTest(last=last):
+                self.assertFalse(
+                    _exchange_first(
+                        _extend_batch(True), buffered=True, is_last_rank=last
+                    )
+                )
+        self.assertFalse(_exchange_first(None, buffered=True))
+
+    def test_buffered_decode_without_spec_relay_launches_first(self):
+        for last in (False, True):
+            with self.subTest(last=last):
+                self.assertFalse(
+                    _exchange_first(
+                        _extend_batch(False), buffered=True, is_last_rank=last
+                    )
+                )
+
+    def test_buffered_verify_round_still_exchanges_first(self):
+        self.assertTrue(
+            _exchange_first(_extend_batch(False), buffered=True, spec_relay=True)
+        )
+        self.assertFalse(
+            _exchange_first(
+                _extend_batch(False), buffered=True, spec_relay=True, is_last_rank=True
+            )
+        )
+
+    def test_stage_reads_the_order_from_its_hand_off(self):
+        scheduler = SchedulerPPMixin()
+        scheduler._pp_wave = PPBufferedHandoff.__new__(PPBufferedHandoff)
+        self.assertTrue(scheduler._pp_hands_off_after_launch())
+        scheduler._pp_wave = PPWave.__new__(PPWave)
+        self.assertFalse(scheduler._pp_hands_off_after_launch())
+        scheduler._pp_wave = None
+        self.assertFalse(scheduler._pp_hands_off_after_launch())
+
+
+class TestOutputDoneEvent(CustomTestCase):
+    """The event processing a received result waits for: the micro-batch's own
+    forward_done when the outputs are host-kept with no logits, spec relay or
+    routed-experts rows, else a new event recorded on the device queue
+    (_pp_result_done_event)."""
+
+    def _event(
+        self,
+        *,
+        wave=PPBufferedHandoff,
+        logits=None,
+        spec=False,
+        forward_done=True,
+        routed=None,
+    ):
+        scheduler = SchedulerPPMixin()
+        scheduler._pp_wave = wave.__new__(wave) if wave is not None else None
+        scheduler._pp_spec_relay = spec
+        tail = object()
+        scheduler._pp_result_done_event = MagicMock(return_value=tail)
+        done = object()
+        metadata = PPBatchMetadata(
+            can_run_cuda_graph=False, forward_done=done if forward_done else None
+        )
+        got = scheduler._pp_output_done_event(
+            metadata,
+            SimpleNamespace(logits_output=logits, routed_experts_output=routed),
+        )
+        return got, done, tail, scheduler._pp_result_done_event
+
+    def test_host_kept_outputs_wait_for_their_own_forward(self):
+        got, done, _, record = self._event()
+        self.assertIs(got, done)
+        record.assert_not_called()
+
+    def test_lockstep_host_outputs_wait_for_their_own_forward(self):
+        got, done, _, record = self._event(wave=PPWave)
+        self.assertIs(got, done)
+        record.assert_not_called()
+
+    def test_everything_else_records_a_new_event(self):
+        for kwargs in (
+            {"wave": None},
+            {"logits": object()},
+            {"spec": True},
+            {"forward_done": False},
+            # Its slots arrive by an async device-to-host copy queued after
+            # forward_done (returned_routed_experts_output).
+            {"routed": object()},
+        ):
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                got, _, tail, record = self._event(**kwargs)
+                self.assertIs(got, tail)
+                record.assert_called_once()
+
+    def test_skip_output_result_on_tpu_wave_stays_on_host_and_uses_forward_done(self):
+        scheduler = SchedulerPPMixin()
+        scheduler._pp_wave = PPBufferedHandoff.__new__(PPBufferedHandoff)
+        scheduler.device = "meta"
+        scheduler._pp_result_done_event = MagicMock()
+        done = object()
+        meta = PPBatchMetadata(can_run_cuda_graph=False, forward_done=done)
+        batch = SimpleNamespace(reqs=[object(), object()])
+        wire, result, event = scheduler._pp_make_skip_output_result(batch, meta)
+        self.assertIsNone(wire)
+        self.assertEqual(result.next_token_ids.device.type, "cpu")
+        self.assertEqual(tuple(result.next_token_ids.shape), (2,))
+        self.assertIs(event, done)
+        scheduler._pp_result_done_event.assert_not_called()
+
+    def test_pd_prefill_skips_future_map_stash_in_pp_prep_batch_result(self):
+        scheduler = SchedulerPPMixin()
+        scheduler._pp_wave = PPBufferedHandoff.__new__(PPBufferedHandoff)
+        scheduler._pp_spec_relay = False
+        scheduler.pp_group = SimpleNamespace(is_first_rank=False)
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        scheduler.future_map = SimpleNamespace(stash=MagicMock())
+        batch = SimpleNamespace(
+            return_logprob=False,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int32),
+            input_ids=torch.tensor([10]),
+            device=torch.device("meta"),
+        )
+        tokens = torch.tensor([7, 8])
+        wire = PPProxyTensors({"next_token_ids": tokens})
+        # The result returns the original wire tensor even if a temporary
+        # was uploaded. Check every conversion of that tensor during prefill.
+        convert = tokens.to
+
+        def host_only(*args, **kwargs):
+            converted = convert(*args, **kwargs)
+            self.assertEqual(converted.device.type, "cpu")
+            return converted
+
+        with (
+            patch.object(tokens, "to", side_effect=host_only),
+            patch(
+                "sglang.srt.managers.scheduler_pp_mixin.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="prefill"),
+            ),
+        ):
+            out = scheduler._pp_prep_batch_result(
+                batch, PPBatchMetadata(can_run_cuda_graph=False), wire
+            )
+        self.assertTrue(torch.equal(out.next_token_ids, torch.tensor([7, 8])))
+        scheduler.future_map.stash.assert_not_called()
+        with patch(
+            "sglang.srt.managers.scheduler_pp_mixin.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode="null"),
+        ):
+            scheduler._pp_prep_batch_result(
+                batch, PPBatchMetadata(can_run_cuda_graph=False), wire
+            )
+        scheduler.future_map.stash.assert_called_once()
+        payload = scheduler.future_map.stash.call_args.args[1]
+        self.assertEqual(payload.bonus_tokens.device, batch.device)
+
+    def test_pp_last_stage_keeps_unified_relay_only(self):
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler._pp_wave = PPBufferedHandoff.__new__(PPBufferedHandoff)
+        scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
+        scheduler.uocr_runtime = None
+        scheduler.future_map = MagicMock()
+        scheduler.beam_coordinator = MagicMock()
+        scheduler.chunked_reqs = []
+        batch = SimpleNamespace(beam_tail=None)
+        indices = torch.tensor([3])
+        result = SimpleNamespace(
+            next_draft_input=None,
+            has_sampled_token_ids=True,
+            next_token_ids=torch.tensor([7]),
+            accept_lens=None,
+        )
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        scheduler._relay_forward_payload(batch, indices, result)
+        scheduler.future_map.relay.assert_not_called()
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler._relay_forward_payload(batch, indices, result)
+        scheduler.future_map.relay.assert_called_once()
 
 
 if __name__ == "__main__":

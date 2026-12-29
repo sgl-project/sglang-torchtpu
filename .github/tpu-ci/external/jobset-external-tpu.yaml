@@ -97,7 +97,7 @@ spec:
                     - |
                       set -uo pipefail
                       cd /sgl-workspace/sglang
-                      export HF_HOME=/tmp/hf SGLANG_PLATFORM=tpu SGLANG_IS_IN_CI=true PYTHONUNBUFFERED=1
+                      export HF_HOME=/tmp/hf SGLANG_PLATFORM=${PLATFORM} SGLANG_IS_IN_CI=true PYTHONUNBUFFERED=1
                       export CI_WEIGHT_LOADER_PREFETCH=1
                       # torch_tpu's tier-3 cache defaults to $HOME, on the pod's ephemeral
                       # overlay; warmup fills the node disk and the kubelet evicts the pod.
@@ -232,6 +232,5 @@ spec:
                       readOnly: true
                   # NO securityContext.privileged here: the external cluster's
                   # ValidatingAdmissionPolicy 'cf-disallow-privileged-controllers'
-                  # rejects Job creation outright for privileged containers (the
-                  # in-project template runs privileged; GKE TPU access needs only
-                  # the google.com/tpu resource + device plugin).
+                  # rejects privileged containers. TPU access uses the
+                  # google.com/tpu resource and device plugin.

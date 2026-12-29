@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -181,6 +181,21 @@ class BaseKVManager(ABC):
     # Opt-in per backend: set True once the prefill acks a drained abort
     # (ABORT_ACK carrying the sender rank). Without it a hold only ends on timeout.
     supports_deferred_decode_kv_release: bool = False
+
+    # Opt-in per backend: set True when a PP prefill transfer reads only the
+    # trailing sliding window of SWA KV, so pages beyond the window can be
+    # freed before the transfer completes.
+    releases_swa_beyond_window_on_pp_prefill: bool = False
+
+    def bind_kv_pools(
+        self,
+        kv_pool: Any,
+        *,
+        draft_kv_pool: Optional[Any] = None,
+    ) -> None:
+        """Bind the local KV pool and optional speculative draft KV pool after
+        manager construction. Backends that register device tensor objects directly
+        (rather than raw address pointers in ``KVArgs``) override this."""
 
     def teardown(self) -> None:
         raise NotImplementedError(

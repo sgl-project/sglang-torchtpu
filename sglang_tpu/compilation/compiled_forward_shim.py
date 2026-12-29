@@ -9,6 +9,8 @@ padded decoder outputs back to real request shapes.
 
 from __future__ import annotations
 
+import contextlib as _contextlib
+import contextvars as _contextvars
 import functools
 import inspect
 import time
@@ -53,6 +55,7 @@ from sglang_tpu.cp_forward import (
 from sglang_tpu.envs import envs
 from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.host_upload import upload
+from sglang_tpu.pp_wave import pp_transfer_rows
 
 if TYPE_CHECKING:
     from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
@@ -109,6 +112,26 @@ _BS_CPU_LIST_FIELDS = (
 _REAL_Q_KEY = "_tpu_real_q"
 _REAL_B_KEY = "_tpu_real_b"
 _DEFAULT_KWARG_TYPES = (type(None), bool, int, float, str)
+
+
+# DP attention: set while a compiled model forward traces or runs. Under DP
+# attention a model forward also holds the MoE's world collectives, so
+# attention-group Pallas ops built inside it take a mesh over the whole TP
+# group; ops outside keep their attention group's own mesh.
+_IN_MODEL_FORWARD = _contextvars.ContextVar("in_model_forward", default=False)
+
+
+@_contextlib.contextmanager
+def in_model_forward():
+    token = _IN_MODEL_FORWARD.set(True)
+    try:
+        yield
+    finally:
+        _IN_MODEL_FORWARD.reset(token)
+
+
+def in_model_forward_active() -> bool:
+    return _IN_MODEL_FORWARD.get()
 
 
 def _extend_batch_cap(
@@ -247,7 +270,12 @@ def _localize_cp_inputs(
     return input_ids, positions, args
 
 
-def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
+def _fit_pp_proxy_rows(
+    proxy: Any,
+    input_ids: Any,
+    forward_batch: Any,
+    transfer_rows: Callable[[int], int] = lambda rows: rows,
+) -> Any:
     """Bring a pipeline proxy to the padded batch's token axis.
 
     The ICI wave delivers the previous stage's activations at its fixed buffer
@@ -256,11 +284,13 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
     different buckets and is rejected. The buffered hand-off receives exactly
     the padded token count the scheduler derived from the batch, so any other
     row count there means that derivation and this padding disagree.
+    ``transfer_rows``: the rows a stage hands on for a padded token count
+    (``pp_wave.pp_transfer_rows``).
     """
     reference = input_ids if input_ids is not None else forward_batch.input_ids
     if reference is None:
         return proxy
-    expected = int(reference.shape[0])
+    expected = transfer_rows(int(reference.shape[0]))
     exact = envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
     tensors = {}
     trimmed = False
@@ -287,7 +317,10 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
 
 
 def _fit_pp_proxy_in_args(
-    args: tuple[Any, ...], input_ids: Any, forward_batch: Any
+    args: tuple[Any, ...],
+    input_ids: Any,
+    forward_batch: Any,
+    transfer_rows: Callable[[int], int] = lambda rows: rows,
 ) -> tuple[Any, ...]:
     """Trim a pipeline proxy that arrived as a positional argument.
 
@@ -299,7 +332,7 @@ def _fit_pp_proxy_in_args(
     """
     for index, value in enumerate(args):
         if isinstance(value, PPProxyTensors):
-            fitted = _fit_pp_proxy_rows(value, input_ids, forward_batch)
+            fitted = _fit_pp_proxy_rows(value, input_ids, forward_batch, transfer_rows)
             if fitted is not value:
                 return args[:index] + (fitted,) + args[index + 1 :]
             break
@@ -1136,6 +1169,9 @@ class CompiledForwardShim:
         self._recompilation_checker = checker
         self._model_label = model_label
 
+    def _pp_transfer_rows(self, rows: int) -> int:
+        return pp_transfer_rows(self.policy.model_runner.model, rows)
+
     def _is_first_pp_stage(self) -> bool:
         pp_group = self.policy.model_runner.pp_group
         return pp_group is not None and bool(pp_group.is_first_rank)
@@ -1378,20 +1414,29 @@ class CompiledForwardShim:
                         proxy=pp_proxy_tensors,
                         input_ids=input_ids,
                         forward_batch=forward_batch,
+                        transfer_rows=self._pp_transfer_rows,
                     )
             elif any(isinstance(value, PPProxyTensors) for value in args):
                 if not self._is_first_pp_stage():
                     args = _fit_pp_proxy_in_args(
-                        args=args, input_ids=input_ids, forward_batch=forward_batch
+                        args=args,
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        transfer_rows=self._pp_transfer_rows,
                     )
             skip_guards = self._skip_guard_stance
             if skip_guards is not None and _skips_guard_eval(
                 skip_guards, forward_batch.forward_mode
             ):
-                with skip_guards:
+                with skip_guards, in_model_forward():
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
-            else:
+            elif torch.compiler.is_compiling():
+                # Fused draft loops enter the context outside the graph. Mutating
+                # a ContextVar here would break the graph at every draft step.
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
+            else:
+                with in_model_forward():
+                    out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             if isinstance(out, PendingCall) and "logit_rows" in saved:
                 # A deferred call (direct_compile.warmup_async) reads its tensor
                 # inputs from forward_batch only when it runs, after the finally

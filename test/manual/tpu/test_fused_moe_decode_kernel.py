@@ -70,7 +70,7 @@ class DummySharedExperts(nn.Module):
 class DummyMoE(nn.Module):
     # Stands in for a DeepseekV2MoE under a decoder layer that passes the
     # predicate to its FFN boundary as summed_by_compute.
-    allow_tpu_fused_moe_decode = True
+    allow_summed_by_compute = True
 
     def __init__(
         self,
@@ -202,6 +202,10 @@ def main():
     world_size = dist.get_world_size()
     assert world_size == 8
     device = torch.device("tpu")
+    # Serving resolves this LazyImport in init_backend(), which this test skips;
+    # resolving it inside the fullgraph compile fails, since Dynamo cannot trace
+    # importlib.
+    fmd_op.traced_rank._load()
 
     fake_parallel = SimpleNamespace(
         tp_size=world_size,

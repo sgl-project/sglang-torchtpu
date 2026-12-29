@@ -2,11 +2,13 @@
 
 import types
 import unittest
+from unittest import mock
 
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.quantization import moe as tpu_moe
 from sglang_tpu.quantization.moe import TpuUnquantizedFusedMoEMethod
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -66,6 +68,31 @@ class TestUnquantizedMoeTpuReload(CustomTestCase):
 
     def test_reload_keeps_a_square_w2(self):
         self._check_reload(intermediate=HIDDEN_SIZE)
+
+    def test_restore_drains_its_layer_once_restored(self):
+        """Each layer drains in its own restore, after its loader layout is back."""
+        method = object.__new__(TpuUnquantizedFusedMoEMethod)
+        layer = _layer(intermediate=96)
+        shapes = {
+            name: getattr(layer, name).shape for name in ("w13_weight", "w2_weight")
+        }
+        method.process_weights_after_loading(layer)
+        seen = []
+        with mock.patch.object(
+            tpu_moe,
+            "_drain_restored_experts",
+            side_effect=lambda drained: seen.append(
+                {name: getattr(drained, name).shape for name in shapes}
+            ),
+        ):
+            method.restore_weights_before_loading(layer)
+        self.assertEqual(seen, [shapes])
+
+    def test_drain_skips_cpu_weights(self):
+        layer = _layer(intermediate=128)
+        with mock.patch.object(torch.accelerator, "synchronize") as sync:
+            tpu_moe._drain_restored_experts(layer)
+        sync.assert_not_called()
 
 
 if __name__ == "__main__":

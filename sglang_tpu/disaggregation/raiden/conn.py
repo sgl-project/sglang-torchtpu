@@ -170,6 +170,8 @@ class RaidenKVManager(
 ):
     """KV manager for the raiden prefill/decode transport."""
 
+    releases_swa_beyond_window_on_pp_prefill: bool = True
+
     # The legacy transport unless set_kv_caches builds a pipeline transfer.
     _pipeline = None
     # Channel of the KV offload to decode DRAM (dram_offload_channel.py);
@@ -193,6 +195,7 @@ class RaidenKVManager(
     # Shared-buffer Full+SWA pool when --enable-unified-memory is active.
     _unified_swa_pool: Optional[TpuUnifiedSWAKVPool] = None
     _seq_along_lane: bool = False
+    _swa_window_size: Optional[int] = None
     # Speculative draft engine when target uses TpuUnifiedSWAKVPool.
     _draft_engine: Optional[Any] = None
     _draft_kv_caches: Tuple[Any, ...] = ()
@@ -242,15 +245,12 @@ class RaidenKVManager(
         self.raiden_endpoint: Optional[str] = None
         self.swa_raiden_endpoint: Optional[str] = None
         self._pipeline = None
-        # Pipeline stages always transfer by named layer pools; a DP or TP
-        # decode opts in to consume from a pipeline prefill, and a
-        # tensor-parallel prefill with its decode to transfer that way too.
-        self._pipeline_enabled = self.pp_size > 1 or (
-            tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
-            and (
-                disaggregation_mode == DisaggregationMode.DECODE
-                or self.attn_tp_size > 1
-            )
+        # Pipeline stages always transfer by named layer pools; any other
+        # prefill or decode opts in with SGLANG_RAIDEN_PIPELINE_TRANSFER, which
+        # both engines set, so one side never asks for a transfer the other
+        # cannot serve.
+        self._pipeline_enabled = (
+            self.pp_size > 1 or tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
         )
         self._pipeline_init_lock = threading.Lock()
         self._pipeline_messages = []
@@ -486,6 +486,14 @@ class RaidenKVManager(
             # transfer orders its sources by the rank they announce.
             info.target_tp_ranks = list(range(info.attn_tp_size))
 
+    def bind_kv_pools(
+        self,
+        kv_pool: Any,
+        *,
+        draft_kv_pool: Optional[Any] = None,
+    ) -> None:
+        self.set_kv_caches(get_raiden_kv_caches(kv_pool, draft_pool=draft_kv_pool))
+
     def set_kv_caches(self, kv_caches: RaidenKVCacheGroups) -> None:
         """Hand raiden the per-layer device KV tensors and build the engine.
 
@@ -524,6 +532,7 @@ class RaidenKVManager(
         self._committed_state_row = kv_caches.committed_state_row
         self._read_state_meta = kv_caches.read_state_meta
         self._write_state_meta = kv_caches.write_state_meta
+        self._swa_window_size = kv_caches.sliding_window_size
         if (
             self._state_kv_caches
             and self._state_type == StateType.MAMBA
@@ -871,7 +880,7 @@ class RaidenKVManager(
         override = tpu_envs.SGLANG_RAIDEN_SWA_MAX_BLOCKS.get()
         if override > 0:
             return override
-        window_size = self.kv_args.sliding_window_size
+        window_size = self.kv_args.sliding_window_size or self._swa_window_size
         if window_size is None or window_size <= 0:
             raise RuntimeError(
                 "Raiden SWA KV caches require a positive sliding-window size"
@@ -1575,8 +1584,7 @@ class RaidenKVManager(
             if not self._pipeline_enabled:
                 raise ValueError(
                     "Raiden pipeline transfer requires a pipeline-parallel prefill, "
-                    "or a tensor-parallel one with "
-                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}"
+                    f"or {tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} on the prefill"
                 )
             with self._pipeline_init_lock:
                 if self._pipeline is None:
@@ -1639,12 +1647,16 @@ class RaidenKVManager(
     ) -> List[int]:
         if not self._draft_is_swa or not self._draft_kv_caches:
             return []
-        try:
-            index = self.kv_args.state_types.index(StateType.SWA)
-        except ValueError as exc:
+        swa_positions = [
+            i for i, st in enumerate(self.kv_args.state_types) if st == StateType.SWA
+        ]
+        if not swa_positions:
             raise RuntimeError(
                 "Raiden has draft SWA KV tensors but StateType.SWA is not registered"
-            ) from exc
+            )
+        # When target and draft register separate StateType.SWA entries (e.g.
+        # DSV4.1 DSpark), use the draft entry (the last StateType.SWA).
+        index = swa_positions[-1]
         if (
             state_indices is None
             or index >= len(state_indices)

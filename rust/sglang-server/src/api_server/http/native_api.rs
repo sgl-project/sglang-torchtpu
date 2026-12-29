@@ -2714,6 +2714,7 @@ mod tests {
                     bucket_e2e_request_latency: None,
                     bucket_prompt_tokens: None,
                     bucket_generation_tokens: None,
+                    mount_metrics_route: true,
                 }),
                 preferred_sampling_params: Some(crate::message::config::PreferredSamplingParams(
                     serde_json::json!({"top_k": 7}),

@@ -99,10 +99,12 @@ def _register_tpu_sampler_backend() -> None:
     if _tpu_sampler_backend_registered:
         return
 
+    from sglang.srt.layers.logits_processor import register_distributed_top_k_backend
     from sglang.srt.layers.sampler import register_sampler_backend
-    from sglang_tpu.sampler import TpuSampler
+    from sglang_tpu.sampler import TpuDistributedTopK, TpuSampler
 
     register_sampler_backend("tpu", TpuSampler)
+    register_distributed_top_k_backend("tpu", TpuDistributedTopK())
     output_topk = _output_topk._load()
     output_topk.register_oot_forward(
         type(output_topk), _output_logprob_topk._load(), "tpu"

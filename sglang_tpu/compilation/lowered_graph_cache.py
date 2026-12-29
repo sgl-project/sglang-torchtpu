@@ -176,6 +176,7 @@ VOLATILE_SERVER_ARGS = frozenset(
         "grpc_port",
         "host",
         "load_publish_endpoint",
+        "metrics_server_port",
         "nccl_port",
         "otlp_traces_endpoint",
         "port",

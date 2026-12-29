@@ -82,6 +82,14 @@ def _swap_expert_weight_layout(layer: torch.nn.Module) -> None:
         _free_replaced_storage(old, getattr(layer, name).data)
 
 
+def _drain_restored_experts(layer: torch.nn.Module) -> None:
+    # torch_tpu defers the restore's copies and frees, and the deferred transpose
+    # keeps the gmm_v2 copy alive. Undrained, every layer's old and new copies are
+    # live at once at the first device read (397B: ~45 GiB per rank, HBM OOM).
+    if layer.w13_weight.device.type != "cpu":
+        torch.accelerator.synchronize()
+
+
 class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     """BF16 experts on the Pallas gmm_v2 kernel, in its (num_experts, k, n) layout."""
 
@@ -146,6 +154,7 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
                 layer, "w2_weight", layer.w2_weight.data[..., :inter].contiguous()
             )
         layer.tpu_gmm_pad = None
+        _drain_restored_experts(layer)
 
     def _torch_compile_forward(self, num_tokens):
         # forward_tpu must stay under torch.compile.

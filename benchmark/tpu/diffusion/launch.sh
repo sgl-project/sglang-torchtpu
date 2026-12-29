@@ -5,7 +5,7 @@
 # passed to the server.
 set -euo pipefail
 
-export SGLANG_PLATFORM="${SGLANG_PLATFORM:-tpu}"
+export SGLANG_PLATFORM="${SGLANG_PLATFORM:-tpu_oot}"
 export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
 # Highest TPU clock, and a 65536 KiB scoped-VMEM limit that gives XLA fusions
 # the full 64 MiB of per-core VMEM on tpu7x (3% faster denoise on

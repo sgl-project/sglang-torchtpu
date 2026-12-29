@@ -60,7 +60,8 @@ def _launch(monkeypatch, server_args, during_load, http_server_func):
     # The real launch_server, with the model load and the serving replaced.
     def launch_subprocesses(**kwargs):
         during_load()
-        return (None, None, None, SimpleNamespace(scheduler_infos=[]), None, [])
+        scheduler = SimpleNamespace(scheduler_infos=[], reserved_metrics_socket=None)
+        return (None, None, None, scheduler, None, [])
 
     monkeypatch.setattr(http_server.Engine, "_launch_subprocesses", launch_subprocesses)
     monkeypatch.setattr(
@@ -329,7 +330,12 @@ def test_each_server_serves_on_the_reservation_or_binds_after_its_release(
     monkeypatch.setattr(
         http_server,
         "get_observability",
-        lambda: SimpleNamespace(log_level_http=None, log_level="error"),
+        lambda: SimpleNamespace(
+            log_level_http=None,
+            log_level="error",
+            enable_metrics=False,
+            metrics_server_port=None,
+        ),
     )
     monkeypatch.setattr(http_server, "set_global_state", lambda state: None)
     monkeypatch.setattr(http_server, "_global_state", None)

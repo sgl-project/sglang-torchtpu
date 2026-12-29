@@ -1,5 +1,6 @@
 """Host staging, scheduler metadata ownership, and TPU forward padding."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -83,6 +84,32 @@ class TestPositionOnHost(CustomTestCase):
             )
             batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
             self.assertEqual(extend_metadata_device(original, batch, "meta"), "meta")
+
+    def test_dcp_extend_lengths_stay_on_host_without_staging_other_inputs(self):
+        """Under decode context parallelism prefill lengths must stay on host, or
+        the padder pads device positions at live length, one program per length."""
+        batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            mix_running_indices=None,
+            dllm_config=None,
+            input_tensor_device=None,
+            sampling_info=None,
+            model_config=SimpleNamespace(
+                is_generation=True,
+                use_ngram_embedding=False,
+                use_engram=False,
+                is_encoder_decoder=False,
+            ),
+        )
+
+        def original(batch, device):
+            return device
+
+        with get_context().override_server_args(
+            tp_size=4, dcp_size=4, enable_torch_compile=True, enable_mixed_chunk=False
+        ):
+            self.assertFalse(_can_stage_forward_metadata(batch))
+            self.assertEqual(extend_metadata_device(original, batch, "meta"), "cpu")
 
     def test_compute_position_torch_cpu_staged(self):
         cases = (
@@ -1036,6 +1063,7 @@ class TestHostPadFieldSelection(CustomTestCase):
         check = getattr(check, "_torchdynamo_orig_callable", check)
         with (
             patch.object(overlap_utils, "_DEBUG_ASSERT", True),
+            patch.dict(os.environ, {"SGLANG_ENABLE_ASYNC_ASSERT": "1"}),
             patch.object(overlap_utils, "_assert_nonneg_and_invalidate", check),
         ):
             relay = HostPaddingFutureMap("cpu", SpeculativeAlgorithm.NONE, pool)
@@ -1044,6 +1072,53 @@ class TestHostPadFieldSelection(CustomTestCase):
             self.assertEqual(relay.gather(indices).tolist(), [10, 11, 12, 0])
             with self.assertRaises(RuntimeError):
                 relay.gather(indices)
+
+    def test_bucketed_relay_keeps_consume_checks_when_async_asserts_are_unset(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.managers.overlap_utils import RelayPayload
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.host_padding_relay import HostPaddingFutureMap
+
+        pool = SimpleNamespace(
+            req_to_token=torch.zeros((9, 16), dtype=torch.int32),
+            _tpu_relay_bucketer=Bucketer("Bs", [1, 2, 4, 8]),
+        )
+        check = overlap_utils._assert_nonneg_and_invalidate
+        check = getattr(check, "_torchdynamo_orig_callable", check)
+        with (
+            patch.object(overlap_utils, "_DEBUG_ASSERT", True),
+            patch.dict(os.environ),
+            patch.object(overlap_utils, "_assert_nonneg_and_invalidate", check),
+        ):
+            os.environ.pop("SGLANG_ENABLE_ASYNC_ASSERT", None)
+            relay = HostPaddingFutureMap("cpu", SpeculativeAlgorithm.NONE, pool)
+            indices = torch.tensor([7, 1, 4])
+            relay.stash(indices, RelayPayload(bonus_tokens=torch.arange(8) + 10))
+            relay.gather(indices)
+            with self.assertRaises(RuntimeError):
+                relay.gather(indices)
+
+    def test_bucketed_relay_skips_consume_checks_without_async_asserts(self):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.managers.overlap_utils import RelayPayload
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.host_padding_relay import HostPaddingFutureMap
+
+        pool = SimpleNamespace(
+            req_to_token=torch.zeros((9, 16), dtype=torch.int32),
+            _tpu_relay_bucketer=Bucketer("Bs", [1, 2, 4, 8]),
+        )
+        with (
+            patch.object(overlap_utils, "_DEBUG_ASSERT", True),
+            patch.dict(os.environ, {"SGLANG_ENABLE_ASYNC_ASSERT": "0"}),
+            patch.object(overlap_utils, "_assert_nonneg_and_invalidate") as check,
+        ):
+            relay = HostPaddingFutureMap("cpu", SpeculativeAlgorithm.NONE, pool)
+            indices = torch.tensor([7, 1, 4])
+            relay.stash(indices, RelayPayload(bonus_tokens=torch.arange(8) + 10))
+            self.assertEqual(relay.gather(indices).tolist()[:3], [10, 11, 12])
+            self.assertEqual(relay.gather(indices).tolist()[:3], [10, 11, 12])
+            check.assert_not_called()
 
     def test_decode_allocator_can_retain_host_locations_until_padding(self):
         from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator

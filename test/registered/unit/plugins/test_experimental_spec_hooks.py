@@ -22,6 +22,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
+from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental import register_host_batch_padder, uses_host_batch
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
@@ -539,15 +540,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         torch.testing.assert_close(draft.bonus_tokens, state.bonus_tokens)
         torch.testing.assert_close(draft.new_seq_lens, state.seq_lens)
 
-    def test_model_hook_uses_anchor_width_without_changing_parent(self):
-        from sglang.srt.models.dflash import DFlashDraftModel
-        from sglang.srt.models.dspark import DSparkDraftModel
-        from sglang_tpu.hooks.experimental_spec import sample_draft_tokens
+    def test_dspark_draft_sampler_uses_anchor_width(self):
+        from sglang_tpu.experimental.models.dspark import sample_draft_tokens
 
-        self.assertIsNot(
-            DSparkDraftModel.sample_draft_tokens_tpu,
-            DFlashDraftModel.sample_draft_tokens_tpu,
-        )
         for anchor in (True, False):
             width = 2 if anchor else 3
             hidden = torch.arange(2 * width * 4, dtype=torch.float32).view(-1, 4)
@@ -572,23 +567,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     step_logits_dtype=lambda dtype: dtype,
                 ),
             )
-            result, lattice = DSparkDraftModel.sample_draft_tokens_tpu(
-                model, hidden, tokens
-            )
+            result, lattice = sample_draft_tokens(model, hidden, tokens)
             torch.testing.assert_close(result, torch.full((2, 2), 3, dtype=torch.int64))
             self.assertIsNone(lattice)
             torch.testing.assert_close(seen[0][0], torch.tensor([0, width]))
             torch.testing.assert_close(seen[1][0], torch.full((2,), 3))
             for step, (_, step_hidden) in enumerate(seen):
                 torch.testing.assert_close(step_hidden, expected[:, step])
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            sentinel = object()
-            self.assertIs(
-                sample_draft_tokens(lambda *args: sentinel, None, None, None), sentinel
-            )
 
     def test_markov_walk_matches_the_vanilla_step_rule(self):
         from sglang.srt.models.dspark import VanillaMarkov
@@ -889,7 +874,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            self.assertIsNone(_select_worker(mtp))
+            self.assertIs(_select_worker(mtp), TpuEagleWorker)
             # Off the flag, init_new never sets host_pad_bs, so core prepares.
             prepare_spec_decode(core_prepare, core_batch)
             self.assertTrue(
@@ -999,7 +984,12 @@ class TestExperimentalSpecHooks(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            for algorithm in algorithms:
+            # Core's PP-aware driver builds no draft on an earlier stage.
+            self.assertIs(
+                _select_worker(SpeculativeAlgorithm.EAGLE3, last_pp_stage=False),
+                TpuEagleWorker,
+            )
+            for algorithm in algorithms[1:]:
                 self.assertIsNone(_select_worker(algorithm, last_pp_stage=False))
 
     def test_only_a_pd_prefill_host_pads_without_overlap(self):

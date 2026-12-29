@@ -180,17 +180,17 @@ class TestCompileDefaults(CustomTestCase):
     def test_worker_init_keeps_recompiles_static_and_patches_the_worker(self):
         import torch._dynamo
 
-        from sglang.multimodal_gen.runtime.platforms.tpu import TpuPlatform
+        from sglang_tpu.multimodal_gen import platform as platform_module
         from sglang_tpu.multimodal_gen import worker
 
         with (
             torch._dynamo.config.patch(automatic_dynamic_shapes=True),
-            patch.object(TpuPlatform, "_init_worker_process") as base_init,
+            patch.object(platform_module, "_init_torch_tpu_runtime") as runtime_init,
             patch.object(worker, "install_runtime_patches") as install,
         ):
             TpuOOTPlatform._init_worker_process()
             self.assertFalse(torch._dynamo.config.automatic_dynamic_shapes)
-        base_init.assert_called_once_with()
+        runtime_init.assert_called_once_with()
         install.assert_called_once_with()
 
 

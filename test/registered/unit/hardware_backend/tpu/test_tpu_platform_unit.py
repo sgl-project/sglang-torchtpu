@@ -616,6 +616,41 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 VisionTpuAttention,
             )
 
+    def test_hybrid_linear_attention_builds_the_pallas_backends_in_both_modes(self):
+        """attn_backend_wrapper builds core's GDN / KDA class through the
+        linear-attention registry; on TPU (in-tree and OOT identity) that must
+        build the Pallas backends."""
+        from sglang.srt.layers.attention import attention_registry as registry
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        with (
+            patch.dict(registry.ATTENTION_BACKENDS),
+            patch.dict(registry.DRAFT_ATTENTION_BACKENDS),
+            patch.dict(registry.OOT_LINEAR_ATTENTION_BACKENDS, clear=True),
+            patch.dict(QKV_BACKEND_IMPL),
+        ):
+            _register_attention_backends()
+            for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+                for core_cls, tpu_cls in (
+                    (GDNAttnBackend, TpuGDNAttnBackend),
+                    (KDAAttnBackend, TpuKDAAttnBackend),
+                ):
+                    with (
+                        self.subTest(platform=type(platform), backend=core_cls),
+                        patch("sglang.srt.platforms.current_platform", platform),
+                        patch.object(tpu_cls, "__init__", return_value=None) as init,
+                    ):
+                        backend = registry._create_linear_attention_backend(
+                            "runner", core_cls
+                        )
+                        self.assertIs(type(backend), tpu_cls)
+                        init.assert_called_once_with("runner")
+
 
 class TestTpuReplicaGroupSelection(CustomTestCase):
     def test_replica_coordinator_requires_active_session(self):
@@ -1013,6 +1048,8 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
         )
 
     def test_cli_accepts_tpu_sync_and_raiden_and_rejects_tpu(self):
+        from sglang.srt.disaggregation.registry import unregister_transfer_backend
+        from sglang_tpu.disaggregation import register_tpu_transfer_backend
         from sglang_tpu.disaggregation.raiden import (
             RaidenKVBootstrapServer,
             RaidenKVManager,
@@ -1020,8 +1057,18 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             RaidenKVSender,
         )
 
+        try:
+            TransferBackend("tpu-sync")
+            already_registered = True
+        except ValueError:
+            already_registered = False
+        register_tpu_transfer_backend()
+        if not already_registered:
+            self.addCleanup(unregister_transfer_backend, "tpu-sync")
+
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
+        tpu_sync = TransferBackend("tpu-sync")
         for backend in ("tpu-sync", "raiden"):
             with self.subTest(backend=backend):
                 parsed = parser.parse_args(
@@ -1033,7 +1080,7 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
                     ]
                 )
                 self.assertEqual(parsed.disaggregation_transfer_backend, backend)
-                self.assertIs(TransferBackend(backend), TransferBackend.TPU_SYNC)
+                self.assertIs(TransferBackend(backend), tpu_sync)
 
         with self.assertRaises(SystemExit):
             parser.parse_args(
@@ -1043,22 +1090,24 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             TransferBackend("tpu")
 
         self.assertFalse(hasattr(TransferBackend, "TPU"))
-        self.assertIs(TransferBackend.RAIDEN, TransferBackend.TPU_SYNC)
-        self.assertEqual(TransferBackend.TPU_SYNC.value, "tpu-sync")
+        self.assertFalse(hasattr(TransferBackend, "TPU_SYNC"))
+        self.assertFalse(hasattr(TransferBackend, "RAIDEN"))
+        self.assertIs(TransferBackend("raiden"), tpu_sync)
+        self.assertEqual(tpu_sync.value, "tpu-sync")
         self.assertIs(
-            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.MANAGER),
+            get_kv_class(tpu_sync, KVClassType.MANAGER),
             RaidenKVManager,
         )
         self.assertIs(
-            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.SENDER),
+            get_kv_class(tpu_sync, KVClassType.SENDER),
             RaidenKVSender,
         )
         self.assertIs(
-            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.RECEIVER),
+            get_kv_class(tpu_sync, KVClassType.RECEIVER),
             RaidenKVReceiver,
         )
         self.assertIs(
-            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.BOOTSTRAP_SERVER),
+            get_kv_class(tpu_sync, KVClassType.BOOTSTRAP_SERVER),
             RaidenKVBootstrapServer,
         )
 

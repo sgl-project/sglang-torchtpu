@@ -731,6 +731,8 @@ pub struct MetricsConfig {
     pub bucket_e2e_request_latency: Option<Vec<f64>>,
     pub bucket_prompt_tokens: Option<Vec<f64>>,
     pub bucket_generation_tokens: Option<Vec<f64>>,
+    /// Keep collecting samples even when the parent serves `/metrics` instead.
+    pub mount_metrics_route: bool,
 }
 
 #[pyo3::pymethods]
@@ -745,6 +747,7 @@ impl MetricsConfig {
         bucket_e2e_request_latency,
         bucket_prompt_tokens,
         bucket_generation_tokens,
+        mount_metrics_route = true,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
@@ -756,6 +759,7 @@ impl MetricsConfig {
         bucket_e2e_request_latency: Option<Vec<f64>>,
         bucket_prompt_tokens: Option<Vec<f64>>,
         bucket_generation_tokens: Option<Vec<f64>>,
+        mount_metrics_route: bool,
     ) -> Self {
         Self {
             multiproc_dir,
@@ -766,8 +770,17 @@ impl MetricsConfig {
             bucket_e2e_request_latency,
             bucket_prompt_tokens,
             bucket_generation_tokens,
+            mount_metrics_route,
         }
     }
+}
+
+/// Only the base listener can serve the shared multiprocess directory.
+pub(crate) fn should_mount_metrics_listener(
+    port_offset: Option<u16>,
+    metrics: Option<&MetricsConfig>,
+) -> bool {
+    port_offset.unwrap_or(0) == 0 && metrics.is_none_or(|m| m.mount_metrics_route)
 }
 
 #[cfg(test)]
@@ -783,6 +796,7 @@ impl MetricsConfig {
             bucket_e2e_request_latency: None,
             bucket_prompt_tokens: None,
             bucket_generation_tokens: None,
+            mount_metrics_route: true,
         }
     }
 }

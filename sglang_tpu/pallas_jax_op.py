@@ -228,6 +228,10 @@ def cpu_export_jax_op(
     output_partition_specs: Sequence[PartitionSpec] | None = None,
     donate_argnums: Sequence[int] | None = None,
 ):
+    if mesh is not None and "dp" in mesh.axis_names and not name.endswith("_dpfwd"):
+        # DP attention: the lifted (world-mesh) form of an op that also
+        # exists on the attention group's own mesh under the plain name.
+        name = f"{name}_dpfwd"
     signature = inspect.signature(function, follow_wrapped=False)
     pallas_impl._verify_signature(signature)
     static_argnums = pallas_impl._infer_static_argnums(signature)

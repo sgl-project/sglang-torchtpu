@@ -543,7 +543,6 @@ class TestShort2DRingInterpret(unittest.TestCase):
             _rerun_with_8_cpu_devices(self)
             return
 
-        from types import SimpleNamespace
         from unittest.mock import patch
 
         import jax.numpy as jnp
@@ -556,7 +555,7 @@ class TestShort2DRingInterpret(unittest.TestCase):
         # The flash kernel has no cross-device DMA, so the generic interpreter
         # suffices; it runs ring 8 several times faster than TPU interpret mode.
         interpret_call = functools.partial(pl.pallas_call, interpret=True)
-        tpu_info = SimpleNamespace(vmem_capacity_bytes=64 * 2**20)
+        tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
         rng = np.random.default_rng(0)
         batch, shard_len, head_dim = 2, 195, 128
         scale = head_dim**-0.5

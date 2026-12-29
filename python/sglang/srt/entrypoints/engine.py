@@ -29,6 +29,7 @@ import multiprocessing as mp
 import os
 import random
 import signal
+import socket
 import tempfile
 import threading
 import time
@@ -57,6 +58,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.arg_groups.validation_hook import uses_nccl_port
 from sglang.srt.elastic_ep.expert_backup_manager import run_expert_backup_manager
 from sglang.srt.entrypoints.engine_info_bootstrap_server import (
     EngineInfoBootstrapServer,
@@ -64,7 +66,9 @@ from sglang.srt.entrypoints.engine_info_bootstrap_server import (
 from sglang.srt.entrypoints.engine_score_mixin import EngineScoreMixin
 from sglang.srt.entrypoints.EngineBase import EngineBase
 from sglang.srt.entrypoints.server_utils import (
+    dedicated_metrics_server,
     launch_dummy_health_check_server,
+    reserve_metrics_socket,
     set_prometheus_multiproc_dir,
     start_follower_grpc_server,
 )
@@ -205,6 +209,8 @@ class SchedulerInitResult:
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
+    # Rank zero hands this bound, not yet listening socket to the HTTP launcher.
+    reserved_metrics_socket: Optional[socket.socket] = None
 
     def stop_grpc_server(self) -> None:
         if self.grpc_server is not None:
@@ -362,6 +368,10 @@ class Engine(EngineScoreMixin, EngineBase):
         self.tokenizer_manager = tokenizer_manager
         self.template_manager = template_manager
         self._scheduler_init_result = scheduler_init_result
+        if scheduler_init_result.reserved_metrics_socket is not None:
+            # Engine as a Python API does not start an HTTP server.
+            scheduler_init_result.reserved_metrics_socket.close()
+            scheduler_init_result.reserved_metrics_socket = None
         # Engine-spawned weight cache daemons owned by *this* instance (empty
         # unless --weight-cache-mode daemon), so shutdown() reaps exactly what
         # this Engine spawned.
@@ -1234,12 +1244,9 @@ class Engine(EngineScoreMixin, EngineBase):
         # publication; plugins may register parsers used by either path.
         resolve_auto_parsers(server_args)
 
-        if resolving_view(server_args).device == "tpu":
-            from sglang_tpu.node_normalization import (
-                prepare_tpu_environment,
-            )
-
-            prepare_tpu_environment(server_args)
+        # Before publish: the platform may declare launch-time fields (e.g. a
+        # topology-normalized node_rank) that the published config must carry.
+        current_platform.prepare_launch(server_args)
 
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
@@ -1251,11 +1258,29 @@ class Engine(EngineScoreMixin, EngineBase):
         # caller can hand back -- but only once the publication goes with it:
         # the validation stage writes through late resolution, which refuses a
         # record that is already published.
+        metrics_socket = None
         try:
             _check_rust_server_warmups()
+            # Reserve before port allocation and model load, on every node.
+            obs = get_observability()
+            if obs.enable_metrics and obs.metrics_server_port is not None:
+                if envs.SGLANG_RUST_SERVER.get():
+                    _check_rust_metrics_port(obs.metrics_server_port)
+                metrics_socket = reserve_metrics_socket(
+                    get_serving().host, obs.metrics_server_port
+                )
             # Allocate ports for inter-process communications
             if port_args is None:
                 port_args = PortArgs.init_new(server_args)
+            elif (
+                metrics_socket is not None
+                and port_args.nccl_port == obs.metrics_server_port
+                and uses_nccl_port(resolving_view(server_args))
+            ):
+                raise ValueError(
+                    f"--metrics-server-port ({obs.metrics_server_port}) collides with "
+                    f"allocated nccl_port ({port_args.nccl_port})"
+                )
             logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
             # Start the engine info bootstrap server if per-rank info is needed.
@@ -1283,9 +1308,48 @@ class Engine(EngineScoreMixin, EngineBase):
                     server_args
                 )
         except BaseException:
+            if metrics_socket is not None:
+                metrics_socket.close()
             restore_context(context_before_publish)
             raise
 
+        try:
+            result = cls._start_engine_processes(
+                server_args,
+                port_args,
+                init_tokenizer_manager_func,
+                run_scheduler_process_func,
+                run_detokenizer_process_func,
+                placement_group=placement_group,
+                startup_tic=startup_tic,
+                engine_info_bootstrap_server=engine_info_bootstrap_server,
+                weight_cache_daemon_procs=weight_cache_daemon_procs,
+                reserved_metrics_socket=metrics_socket,
+            )
+            if metrics_socket is not None and get_parallel().node_rank == 0:
+                # Only a successful leader launch transfers ownership to the caller.
+                result[3].reserved_metrics_socket = metrics_socket
+                metrics_socket = None
+            return result
+        finally:
+            if metrics_socket is not None:
+                metrics_socket.close()
+
+    @classmethod
+    def _start_engine_processes(
+        cls,
+        server_args,
+        port_args,
+        init_tokenizer_manager_func,
+        run_scheduler_process_func,
+        run_detokenizer_process_func,
+        *,
+        placement_group,
+        startup_tic,
+        engine_info_bootstrap_server,
+        weight_cache_daemon_procs,
+        reserved_metrics_socket,
+    ):
         # Launch scheduler processes
         # Passed only when there is one: this hook is an override point, and a
         # subclass written against the three-argument signature must keep working.
@@ -1346,8 +1410,10 @@ class Engine(EngineScoreMixin, EngineBase):
                 envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
             )
             try:
-                # Binds the dummy health server, or the TPU leader forwarder.
-                with cls._worker_serving_listener(server_args):
+                # Binds the dummy health server, or the platform's listener.
+                with cls._worker_serving_listener(
+                    server_args, reserved_metrics_socket=reserved_metrics_socket
+                ):
                     _block_until_follower_schedulers_exit(
                         scheduler_init_result,
                         scheduler_procs,
@@ -1459,30 +1525,46 @@ class Engine(EngineScoreMixin, EngineBase):
 
     @classmethod
     @contextmanager
-    def _worker_serving_listener(cls, server_args):
+    def _worker_serving_listener(
+        cls, server_args, *, reserved_metrics_socket: Optional[socket.socket] = None
+    ):
         """Keep the worker's serving endpoint available while schedulers run.
 
-        If TPU normalization displaces input rank zero, forward its HTTP and
-        applicable PD bootstrap ports to normalized rank zero instead of binding
-        a dummy health listener. The forwarder closes its listeners and active
-        connections when this context exits. Existing Rust listeners retain
-        ownership; other workers use the dummy health server.
+        A node-local Rust listener keeps ownership of the serving port. Else
+        the platform may serve it (e.g. forward it to the node that launch-time
+        normalization made rank 0) until this context exits; other workers bind
+        the dummy health server.
         """
         with ExitStack() as stack:
-            owns_base_port = envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
-            if not owns_base_port and get_device().device == "tpu":
-                from sglang_tpu.leader_forwarding import (
-                    forward_normalized_leader,
+            rust_owns_port = envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
+            if not rust_owns_port:
+                # Existing platform hooks need no new argument in the default mode.
+                kwargs = (
+                    {"reserved_metrics_socket": reserved_metrics_socket}
+                    if reserved_metrics_socket is not None
+                    else {}
                 )
-
-                owns_base_port = stack.enter_context(
-                    forward_normalized_leader(server_args)
-                )
-            if not owns_base_port:
+                if stack.enter_context(
+                    current_platform.get_follower_serving_context(server_args, **kwargs)
+                ):
+                    # The platform forwards both the API and metrics listeners.
+                    yield
+                    return
+            obs = get_observability()
+            if not rust_owns_port:
                 launch_dummy_health_check_server(
                     get_serving().host,
                     get_serving().port,
-                    get_observability().enable_metrics,
+                    obs.enable_metrics,
+                    mount_metrics=obs.metrics_server_port is None,
+                )
+            if obs.enable_metrics and obs.metrics_server_port is not None:
+                stack.enter_context(
+                    dedicated_metrics_server(
+                        get_serving().host,
+                        obs.metrics_server_port,
+                        reserved_socket=reserved_metrics_socket,
+                    )
                 )
             yield
 
@@ -2141,14 +2223,20 @@ def _wait_for_scheduler_ready(
     return scheduler_infos
 
 
-def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
+def _calculate_rank_ranges(
+    node_rank: int, *, nnodes: Optional[int] = None
+) -> Tuple[range, range, int, int]:
     """Calculate pp_rank_range and tp_rank_range for a given node.
 
     `node_rank` stays an argument because the Ray launchers size every node
-    from the driver, not just their own.
+    from the driver, not just their own. `nnodes` may also be passed by Ray
+    launchers when `prepare_ray_launch` resolved it after publish (e.g. TPU
+    auto-detect from 0) while the driver's published parallel leaf still holds
+    the pre-resolution value.
 
     Args:
         node_rank: The rank of the node to compute ranges for.
+        nnodes: Optional node count override; defaults to `get_parallel().nnodes`.
 
     Returns:
         A tuple of (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node):
@@ -2158,7 +2246,8 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - tp_size_per_node: number of TP ranks per node.
     """
     parallel = get_parallel()
-    nnodes = parallel.nnodes
+    if nnodes is None:
+        nnodes = parallel.nnodes
     pp_size_per_node = max(parallel.pp_size // nnodes, 1)
     nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
     pp_rank_range = range(
@@ -2266,8 +2355,28 @@ def _rust_server_startup_time_sink() -> Callable[[Dict[str, Any]], None]:
     return collector_cls(labels=tokenizer_metric_labels()).emit_startup_time
 
 
-def node_hosts_rust_server() -> bool:
-    """Whether this node contains a Rust listener rank, assuming Rust mode."""
+def _rust_listener_ports() -> List[int]:
+    # Defer the Rust frontend import to avoid a circular dependency at startup.
     from sglang.srt.rust_server.server import node_listener_ports
 
-    return bool(node_listener_ports())
+    return node_listener_ports()
+
+
+def _check_rust_metrics_port(port: int) -> None:
+    """Check listener offsets after the platform has resolved node placement."""
+    serving = get_serving()
+    for http_port in _rust_listener_ports():
+        if port == http_port:
+            raise ValueError(
+                f"--metrics-server-port ({port}) collides with Rust HTTP listener port"
+            )
+        offset = http_port - serving.port
+        if serving.grpc_port is not None and port == serving.grpc_port + offset:
+            raise ValueError(
+                f"--metrics-server-port ({port}) collides with Rust gRPC listener port"
+            )
+
+
+def node_hosts_rust_server() -> bool:
+    """Whether this node contains a Rust listener rank, assuming Rust mode."""
+    return bool(_rust_listener_ports())

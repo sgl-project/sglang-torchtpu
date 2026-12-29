@@ -18,7 +18,6 @@ from sglang.srt.disaggregation.decode import (
     alloc_for_decode_prealloc,
 )
 from sglang.srt.managers.schedule_batch import ReqKvInfo
-from sglang.srt.mem_cache.allocator import swa as swa_allocator_mod
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -93,9 +92,9 @@ def _swa(
             return_value=paged_allocator_cls,
         ),
         patch.object(
-            swa_allocator_mod,
-            "_is_tpu",
-            paged_allocator_cls is TpuPagedTokenToKVPoolAllocator,
+            current_platform,
+            "keeps_swa_index_mapping_on_host",
+            return_value=paged_allocator_cls is TpuPagedTokenToKVPoolAllocator,
         ),
     ):
         allocator = SWATokenToKVPoolAllocator(

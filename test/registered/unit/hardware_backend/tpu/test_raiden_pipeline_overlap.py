@@ -995,7 +995,7 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
         )
     monkeypatch.setattr(scheduler, "get_parallel", lambda: SimpleNamespace(pp_size=2))
     sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
-    sched.transfer_backend = TransferBackend.RAIDEN
+    sched.transfer_backend = TransferBackend.FAKE
     sched.disagg_prefill_pending_chunk_rids = set()
     sched.req_to_metadata_buffer_idx_allocator = None
     sched.tree_cache = SimpleNamespace(finish=lambda *args: None)

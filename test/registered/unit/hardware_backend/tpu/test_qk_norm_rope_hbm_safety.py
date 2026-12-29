@@ -60,6 +60,10 @@ def _tpu7x_cpu_context():
 
 @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
 class TestQKNormRopeHbmSafety(CustomTestCase):
+    # 300 tokens leave a 44-row tail. With 30 Q and 2 K heads the fetched
+    # block is exactly 4096 columns wide, but the QKV row is wider.
+    TAIL_CASES = ((300, 16, 2), (300, 12, 1), (300, 30, 2), (300, 12, 2))
+
     def test_hbm_memory_space_constraint_and_export(self):
         import jax
         import jax.numpy as jnp
@@ -67,8 +71,9 @@ class TestQKNormRopeHbmSafety(CustomTestCase):
 
         _qk_norm_rope_jax = _import_qk_norm_rope_jax()
 
-        for tokens, num_q, num_kv, hd in ((300, 16, 2, 128), (300, 12, 1, 128)):
-            with self.subTest(tokens=tokens, num_q=num_q):
+        hd = 128
+        for tokens, num_q, num_kv in self.TAIL_CASES:
+            with self.subTest(tokens=tokens, num_q=num_q, num_kv=num_kv):
                 qkv = jax.ShapeDtypeStruct(
                     (tokens, (num_q + 2 * num_kv) * hd), jnp.bfloat16
                 )
@@ -121,7 +126,7 @@ class TestQKNormRopeHbmSafety(CustomTestCase):
         eps = 1e-6
         hd = 128
         half = hd // 2
-        for tokens, num_q, num_kv in ((300, 16, 2), (300, 12, 1), (64, 8, 1)):
+        for tokens, num_q, num_kv in (*self.TAIL_CASES, (64, 8, 1)):
             with self.subTest(tokens=tokens, num_q=num_q, num_kv=num_kv):
                 qkv = jax.random.normal(
                     jax.random.PRNGKey(tokens + num_q),

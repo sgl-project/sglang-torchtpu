@@ -61,10 +61,6 @@ jobs:
               # Shared runtime TPU serves through. Keep this guard on all TPU CI
               # until the OOT refactor is done. Not mirrored in labeler.yml.
               - 'python/sglang/srt/**'
-              # Re-export shims left by the plugin move.
-              - 'python/sglang/srt/hardware_backend/tpu/**'
-              - 'python/sglang/srt/layers/attention/pallas/**'
-              - 'python/sglang/srt/layers/moe/pallas/**'
               - 'python/sglang/test/tpu/**'
               - 'python/sglang/multimodal_gen/runtime/platforms/tpu.py'
               - 'python/sglang/multimodal_gen/runtime/platforms/__init__.py'
@@ -300,7 +296,7 @@ jobs:
       run_name: stage-a-test-tpu-unit-${{ matrix.run_suffix }}
       # 30-minute per-shard execution budget by default; the E2E suite has its own below.
       execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_UNIT_SHARD_BUDGET_MINUTES || '30') }}
-      # The PR gate runs the plugin platform (mode B); nightly lanes cover mode A.
+      # Run the PR gate on the plugin platform (mode B).
       platform: tpu_oot
       # Most unit tests are registered chips=1 and run four at a time, each
       # pinned to one chip of the slice. Whole-node tests follow sequentially.

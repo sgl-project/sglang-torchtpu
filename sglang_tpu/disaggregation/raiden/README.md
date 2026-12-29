@@ -125,7 +125,7 @@ per-head KV").
 
 | Env | Default | Meaning |
 |-----|---------|---------|
-| `SGLANG_RAIDEN_PIPELINE_TRANSFER` | `0` | named layer pools for a PP producer and a DP, TP, or matching-PP consumer; set to `1` on a decode that is not itself a pipeline. Set to `1` on both a tensor-parallel prefill and its attention-DP decode to move a split sparse-MLA pool and KDA state between them, or on both a tensor-parallel prefill of per-head KV and its decode of any attention TP |
+| `SGLANG_RAIDEN_PIPELINE_TRANSFER` | `0` | named layer pools for a PP producer and a DP, TP, or matching-PP consumer; set to `1` on a decode that is not itself a pipeline. Set to `1` on both a tensor-parallel prefill and its attention-DP decode to move a split sparse-MLA pool and KDA state between them, or on both a tensor-parallel or attention-DP prefill of per-head KV and its decode of any attention TP |
 | `SGLANG_RAIDEN_KV_PORT` | `31000` | base control port, kept clear of the default serving ports; local rank uses `base + 6*node_worker_rank` over every PP/CP/DP replica's TP ranks (data = `+1`, SWA engine control/data = `+2`/`+3`, GDN state engine control/data = `+4`/`+5`) |
 | `SGLANG_RAIDEN_HOST_POOL_GB` | `64` | host staging budget in GiB per node, split across local ranks. Each rank sizes all of its engines together (see below). Each engine gets at least one slot; when one max-length transfer does not fit, it still gets one slot, over the budget, and logs a warning with both sizes |
 | `SGLANG_TPU_RAIDEN_STAGING_LAYERS` | `8` | host layer buffers across the full-attention and SWA engines, split by their layer counts with at least one each (`8` gives Muse Spark 2 + 6). `0` keeps full mirrors, which asymmetric TP needs on prefill and decode |
@@ -288,6 +288,25 @@ all of them into every decode rank.
   rank holds whole, per-head KV on pipeline stages of several ranks, a second
   engine for sliding-window layers, block-major bundles and the overlap modes
   are refused at startup.
+
+### Attention-DP prefill
+
+An attention-DP prefill (`--tp-size 8 --dp-size 8 --enable-dp-attention`,
+`--dp-size 2` for attention TP 4, or a prefill of attention TP 1) feeds a
+decode of any attention TP: TP8, TP4, or attention DP. Set
+`SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on both engines.
+
+- Each DP rank serves its own requests and is a producer of its own, with its
+  own controller (hosted by its attention-TP rank 0). A DP rank of attention
+  TP 1 holds its requests' KV whole: it sends every head of every page to the
+  decode ranks that hold them, its window pages on the second engine with
+  hybrid SWA memory, and its full-width state rows cut into the decode ranks'
+  shares. A DP rank of attention TP > 1 sends as a tensor-parallel prefill
+  does (above), with the same limits.
+- For each request a decode rank bootstraps only the DP rank that served it
+  (by the request's prefill DP rank, as on the pull path), and decode rank 0
+  coordinates the transfer at that rank's controller.
+- A pipeline-parallel prefill with attention DP is refused at startup.
 
 With `SGLANG_TPU_USE_BLOCK_MAJOR_KV=1` a worker holds one bundle per attention
 group, every layer of a page in one row, and registers it as a single pool

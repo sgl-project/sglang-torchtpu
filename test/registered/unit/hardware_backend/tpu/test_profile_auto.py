@@ -5,11 +5,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import contextlib
+import json
 import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import torch
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -82,6 +85,12 @@ class _ProfileAutoTestCase(CustomTestCase):
         stack.enter_context(
             patch.dict("os.environ", {"SGLANG_TORCH_PROFILER_DIR": self.tmp})
         )
+        from sglang_tpu import profile_batch_stats
+
+        profile_batch_stats.set_target_compile_policy(None)
+        profile_batch_stats.clear_active_steps()
+        self.addCleanup(profile_batch_stats.set_target_compile_policy, None)
+        self.addCleanup(profile_batch_stats.clear_active_steps)
 
     def _make_manager(self, *, enabled=True, steps=2) -> SchedulerProfilerManager:
         with (
@@ -270,6 +279,201 @@ class TestCompletion(_ProfileAutoTestCase):
         self._run_stage(mgr, ForwardMode.DECODE)
 
         self.assertEqual(_markers(self.tmp), [])
+
+
+class TestBatchStatsJsonl(_ProfileAutoTestCase):
+    @staticmethod
+    def _parse_span_kv(span: str) -> dict[str, str]:
+        return dict(entry.split("=", 1) for entry in span.split("#")[1].split(","))
+
+    def test_unified_prefill_to_decode_interleaved_and_idle_jsonl_matches_span(self):
+        from sglang_tpu.hooks.step_span_batch_stats import (
+            append_batch_stats_to_step_span,
+        )
+        from sglang_tpu.profile_metadata import clean_req_id
+
+        forward_ct = [10]
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_PROFILE_AUTO.override(True),
+            tpu_envs.SGLANG_TPU_PROFILE_AUTO_STEPS.override(2),
+            patch.object(torch.autograd, "_profiler_enabled", return_value=True),
+        ):
+            mgr = SchedulerProfilerManager(get_forward_ct=lambda: forward_ct[0])
+            self.enterContext(
+                patch.object(
+                    mgr,
+                    "_start_profile",
+                    side_effect=lambda stage=None: setattr(
+                        mgr, "profile_in_progress", True
+                    ),
+                )
+            )
+            orig_stop = mgr._stop_profile
+
+            def _fake_stop(stage=None):
+                mgr.profile_in_progress = False
+                return orig_stop(stage=stage)
+
+            self.enterContext(
+                patch.object(mgr, "_stop_profile", side_effect=_fake_stop)
+            )
+
+            def _run_step(sched_batch, fwd_batch, base_span):
+                forward_ct[0] += 1
+                mgr._profile_batch_predicate(sched_batch)
+                if mgr.profile_in_progress:
+                    return append_batch_stats_to_step_span(
+                        base_span, fwd_batch, forward_id=999
+                    )
+                return None
+
+            ext = types.SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                batch_size=1,
+                extend_num_tokens=16,
+                extend_prefix_lens_cpu=[0],
+                extend_seq_lens_cpu=[16],
+                spec_info=None,
+            )
+            dec = types.SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
+                batch_size=2,
+                seq_lens_cpu=torch.tensor([16, 32]),
+                spec_info=None,
+            )
+            idle = types.SimpleNamespace(
+                forward_mode=ForwardMode.IDLE, batch_size=0, spec_info=None
+            )
+            prebuilt = types.SimpleNamespace(
+                forward_mode=ForwardMode.PREBUILT, batch_size=1, spec_info=None
+            )
+
+            # Prefill step 1 (batch_id=11), then transition to decode (batch_id=12).
+            span_p1 = _run_step(ext, ext, "step[EXTEND bs=1 toks=16]")
+            span_d1 = _run_step(dec, dec, "step[DECODE bs=2]")
+            # Interleaved finished-stage EXTEND (batch_id=13) and DP IDLE (batch_id=14)
+            # during active decode capture must stay correlated on scheduler batch_id.
+            span_interleaved = _run_step(ext, ext, "step[EXTEND bs=1 toks=16]")
+            span_idle = _run_step(idle, idle, "step[IDLE bs=0]")
+            # PD decode PREBUILT placeholder returns before ModelRunner.forward and
+            # must not enqueue an orphan step that shifts subsequent batch_ids.
+            forward_ct[0] += 1
+            mgr._profile_batch_predicate(prebuilt)
+            # Decode step 2 (batch_id=16) and step 3 closes decode capture.
+            span_d2 = _run_step(dec, dec, "step[DECODE bs=2]")
+            span_closed = _run_step(dec, dec, "step[DECODE bs=2]")
+            self.assertIsNone(span_closed)
+
+        pid = clean_req_id(mgr.profile_id)
+        prefill_rows = [
+            json.loads(line)
+            for line in (
+                Path(self.tmp) / f"batch_composition_stats_{pid}_prefill_TP-0.json"
+            )
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        decode_rows = [
+            json.loads(line)
+            for line in (
+                Path(self.tmp) / f"batch_composition_stats_{pid}_decode_TP-0.json"
+            )
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertEqual([r["batch_id"] for r in prefill_rows], [11])
+        self.assertEqual(self._parse_span_kv(span_p1)["batch_id"], "11")
+        self.assertEqual([r["batch_id"] for r in decode_rows], [12, 13, 14, 16])
+        self.assertEqual(
+            [r["phase"] for r in decode_rows],
+            ["DECODE_ONLY", "PREFILL_ONLY", "UNKNOWN", "DECODE_ONLY"],
+        )
+        self.assertEqual(
+            [
+                self._parse_span_kv(s)["batch_id"]
+                for s in (span_d1, span_interleaved, span_idle, span_d2)
+            ],
+            ["12", "13", "14", "16"],
+        )
+
+    def test_spec_decode_jsonl_matches_span(self):
+        from sglang_tpu import profile_batch_stats
+        from sglang_tpu.compilation.bucketer import PowerBucketer
+        from sglang_tpu.hooks.step_span_batch_stats import (
+            append_batch_stats_to_step_span,
+        )
+        from sglang_tpu.profile_metadata import clean_req_id
+
+        policy = types.SimpleNamespace(
+            t_bucketer=PowerBucketer("t", min_val=16, max_val=256),
+            b_bucketer=PowerBucketer("b", min_val=1, max_val=64),
+            extend_bs=8,
+        )
+        profile_batch_stats.set_target_compile_policy(policy)
+        forward_ct = [20]
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_PROFILE_AUTO.override(True),
+            tpu_envs.SGLANG_TPU_PROFILE_AUTO_STEPS.override(1),
+            get_disagg().override(disaggregation_mode="decode"),
+            patch.object(torch.autograd, "_profiler_enabled", return_value=True),
+        ):
+            mgr = SchedulerProfilerManager(get_forward_ct=lambda: forward_ct[0])
+            self.enterContext(
+                patch.object(
+                    mgr,
+                    "_start_profile",
+                    side_effect=lambda stage=None: setattr(
+                        mgr, "profile_in_progress", True
+                    ),
+                )
+            )
+            # Scheduler sees pre-spec DECODE; worker ForwardBatch sees TARGET_VERIFY
+            # with zero-padded seq_lens_cpu and SpecInput.num_tokens_per_req=-1.
+            sched_batch = types.SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
+                batch_size=2,
+                seq_lens_cpu=torch.tensor([20, 32]),
+                spec_info=None,
+            )
+            fwd_batch = types.SimpleNamespace(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=8,
+                seq_lens_cpu=torch.tensor([20, 32, 0, 0, 0, 0, 0, 0]),
+                spec_info=types.SimpleNamespace(
+                    num_tokens_per_req=-1,
+                    draft_token_num=4,
+                    live_seq_lens_cpu=torch.tensor([20, 32]),
+                ),
+            )
+            forward_ct[0] += 1
+            mgr._profile_batch_predicate(sched_batch)
+            span = append_batch_stats_to_step_span(
+                "step[TARGET_VERIFY bs=8]", fwd_batch, forward_id=1
+            )
+
+        pid = clean_req_id(mgr.profile_id)
+        rows = [
+            json.loads(line)
+            for line in (
+                Path(self.tmp) / f"batch_composition_stats_{pid}_decode_TP-0.json"
+            )
+            .read_text(encoding="utf-8")
+            .splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["batch_id"], 21)
+        self.assertEqual(row["num_reqs"], 2)
+        self.assertEqual(row["num_decode_tokens"], 8)
+        self.assertEqual(row["padded_total_num_scheduled_tokens"], 32)
+        self.assertEqual(row["min_kv_len"], 20)
+        kv = self._parse_span_kv(span)
+        for key, val in row.items():
+            span_key = "min_kv_length" if key == "min_kv_len" else key
+            self.assertEqual(kv[span_key], str(val))
 
 
 class TestInstall(CustomTestCase):

@@ -39,8 +39,9 @@ def metadata_device(original, batch):
 def extend_metadata_device(original, batch, device):
     # PP consumes these lengths to build positions before the decoder pads and
     # uploads them. Reading freshly uploaded lengths would fence the PP wave.
+    # Under DCP, device-built positions would reach the padder at live length.
     if is_host_padded(batch.sampling_info) or _can_stage_forward_metadata(
-        batch, allow_pipeline_parallel=True
+        batch, prefill_placement=True
     ):
         return "cpu"
     return original(batch, device)

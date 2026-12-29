@@ -178,7 +178,10 @@ def unmet_tpu_nvfp4_fused_rs_requirements(
             ),
         ),
         ("layer allows backend reduction", layer.allow_backend_reduction),
-        ("attn_dp_size == 1", parallel.attn_dp_size == 1),
+        (
+            "attn_dp_size == 1 (or a layer that gathers the DP groups' rows itself)",
+            parallel.attn_dp_size == 1 or getattr(layer, "_dp_attention_ep", False),
+        ),
         ("gated MoE", runner_config.is_gated),
         (
             "silu or clamped SwiGLU activation",
@@ -201,7 +204,10 @@ def unmet_tpu_nvfp4_fused_rs_requirements(
         ),
         ("no fused shared experts", not layer.num_fused_shared_experts),
         ("standard token dispatcher", get_moe_a2a_backend().is_none()),
-        ("dp attention disabled", not parallel.attn_dp_enabled),
+        (
+            "dp attention disabled",
+            not parallel.attn_dp_enabled or getattr(layer, "_dp_attention_ep", False),
+        ),
         (
             "fused MoE sum all-reduce disabled",
             not get_exec().moe.enable_fused_moe_sum_all_reduce,

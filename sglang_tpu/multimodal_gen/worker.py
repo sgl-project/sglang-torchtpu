@@ -28,6 +28,9 @@ def install_runtime_patches() -> None:
         ulysses_overlap as minimax_h3_ulysses_overlap,
     )
     from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        adaln_modulate as minimax_h3_adaln_modulate,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
         qk_norm_rope as minimax_h3_qk_norm_rope,
     )
     from sglang_tpu.patches import _register_aten_fallbacks
@@ -43,6 +46,7 @@ def install_runtime_patches() -> None:
     minimax_h3_image.install()
     noise.install()
     minimax_h3_qk_norm_rope.install()
+    minimax_h3_adaln_modulate.install()
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()

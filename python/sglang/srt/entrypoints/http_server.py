@@ -32,7 +32,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, nullcontext, suppress
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -129,6 +129,7 @@ from sglang.srt.entrypoints.server_utils import (
     add_prometheus_middleware,
     build_model_info_fields,
     build_server_info,
+    dedicated_metrics_server,
     set_uvicorn_logging_configs,
 )
 from sglang.srt.entrypoints.sidecar import rust_server_sidecar
@@ -321,7 +322,8 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        if get_observability().metrics_server_port is None:
+            add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -3054,6 +3056,15 @@ def _reserved_sockets(
     return [reserved_socket]
 
 
+def _metrics_listener(reserved_socket: Optional[socket.socket]):
+    obs = get_observability()
+    if not obs.enable_metrics or obs.metrics_server_port is None:
+        return nullcontext()
+    return dedicated_metrics_server(
+        get_serving().host, obs.metrics_server_port, reserved_socket=reserved_socket
+    )
+
+
 def _setup_and_run_http_server(
     server_args: ServerArgs,
     tokenizer_manager,
@@ -3064,6 +3075,7 @@ def _setup_and_run_http_server(
     execute_warmup_func: Callable = _execute_server_warmup,
     launch_callback: Optional[Callable[[], None]] = None,
     reserved_socket: Optional[socket.socket] = None,
+    reserved_metrics_socket: Optional[socket.socket] = None,
 ):
     """Set up global state, configure middleware, and run uvicorn.
 
@@ -3108,9 +3120,11 @@ def _setup_and_run_http_server(
             },
         )
 
+    metrics_stack = ExitStack()
     try:
-        # Update logging configs
+        # Start once in the parent, not once per tokenizer worker.
         set_uvicorn_logging_configs(server_args)
+        metrics_stack.enter_context(_metrics_listener(reserved_metrics_socket))
 
         if get_serving().ssl_certfile:
             logger.info(
@@ -3285,12 +3299,16 @@ def _setup_and_run_http_server(
                         app_path, reserved_socket=reserved_socket, **uvicorn_options
                     )
     finally:
-        if get_serving().tokenizer_worker_num > 1:
-            if multi_tokenizer_args_shm is not None:
-                multi_tokenizer_args_shm.unlink()
-            unlink_pushed_counts(port_args.instance_id)
-            if _global_state is not None:
-                _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        try:
+            if get_serving().tokenizer_worker_num > 1:
+                if multi_tokenizer_args_shm is not None:
+                    multi_tokenizer_args_shm.unlink()
+                if port_args is not None:
+                    unlink_pushed_counts(port_args.instance_id)
+                if _global_state is not None:
+                    _global_state.tokenizer_manager.socket_mapping.clear_all_sockets()
+        finally:
+            metrics_stack.close()
 
 
 def _start_native_grpc_server_for_runtime(
@@ -3357,6 +3375,7 @@ def launch_server(
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
     reserved_socket = _reserve_http_socket(server_args)
+    reserved_metrics_socket = None
     try:
         # Launch subprocesses
         (
@@ -3373,6 +3392,7 @@ def launch_server(
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
 
+        reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
         if get_parallel().node_rank >= 1:
             # _launch_subprocesses already blocked until the schedulers exited.
             return
@@ -3400,7 +3420,10 @@ def launch_server(
                 drain.install()
             # Every listener is bound before its scheduler reports ready, so the
             # sidecar can connect at once.
-            with rust_server_sidecar(node_hosts_rust_server()):
+            with (
+                _metrics_listener(reserved_metrics_socket),
+                rust_server_sidecar(node_hosts_rust_server()),
+            ):
                 if launch_callback is not None:
                     launch_callback()
                 if drain is not None:
@@ -3418,7 +3441,10 @@ def launch_server(
                 execute_warmup_func=execute_warmup_func,
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
+                reserved_metrics_socket=reserved_metrics_socket,
             )
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if reserved_metrics_socket is not None:
+            reserved_metrics_socket.close()

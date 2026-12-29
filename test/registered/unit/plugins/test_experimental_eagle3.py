@@ -23,7 +23,9 @@ from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.bucketer import Bucketer
+from sglang_tpu.compilation.compiled_forward_shim import in_model_forward_active
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.compilation.chain_compile_policy import (
     TpuChainSpecDecodeCompilePolicyMixin,
@@ -270,7 +272,10 @@ class TestExperimentalEagle3(CustomTestCase):
                 envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
                 envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
             ):
-                self.assertIsNone(platform.get_speculative_worker_cls("EAGLE3"))
+                # Off the flag, core's EAGLE driver with TPU draft execution.
+                self.assertIs(
+                    platform.get_speculative_worker_cls("EAGLE3"), TpuEagleWorker
+                )
 
     def test_dp_ranks_agree_on_a_bucket_the_draft_padding_keeps(self):
         """Every DP rank derives the same decode bucket from the synced sizes, equal
@@ -1154,6 +1159,16 @@ class TestExperimentalEagle3(CustomTestCase):
             top_ks=None,
             rng_step=None,
         )
+
+    def test_fused_draft_restores_forward_context_on_error(self):
+        def fail(calls):
+            self.assertTrue(in_model_forward_active())
+            raise RuntimeError("draft failed")
+
+        drafter, _ = self._fused_drafter(fail)
+        with self.assertRaisesRegex(RuntimeError, "draft failed"):
+            self._run_fused(drafter)
+        self.assertFalse(in_model_forward_active())
 
     def test_fused_draft_runs_as_a_decode_program(self):
         """The fused draft guards on is_extend_in_batch; a stale True from the last

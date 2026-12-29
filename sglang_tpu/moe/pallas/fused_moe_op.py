@@ -849,7 +849,7 @@ def _fused_moe_jax(
         assert w_quant_bits == 4, f"unsupported w_quant_bits={w_quant_bits}"
         # vmem-bf16: dequantize groups in VMEM, one dot per tile; default:
         # scale after each 32-K group product.
-        from sglang.srt.layers.moe.tpu_moe_utils import (
+        from sglang_tpu.moe.int4_mode import (
             INT4_MOE_MODE_VMEM_BF16,
             resolve_int4_moe_mode,
         )

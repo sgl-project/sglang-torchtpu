@@ -3,21 +3,34 @@
 ``SGLANG_PLATFORM=tpu_oot`` is out of tree, so core asks
 ``TpuOOTPlatform.get_speculative_worker_cls`` itself; ``SGLANG_PLATFORM=tpu`` is
 not, so ``sglang_tpu/hooks/spec_worker.py`` asks it. Both must pick the same
-worker and give core's adaptive gate the same answer.
+worker and give core's adaptive gate the same answer. With the plugin workers
+off, EAGLE and EAGLE3 keep core's driver with TPU draft execution (TpuEagleWorker).
 """
 
+import ast
+import inspect
+import json
+import os
+import tempfile
+import textwrap
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch, sentinel
 
 from sglang.srt.arg_groups import speculative_hook
-from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import (
+    max_speculative_num_draft_tokens,
+    resolution_result,
+)
+from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_spec_worker import TpuChainSpecWorker
@@ -49,15 +62,45 @@ def _in_tree_hook():
         setattr(SpeculativeAlgorithm, "get_platform_worker_cls", raw)
 
 
+_PLATFORM_PATCH_MODULES = (
+    "sglang.srt.platforms",
+    "sglang.srt.arg_groups.hicache_hook",
+    "sglang.srt.arg_groups.kv_cache_hook",
+    "sglang.srt.arg_groups.mamba_hook",
+    "sglang.srt.arg_groups.model_override_base",
+    "sglang.srt.arg_groups.parallel_hook",
+    "sglang.srt.arg_groups.speculative_hook",
+)
+
+
 @contextmanager
 def _identity(platform):
     """``platform`` as current_platform; the in-tree identity also gets its hook."""
-    with patch("sglang.srt.platforms.current_platform", platform):
-        if platform.is_out_of_tree():
-            yield
-        else:
-            with _in_tree_hook():
-                yield
+    with ExitStack() as stack:
+        for module_name in _PLATFORM_PATCH_MODULES:
+            stack.enter_context(patch(f"{module_name}.current_platform", platform))
+        if not platform.is_out_of_tree():
+            stack.enter_context(_in_tree_hook())
+        yield
+
+
+@contextmanager
+def _dummy_model_dir(architecture: str):
+    """Minimal local HF config directory for full ServerArgs resolution on CPU."""
+    config = {
+        "architectures": [architecture],
+        "model_type": "llama" if "Llama" in architecture else "qwen3",
+        "hidden_size": 256,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "num_hidden_layers": 2,
+        "vocab_size": 1000,
+        "max_position_embeddings": 2048,
+    }
+    with tempfile.TemporaryDirectory(prefix="tpu_spec_select_") as path:
+        with open(os.path.join(path, "config.json"), "w", encoding="utf-8") as handle:
+            json.dump(config, handle)
+        yield path
 
 
 @contextmanager
@@ -80,6 +123,30 @@ def _identities():
     return (("tpu", TpuSRTPlatform()), ("tpu_oot", TpuOOTPlatform()))
 
 
+# Their worker modules import CUDA-only kernels at load time.
+_ALGORITHMS_NOT_BUILDABLE_ON_CPU = frozenset({"NGRAM", "UNO"})
+
+
+def _create_worker_arg_reads() -> set[str]:
+    """The server arguments core's create_worker reads off its resolving view."""
+    source = textwrap.dedent(inspect.getsource(SpeculativeAlgorithm.create_worker))
+    return {
+        node.attr
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "cfg"
+    }
+
+
+def _non_default(name: str) -> dict:
+    default = getattr(ServerArgs(model_path="dummy"), name)
+    assert isinstance(default, bool), (
+        f"create_worker reads {name}; give this test a non-default value for it"
+    )
+    return {name: not default}
+
+
 class TestTpuSpecWorkerSelection(CustomTestCase):
     def test_platform_selects_the_experimental_workers(self):
         algo = SpeculativeAlgorithm
@@ -95,12 +162,18 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
         with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
             for algorithm, worker_cls in expected.items():
                 self.assertIs(_select_worker(algorithm), worker_cls)
+        off = {algorithm: None for algorithm in expected}
+        off.update({algo.EAGLE3: TpuEagleWorker, algo.EAGLE: TpuEagleWorker})
         with (
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            for algorithm in expected:
-                self.assertIsNone(_select_worker(algorithm))
+            for algorithm, worker_cls in off.items():
+                for last_pp_stage in (True, False):
+                    self.assertIs(
+                        _select_worker(algorithm, last_pp_stage=last_pp_stage),
+                        worker_cls,
+                    )
 
     def test_platform_answers_server_arg_resolution_before_the_groups_exist(self):
         """adaptive_unsupported_reason asks the factory in the launcher, where reading
@@ -152,7 +225,7 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
 
     def test_core_create_worker_routes_both_identities_alike(self):
         """The real TPU platforms, reached through core's create_worker."""
-        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
         from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
             MultiLayerEagleWorkerV2,
         )
@@ -173,8 +246,10 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
             (SpeculativeAlgorithm.DFLASH, plain, False, TpuPipelineStageWorker),
         )
         off = (
-            (SpeculativeAlgorithm.EAGLE3, plain, EAGLEWorkerV2),
+            (mtp, plain, TpuEagleWorker),
+            (SpeculativeAlgorithm.EAGLE3, plain, TpuEagleWorker),
             (SpeculativeAlgorithm.EAGLE3, multi_layer, MultiLayerEagleWorkerV2),
+            (SpeculativeAlgorithm.DFLASH, plain, DFlashWorkerV2),
         )
         for name, platform in _identities():
             with self.subTest(identity=name), _identity(platform):
@@ -188,45 +263,131 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
                     _pp_stage(last=True),
                 ):
                     for algorithm, args, worker_cls in off:
-                        self.assertIs(algorithm.create_worker(args), worker_cls)
+                        # The scheduler builds its worker under its own published args.
+                        with get_context().override_server_args(
+                            enable_multi_layer_eagle=args.enable_multi_layer_eagle
+                        ):
+                            self.assertIs(algorithm.create_worker(args), worker_cls)
 
-    def test_plugin_chain_worker_turns_adaptive_off_at_launch(self):
-        """--speculative-adaptive with a plugin chain worker falls back to static
-        params with core's warning, instead of failing in TpuEagle3DraftWorker."""
-        for name, platform in _identities():
-            for algorithm in ("EAGLE3", "EAGLE"):
-                with self.subTest(identity=name, algorithm=algorithm):
-                    args = ServerArgs(
-                        model_path="dummy",
-                        device="cpu",
-                        speculative_algorithm=algorithm,
-                        speculative_adaptive=True,
-                    )
+    def test_rollback_route_mirrors_core_eagle_worker_choice(self):
+        """Off the plugin route, TPU builds TpuEagleWorker exactly where core builds
+        EAGLEWorkerV2. The platform answer preempts core's own branches, so each
+        argument create_worker reads is flipped: a core branch the factory does not
+        mirror (worker_selection._eagle_driver_cls) fails here."""
+        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
+
+        reads = _create_worker_arg_reads()
+        self.assertIn("enable_multi_layer_eagle", reads)
+        variants = [{}] + [_non_default(name) for name in sorted(reads)]
+        algorithms = [
+            algorithm
+            for algorithm in SpeculativeAlgorithm
+            if not algorithm.is_none()
+            and algorithm.name not in _ALGORITHMS_NOT_BUILDABLE_ON_CPU
+        ]
+        for algorithm in algorithms:
+            for overrides in variants:
+                with self.subTest(algorithm=algorithm.name, **overrides):
+                    args = ServerArgs(model_path="dummy", device="cpu", **overrides)
+                    with patch("sglang.srt.platforms.current_platform", SRTPlatform()):
+                        core_cls = algorithm.create_worker(args)
+                    # The scheduler builds its worker under its own published args.
                     with (
-                        envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
-                        _identity(platform),
-                        self.assertLogs(speculative_hook.logger, "WARNING") as logs,
+                        envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+                        envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+                        get_context().override_server_args(**overrides),
                     ):
-                        speculative_hook._maybe_disable_adaptive(args)
-                    self.assertFalse(resolving_view(args).speculative_adaptive)
-                    self.assertIn("TpuChainSpecWorker", "\n".join(logs.output))
+                        tpu_cls = _select_worker(algorithm)
+                    expected = TpuEagleWorker if core_cls is EAGLEWorkerV2 else None
+                    self.assertIs(tpu_cls, expected)
 
-    def test_core_workers_keep_adaptive(self):
-        for name, platform in _identities():
-            with self.subTest(identity=name):
-                args = ServerArgs(
-                    model_path="dummy",
-                    device="cpu",
-                    speculative_algorithm="EAGLE3",
-                    speculative_adaptive=True,
-                )
-                with (
-                    envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-                    envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-                    _identity(platform),
-                ):
-                    speculative_hook._maybe_disable_adaptive(args)
-                self.assertTrue(resolving_view(args).speculative_adaptive)
+    def test_tpu_workers_turn_adaptive_off_at_launch(self):
+        """--speculative-adaptive with a TPU worker falls back to a complete,
+        TPU-compatible static config across full argument resolution in both
+        identities: neither the plugin chain worker nor TpuEagleWorker's
+        compiled draft loop follows adaptive step changes."""
+        routes = ((True, "TpuChainSpecWorker"), (False, "TpuEagleWorker"))
+        flag_variants = (
+            # Explicit topk=1 with steps and draft tokens omitted used to trip
+            # _handle_eagle_family's static-resolver assertion once adaptive cleared.
+            ({"speculative_eagle_topk": 1}, 3),
+            # Omitting all three on Llama used to auto-choose topk=4 and fail
+            # _validate_tpu_speculative_args.
+            ({}, 3),
+            # Explicit steps with topk and draft tokens omitted used to leave
+            # topk=None into TPU validation.
+            ({"speculative_num_steps": 5}, 5),
+        )
+        saved_env = dict(os.environ)
+        try:
+            for arch in ("Qwen3ForCausalLM", "LlamaForCausalLM"):
+                with _dummy_model_dir(arch) as model_dir:
+                    for name, platform in _identities():
+                        for algorithm in ("EAGLE3", "EAGLE", "NEXTN"):
+                            for plugin, worker_name in routes:
+                                for extra_args, expected_steps in flag_variants:
+                                    with self.subTest(
+                                        arch=arch,
+                                        identity=name,
+                                        algorithm=algorithm,
+                                        plugin=plugin,
+                                        **extra_args,
+                                    ):
+                                        args = ServerArgs(
+                                            model_path=model_dir,
+                                            device="tpu",
+                                            random_seed=42,
+                                            speculative_algorithm=algorithm,
+                                            speculative_adaptive=True,
+                                            speculative_draft_model_path=model_dir,
+                                            **extra_args,
+                                        )
+                                        with (
+                                            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(
+                                                plugin
+                                            ),
+                                            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(
+                                                False
+                                            ),
+                                            _identity(platform),
+                                            self.assertLogs(
+                                                speculative_hook.logger, "WARNING"
+                                            ) as logs,
+                                        ):
+                                            args.resolve_once()
+                                        self.assertFalse(
+                                            resolution_result(
+                                                args, "speculative_adaptive"
+                                            )
+                                        )
+                                        self.assertEqual(
+                                            resolution_result(
+                                                args, "speculative_eagle_topk"
+                                            ),
+                                            1,
+                                        )
+                                        self.assertEqual(
+                                            resolution_result(
+                                                args, "speculative_num_steps"
+                                            ),
+                                            expected_steps,
+                                        )
+                                        self.assertEqual(
+                                            resolution_result(
+                                                args, "speculative_num_draft_tokens"
+                                            ),
+                                            expected_steps + 1,
+                                        )
+                                        self.assertEqual(
+                                            max_speculative_num_draft_tokens(args),
+                                            expected_steps + 1,
+                                        )
+                                        self.assertIn(
+                                            worker_name, "\n".join(logs.output)
+                                        )
+        finally:
+            os.environ.clear()
+            os.environ.update(saved_env)
 
 
 if __name__ == "__main__":
