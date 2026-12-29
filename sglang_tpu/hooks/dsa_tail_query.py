@@ -25,7 +25,15 @@ def _sparse_backend():
     from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
 
     backend = get_attn_backend()
-    return backend if isinstance(backend, TpuPallasSparseMlaAttnBackend) else None
+    if not isinstance(backend, TpuPallasSparseMlaAttnBackend):
+        return None
+    if not (
+        hasattr(backend, "arm_tail_query")
+        and hasattr(backend, "disarm_tail_query")
+        and hasattr(backend, "take_tail_q_b")
+    ):
+        return None
+    return backend
 
 
 def arm_tail_query(
