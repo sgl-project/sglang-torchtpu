@@ -43,6 +43,8 @@ from sglang.srt.configs.model_config import get_dsa_index_topk
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_pp_layers
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
@@ -556,7 +558,7 @@ class GlmLoopModel(Glm5NextModel):
             check_glm_loop_expert_location(
                 self.loop_layout, expert_location.physical_to_logical_map_cpu
             )
-        # Read by _build_layer during super().__init__().
+        # Read by _build_layers during super().__init__().
         self._loop_alias_sources: dict = {}
         self._loop_alias_of = dict(self.loop_layout.alias_pairs)
         super().__init__(config, quant_config=quant_config, prefix=prefix)
@@ -573,23 +575,31 @@ class GlmLoopModel(Glm5NextModel):
                 if layer.is_layer_sparse:
                     layer.token_local_moe = self.token_local_moe
 
-    def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
-        layer = GlmLoopDecoderLayer(
-            config=self.config,
-            layer_id=idx,
-            quant_config=quant_config,
-            prefix=prefix,
-            alt_stream=self.alt_stream,
+    def _build_layers(self, config, quant_config, prefix: str):
+        def build_layer(idx: int, layer_prefix: str) -> nn.Module:
+            layer = GlmLoopDecoderLayer(
+                config=self.config,
+                layer_id=idx,
+                quant_config=quant_config,
+                prefix=layer_prefix,
+                alt_stream=self.alt_stream,
+            )
+            source_slot = self._loop_alias_of.get(idx)
+            if source_slot is not None:
+                # One duplicate layer is allocated transiently before its
+                # parameters are dropped for the cycle-0 storage.
+                alias_module_parameters(layer, self._loop_alias_sources[source_slot])
+                _sync_moe_correction_bias(layer)
+            elif self.loop_layout.is_loop_slot(idx):
+                self._loop_alias_sources[idx] = layer
+            return layer
+
+        return make_pp_layers(
+            config.num_hidden_layers,
+            build_layer,
+            prefix=add_prefix("layers", prefix),
+            stage_facts=lambda idx: GlmLoopDecoderLayer.stage_facts(config, idx),
         )
-        source_slot = self._loop_alias_of.get(idx)
-        if source_slot is not None:
-            # One duplicate layer is allocated transiently before its
-            # parameters are dropped for the cycle-0 storage.
-            alias_module_parameters(layer, self._loop_alias_sources[source_slot])
-            _sync_moe_correction_bias(layer)
-        elif self.loop_layout.is_loop_slot(idx):
-            self._loop_alias_sources[idx] = layer
-        return layer
 
     def _build_damp_gates(self, config: GlmLoopTextConfig) -> Optional[nn.ModuleList]:
         """One gate per cycle; a single-cycle model runs one plain pass."""

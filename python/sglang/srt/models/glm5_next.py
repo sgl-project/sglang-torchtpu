@@ -1157,11 +1157,8 @@ class Glm5NextModel(nn.Module):
             else None
         )
 
-        self.layers, self.start_layer, self.end_layer = make_pp_layers(
-            config.num_hidden_layers,
-            lambda idx, prefix: self._build_layer(idx, prefix, quant_config),
-            prefix=add_prefix("layers", prefix),
-            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
+        self.layers, self.start_layer, self.end_layer = self._build_layers(
+            config, quant_config, prefix
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1221,13 +1218,18 @@ class Glm5NextModel(nn.Module):
         else:
             self.enable_a2a_moe = False
 
-    def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
-        return Glm5NextDecoderLayer(
-            config=self.config,
-            layer_id=idx,
-            quant_config=quant_config,
-            prefix=prefix,
-            alt_stream=self.alt_stream,
+    def _build_layers(self, config, quant_config, prefix: str):
+        return make_pp_layers(
+            config.num_hidden_layers,
+            lambda idx, layer_prefix: Glm5NextDecoderLayer(
+                config=config,
+                layer_id=idx,
+                quant_config=quant_config,
+                prefix=layer_prefix,
+                alt_stream=self.alt_stream,
+            ),
+            prefix=add_prefix("layers", prefix),
+            stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
 
     def get_input_embeddings(self) -> torch.Tensor:

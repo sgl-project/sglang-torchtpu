@@ -412,7 +412,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     """``pallas_tpu_mla`` with sparse attention: it runs the DSA indexer too."""
 
     # Later loop cycles attend their paired prefix layer (_forward_loop_later_cycle).
-    supports_loop_dual_bank = True
+    supports_loop_prefix_attention = True
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
@@ -1395,7 +1395,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             f"layer {layer.layer_id} reached pallas_tpu_mla_sparse without the "
             "indexer's top-k rows."
         )
-        if layer.loop_prefix_layer_id is not None:
+        if getattr(layer, "loop_prefix_layer_id", None) is not None:
             return self._forward_loop_later_cycle(
                 q=q,
                 k=k,
@@ -1480,8 +1480,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             k_rope=k_rope,
         )
         ql_nope, q_pe = args[0], args[1]
-        kv_lens, page_indices, cu_q_lens, distribution, sm_scale, k_scale = args[6:12]
-        pool = forward_batch.token_to_kv_pool
+        (
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            _cu_kv_lens,
+            distribution,
+            sm_scale,
+            k_scale,
+        ) = args[6:13]
+        pool = self.token_to_kv_pool
         # Store this slot's latents in its own cache; the op's attention over
         # the cycle-0 rows of this slot's cache is not the loop's and is unused.
         self._op(*args, topk_indices)
