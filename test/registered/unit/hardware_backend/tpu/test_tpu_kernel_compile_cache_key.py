@@ -173,8 +173,17 @@ class TestKernelInputsDigest(CustomTestCase):
             self.assertEqual(self.digest(), self.base)
         with tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD.override(0):
             self.assertEqual(self.digest(), self.base)
-        # The buffered PP hand-off's send queue depth is read in pp_scheduler.py.
+        # The buffered PP hand-off's send/receive queue caps and empty-slot
+        # pacing are host-side only and read in pp_scheduler.py / hooks.
         with tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(5):
+            self.assertEqual(self.digest(), self.base)
+        with tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.override(4):
+            self.assertEqual(self.digest(), self.base)
+        with tpu_envs.SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES.override(3):
+            self.assertEqual(self.digest(), self.base)
+        with tpu_envs.SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES.override(3):
+            self.assertEqual(self.digest(), self.base)
+        with tpu_envs.SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS.override(0):
             self.assertEqual(self.digest(), self.base)
 
     def test_dp_session_port_does_not_change_the_digest(self):

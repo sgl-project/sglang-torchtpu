@@ -108,6 +108,7 @@ from sglang_tpu.hooks.padded_logits_sampling import (
 )
 from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.pp_buffered_pacing import hook_specs as pp_buffered_pacing_hooks
 from sglang_tpu.hooks.pp_output_copy import (
     copy_outputs_at_launch,
     send_copied_outputs,
@@ -596,6 +597,7 @@ HOOKS.extend(fp8_reload_hooks())
 
 
 HOOKS.extend(raiden_trace_request_ids_hooks())
+HOOKS.extend(pp_buffered_pacing_hooks())
 
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
     # Imported only with the mode on: the package registers its Pallas kernels at import.

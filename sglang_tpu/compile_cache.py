@@ -93,8 +93,13 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_PP_CHUNK_SPREAD",
         "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
-        # PP buffered hand-off: how many sends a stage queues, on the host.
+        # PP buffered hand-off: host-side send/receive queue caps, KV reservation
+        # floor, and PP0 empty-slot pacing; none of these change compiled graphs.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
+        "SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES",
+        "SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES",
+        "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES",
+        "SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS",
         # Profiler scope.
         "SGLANG_TPU_PROFILE_NUM_CHIPS",
         "SGLANG_TPU_PROFILE_NUM_SPARSE_CORES",

@@ -89,9 +89,22 @@ _MAX_RECEIVES = 7
 # Receive posts between two logs of their time on the scheduler thread.
 _POST_LOG_EVERY = 500
 
+# Threshold (seconds) above which a recv_list() call is treated as a slow post
+# and samples free device HBM for fragmentation/compaction diagnostics.
+_SLOW_RECV_LOG_THRESHOLD_S = 0.010
+
 # Width of the [n, 128] shape a tensor travels in when its own width is not a
 # multiple of 128; see PPBufferedHandoff._wire_shape.
 _WIRE_WIDTH = 128
+
+
+def _device_memory_info(device: torch.device) -> tuple[int, int]:
+    """Return ``(free_bytes, total_bytes)`` on ``device`` without allocating."""
+    info = torch.accelerator.get_memory_info(device)
+    if isinstance(info, dict):
+        return int(info["free"]), int(info["total"])
+    return int(info[0]), int(info[1])
+
 
 _LIBTPU_REQUIREMENT = (
     "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF needs a libtpu whose device transfers "
@@ -155,13 +168,24 @@ class Transport:
         synchronize(list(tensors), wait=True)
 
     def check_free(self, nbytes: int, device: torch.device) -> None:
-        """Allocates ``nbytes`` on ``device``, waits until the buffer exists
-        and frees it; raises if the device cannot hold it."""
-        from torch_tpu._internal.sync.sync import synchronize
-
-        probe = torch.zeros((nbytes,), dtype=torch.uint8, device=device)
-        synchronize([probe], wait=True)
-        del probe
+        """Verify ``device`` has at least ``nbytes`` of free HBM without
+        allocating a monolithic probe tensor that can evict compiled programs
+        from libtpu's bottom-of-memory region."""
+        free, total = _device_memory_info(device)
+        logger.info(
+            "buffered hand-off HBM check on %s: free %.2f GiB / total %.2f GiB, "
+            "need %.2f GiB",
+            device,
+            free / (1 << 30),
+            total / (1 << 30),
+            nbytes / (1 << 30),
+        )
+        if free < nbytes:
+            raise RuntimeError(
+                f"device {device} has {free / (1 << 30):.2f} GiB free HBM "
+                f"(total {total / (1 << 30):.2f} GiB), below required "
+                f"{nbytes / (1 << 30):.2f} GiB"
+            )
 
     def fence(self) -> Any:
         """A device event for all work submitted so far."""
@@ -187,23 +211,66 @@ def hbm_reserve_bytes(
     depth: int,
     zero_residual_rows: int,
     aux_hidden: int | None = None,
+    max_receives: int = _MAX_RECEIVES,
+    live_receives: int | None = None,
+    has_prev: bool = True,
+    has_next: bool = True,
 ) -> int:
     """An upper bound on the device memory a stage's buffered hand-off holds
-    beyond the model and the KV cache. Landing: up to _MAX_RECEIVES posted
-    receives. Outgoing: up to ``depth`` transfers queued for sending plus the
-    one end_iteration builds while it waits for room. Each is one transfer
-    of every carried tensor at ``max_rows`` rows. Zero residuals: one per
-    padded row count, ``zero_residual_rows`` rows in all. The first stage
-    posts no receives and the last sends nothing, so they hold less; the KV
-    capacity is the minimum over stages, so the bound is the same for all.
-    An aux capture slot is ``aux_hidden`` wide, ``hidden`` by default."""
+    beyond the model and the KV cache.
+
+    When ``live_receives`` is set (decoupled from ``max_receives``), receiving
+    stages account for both the wire landing buffer and the ``_from_wire``
+    unpacked program output for each carried tensor whose wire shape differs
+    from ``(max_rows, width)``, while keeping ``max_receives * transfer`` as a
+    non-shrinking reservation floor so capping live receives does not hand
+    dynamic HBM headroom back to the static KV pool.
+
+    Args:
+        max_rows: Largest padded token/batch bucket transferred between stages.
+        hidden: Hidden width of the primary residual stream in elements.
+        num_aux: Number of aux hidden-state capture slots relayed per transfer.
+        dtype: Element dtype of the primary residual stream.
+        aux_dtype: Element dtype of each aux capture slot.
+        depth: Queued outgoing send depth (``SGLANG_TPU_PP_BUFFERED_SEND_DEPTH``).
+        zero_residual_rows: Sum of row counts across active buckets for zero
+            residuals kept on receiving stages.
+        aux_hidden: Element width of one aux capture slot (defaults to ``hidden``).
+        max_receives: Conservative receive reservation floor / hardware flag cap
+            (bounded by 1..7 hardware receive flags).
+        live_receives: Optional runtime cap on simultaneously live posted
+            receives in ``[1, max_receives]``. ``None`` preserves the legacy
+            ``max_receives * transfer`` receive reservation.
+        has_prev: Whether this stage receives from a previous stage (False on PP0).
+        has_next: Whether this stage sends to a next stage (False on last stage).
+    """
     aux_hidden = hidden if aux_hidden is None else aux_hidden
     transfer = max_rows * (
         hidden * dtype.itemsize + num_aux * aux_hidden * aux_dtype.itemsize
     )
-    landing = _MAX_RECEIVES * transfer
-    outgoing = (depth + 1) * transfer
-    zero = zero_residual_rows * hidden * dtype.itemsize
+    if live_receives is not None:
+        live = int(live_receives)
+        if not 1 <= live <= max_receives:
+            raise ValueError(
+                f"the buffered hand-off needs live_receives in [1, {max_receives}], "
+                f"got {live}"
+            )
+        unpacked_transfer = 0
+        if PPBufferedHandoff._wire_shape(max_rows, hidden) != (max_rows, hidden):
+            unpacked_transfer += max_rows * hidden * dtype.itemsize
+        if num_aux:
+            aux_width = num_aux * aux_hidden
+            if PPBufferedHandoff._wire_shape(max_rows, aux_width) != (
+                max_rows,
+                aux_width,
+            ):
+                unpacked_transfer += max_rows * aux_width * aux_dtype.itemsize
+        recv_bytes = max(max_receives * transfer, live * (transfer + unpacked_transfer))
+    else:
+        recv_bytes = max_receives * transfer
+    landing = recv_bytes if has_prev else 0
+    outgoing = ((depth + 1) * transfer) if has_next else 0
+    zero = (zero_residual_rows * hidden * dtype.itemsize) if has_prev else 0
     return landing + outgoing + zero
 
 
@@ -231,6 +298,8 @@ class PPBufferedHandoff:
         aux_hidden: int | None = None,
         max_rows: int,
         depth: int = 2,
+        max_receives: int = _MAX_RECEIVES,
+        live_receives: int | None = None,
         rows_of: Callable[[Any], int] | None = None,
         transport: Transport | None = None,
     ) -> None:
@@ -240,9 +309,27 @@ class PPBufferedHandoff:
             raise ValueError(
                 f"the buffered hand-off needs a depth of at least 1, got {depth}"
             )
+        if not 1 <= max_receives <= _MAX_RECEIVES:
+            raise ValueError(
+                f"the buffered hand-off needs max_receives in [1, {_MAX_RECEIVES}], "
+                f"got {max_receives}"
+            )
         self.rank = int(rank)
         self.size = int(size)
         self.last = self.size - 1
+        self.max_receives = int(max_receives)
+        if live_receives is None:
+            self._explicit_live_receives: int | None = None
+            self.live_receives = self.max_receives
+        else:
+            resolved_live = int(live_receives)
+            if not 1 <= resolved_live <= self.max_receives:
+                raise ValueError(
+                    f"the buffered hand-off needs live_receives in "
+                    f"[1, {self.max_receives}], got {resolved_live}"
+                )
+            self._explicit_live_receives = resolved_live
+            self.live_receives = resolved_live
         # The global ranks of this device's column, by stage.
         self.pp_ranks = tuple(int(r) for r in pp_ranks)
         self.global_rank = self.pp_ranks[self.rank]
@@ -287,7 +374,14 @@ class PPBufferedHandoff:
         self._post_count = 0
         self._post_total_s = 0.0
         self._post_max_s = 0.0
+        self._post_alloc_max_s = 0.0
+        self._post_recv_max_s = 0.0
+        self._post_max_send_phase = "idle"
+        self._post_live_max = 0
+        self._post_slow_min_free_bytes: int | None = None
         self._thread_posts = 0
+        # Diagnostic phase of the send helper thread ("idle" | "materialize" | "send").
+        self._send_phase = "idle"
         self._ones: dict[torch.dtype, torch.Tensor] = {}
         # Sends queued for the helper thread, the one in progress first.
         self._cv = threading.Condition()
@@ -335,11 +429,11 @@ class PPBufferedHandoff:
 
     def _wait_for_receive_flags(self) -> None:
         """Waits until posting one more transfer keeps at most
-        _MAX_RECEIVES receive calls outstanding (one per transfer: its
+        ``self.live_receives`` receive calls outstanding (one per transfer: its
         tensors are posted together). Runs on the posting thread; the
         scheduler thread appends a fence after each forward that received,
         and has launched every earlier forward before it queues a post."""
-        while self._landing and len(self._landing) + 1 > _MAX_RECEIVES:
+        while self._landing and len(self._landing) + 1 > self.live_receives:
             _, fence = self._landing.popleft()
             with torch.profiler.record_function("pp_buffered_wait_receive_flags"):
                 fence.synchronize()
@@ -396,19 +490,47 @@ class PPBufferedHandoff:
         the posting thread (for the post-time log)."""
         self._check_rows(transfer, rows)
         started = time.perf_counter()
+        send_phase = self._send_phase
         received = [
             self._transport.landing_buffer(
                 self._wire_shape(rows, width), dtype, self.device
             )
             for width, dtype in zip(self.widths, self.dtypes)
         ]
+        alloc_done = time.perf_counter()
         # The work does not wait for the data; the forward that reads the
         # tensors runs after they land.
         self._transport.recv_list(received, src=self.prev, tag=self._tag(transfer))
-        self._note_post(time.perf_counter() - started, threaded=threaded)
+        ended = time.perf_counter()
+        recv_s = ended - alloc_done
+        free_after_bytes: int | None = None
+        if recv_s >= _SLOW_RECV_LOG_THRESHOLD_S and self.device.type != "cpu":
+            try:
+                free_after_bytes, _ = _device_memory_info(self.device)
+            except Exception:
+                free_after_bytes = None
+        self._note_post(
+            ended - started,
+            threaded=threaded,
+            alloc_s=alloc_done - started,
+            recv_s=recv_s,
+            send_phase=send_phase,
+            live_count=len(self._landing) + 1,
+            free_after_bytes=free_after_bytes,
+        )
         return tuple(received)
 
-    def _note_post(self, seconds: float, *, threaded: bool = False) -> None:
+    def _note_post(
+        self,
+        seconds: float,
+        *,
+        threaded: bool = False,
+        alloc_s: float = 0.0,
+        recv_s: float = 0.0,
+        send_phase: str = "idle",
+        live_count: int = 0,
+        free_after_bytes: int | None = None,
+    ) -> None:
         """Track how long posting a receive takes (the allocation and a store
         round trip), on the scheduler thread or, when ``threaded``, on the
         posting thread. Every _POST_LOG_EVERY posts, log the mean and max of
@@ -417,20 +539,50 @@ class PPBufferedHandoff:
         self._post_count += 1
         self._thread_posts += int(threaded)
         self._post_total_s += seconds
-        self._post_max_s = max(self._post_max_s, seconds)
+        if seconds >= self._post_max_s:
+            self._post_max_s = seconds
+            self._post_max_send_phase = send_phase
+        self._post_alloc_max_s = max(self._post_alloc_max_s, alloc_s)
+        self._post_recv_max_s = max(self._post_recv_max_s, recv_s)
+        self._post_live_max = max(self._post_live_max, live_count)
+        if free_after_bytes is not None:
+            if self._post_slow_min_free_bytes is None:
+                self._post_slow_min_free_bytes = free_after_bytes
+            else:
+                self._post_slow_min_free_bytes = min(
+                    self._post_slow_min_free_bytes, free_after_bytes
+                )
         if self._post_count % _POST_LOG_EVERY == 0:
+            slow_free_suffix = (
+                f", slow_min_free={self._post_slow_min_free_bytes / (1 << 30):.2f} GiB"
+                if self._post_slow_min_free_bytes is not None
+                else ""
+            )
             logger.info(
                 "buffered hand-off stage %d: %d receives posted; the last %d took "
-                "%.3f ms mean, %.3f ms max, %d of them on the posting thread",
+                "%.3f ms mean, %.3f ms max, %d of them on the posting thread "
+                "(alloc max %.3f ms, recv max %.3f ms, max_send_phase=%s, "
+                "live_max=%d/%d%s)",
                 self.rank,
                 self._post_count,
                 _POST_LOG_EVERY,
                 1000 * self._post_total_s / _POST_LOG_EVERY,
                 1000 * self._post_max_s,
                 self._thread_posts,
+                1000 * self._post_alloc_max_s,
+                1000 * self._post_recv_max_s,
+                self._post_max_send_phase,
+                self._post_live_max,
+                self.live_receives,
+                slow_free_suffix,
             )
             self._post_total_s = 0.0
             self._post_max_s = 0.0
+            self._post_alloc_max_s = 0.0
+            self._post_recv_max_s = 0.0
+            self._post_max_send_phase = "idle"
+            self._post_live_max = 0
+            self._post_slow_min_free_bytes = None
             self._thread_posts = 0
 
     def _note_wait(self, seconds: float) -> None:
@@ -493,9 +645,9 @@ class PPBufferedHandoff:
                 # without a wait.
                 while self._landing and _passed(self._landing[0][1]):
                     self._landing.popleft()
-            # With the posting thread idle and a receive flag free, the post
+            # With the posting thread idle and a receive slot free, the post
             # needs no fence wait, so it runs here, without a thread hop.
-            inline = idle and len(self._landing) + 1 <= _MAX_RECEIVES
+            inline = idle and len(self._landing) + 1 <= self.live_receives
         if inline:
             try:
                 with torch.profiler.record_function("pp_buffered_post"):
@@ -517,25 +669,37 @@ class PPBufferedHandoff:
         self._received_this_iteration = True
 
         def wait() -> dict[str, torch.Tensor]:
+            # Clear the closure's reference to ``landing`` as soon as we take
+            # ownership so callers that retain the ``wait`` callable across
+            # deferred output syncs or empty iterations do not pin the wire
+            # landing tensors in HBM.
+            nonlocal landing
+            fut = landing
+            if fut is None:
+                raise RuntimeError(
+                    f"buffered hand-off stage {self.rank}: transfer {transfer} "
+                    "was already awaited"
+                )
+            landing = None
             started = time.perf_counter()
             with torch.profiler.record_function("pp_buffered_wait_posted"):
-                error = landing.exception()
+                error = fut.exception()
             self._note_wait(time.perf_counter() - started)
             if error is not None:
                 raise RuntimeError(
                     f"buffered hand-off stage {self.rank}: posting transfer "
                     f"{transfer} failed"
                 ) from error
-            received = landing.result()
+            received = fut.result()
+            del fut
             for x in received:
                 self._transport.wait_landed(x)
-            return self.unpack(
-                tuple(
-                    self._from_wire(x, rows, width)
-                    for x, width in zip(received, self.widths)
-                ),
-                rows,
+            unpacked = tuple(
+                self._from_wire(x, rows, width)
+                for x, width in zip(received, self.widths)
             )
+            del received
+            return self.unpack(unpacked, rows)
 
         return wait
 
@@ -720,10 +884,15 @@ class PPBufferedHandoff:
     def _send(self, transfer: int, outgoing: tuple[torch.Tensor, ...]) -> None:
         """Sends one transfer once its tensors exist on the device and returns
         when the copies are done; runs on the send thread."""
-        self._transport.materialize(outgoing)
-        self._transport.send_list(
-            list(outgoing), dst=self.next, tag=self._tag(transfer)
-        ).wait()
+        self._send_phase = "materialize"
+        try:
+            self._transport.materialize(outgoing)
+            self._send_phase = "send"
+            self._transport.send_list(
+                list(outgoing), dst=self.next, tag=self._tag(transfer)
+            ).wait()
+        finally:
+            self._send_phase = "idle"
 
     def _send_loop(self) -> None:
         while True:
@@ -784,6 +953,10 @@ class PPBufferedHandoff:
             depth=self.depth,
             zero_residual_rows=zero_residual_rows,
             aux_hidden=self.aux_hidden,
+            max_receives=self.max_receives,
+            live_receives=self._explicit_live_receives,
+            has_prev=self.prev is not None,
+            has_next=self.next is not None,
         )
 
     def check_hbm(self, zero_residual_rows: int) -> int:
@@ -795,13 +968,23 @@ class PPBufferedHandoff:
         try:
             self._transport.check_free(nbytes, self.device)
         except Exception as exc:
+            num_recvs = self.max_receives if self.prev is not None else 0
+            live_recvs = self.live_receives if self.prev is not None else 0
+            num_sends = (self.depth + 1) if self.next is not None else 0
+            recv_desc = (
+                f"{live_recvs}/{num_recvs} live/reserved receives"
+                if live_recvs != num_recvs
+                else f"{num_recvs} receives"
+            )
             raise RuntimeError(
                 f"buffered hand-off stage {self.rank}: the device cannot hold the "
                 f"hand-off's worst case of {nbytes / (1 << 30):.2f} GiB "
-                f"({_MAX_RECEIVES} receives and {self.depth + 1} sends of "
+                f"({recv_desc} and {num_sends} sends of "
                 f"{self.max_rows} rows) next to the KV cache. Lower "
                 "--mem-fraction-static or --max-total-tokens, or "
-                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH."
+                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH / "
+                "SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES / "
+                "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES."
             ) from exc
         return nbytes
 
@@ -810,8 +993,13 @@ class PPBufferedHandoff:
         """Compile, for every bucket a forward hands on, the programs a
         transfer runs around the forward: the outgoing sum and its wire copy
         on a sending stage, and the copy back from the wire on a receiving
-        one. Otherwise each compiles at the first request of its bucket."""
-        for rows in row_buckets:
+        one. Otherwise each compiles at the first request of its bucket.
+
+        Buckets are walked in ascending order so the largest bucket runs last,
+        and receiving stages pre-allocate their permanent zero residuals here
+        at startup rather than lazily pinning them in the dynamic HBM heap
+        during live serving."""
+        for rows in sorted(row_buckets):
             if rows > self.max_rows:
                 continue
             programs: list[torch.Tensor] = []
@@ -828,6 +1016,7 @@ class PPBufferedHandoff:
                     )
                 programs.extend(self._to_wire(x) for x in self.merge(zeros))
             if self.rank > 0:
+                self._zero_residual(rows)
                 for width, dtype in zip(self.widths, self.dtypes):
                     wire = self._transport.landing_buffer(
                         self._wire_shape(rows, width), dtype, self.device
@@ -903,6 +1092,8 @@ def build_pp_buffered_handoff(
     aux_hidden: int | None = None,
     device: torch.device,
     depth: int,
+    max_receives: int = _MAX_RECEIVES,
+    live_receives: int | None = None,
     rows_of: Callable[[Any], int],
 ) -> PPBufferedHandoff:
     """Create the stage's buffered hand-off on the device and verify the routing."""
@@ -920,6 +1111,8 @@ def build_pp_buffered_handoff(
         device=device,
         max_rows=max_rows,
         depth=depth,
+        max_receives=max_receives,
+        live_receives=live_receives,
         rows_of=rows_of,
     )
     ok = handoff.probe()
@@ -933,12 +1126,14 @@ def build_pp_buffered_handoff(
         )
     logger.info(
         "buffered hand-off stage %d/%d: point-to-point hand-off from %s to %s, "
-        "depth %d, carries widths %s in %s, up to %d rows",
+        "depth %d, live_receives %d/%d, carries widths %s in %s, up to %d rows",
         rank,
         size,
         handoff.prev,
         handoff.next,
         depth,
+        handoff.live_receives,
+        handoff.max_receives,
         handoff.widths,
         handoff.dtypes,
         max_rows,

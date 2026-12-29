@@ -254,6 +254,18 @@ zero launches.
   `--pp-async-batch-depth 1` unless set; any depth of at least 1 is accepted.
 - `SGLANG_TPU_PP_BUFFERED_SEND_DEPTH` (default `2`) caps the forwards a stage
   queues for sending before it blocks.
+- `SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES` (default `7`, bounded by 8 hardware
+  receive flags minus 1 spare) sets the KV-budget receive reservation floor and
+  default receive concurrency on non-last stages.
+  `SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES` (unset by default) and
+  `SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES` (default `2`) bound
+  simultaneously live posted receives without shrinking the KV reservation floor
+  (bounding dynamic landing + unpacked HBM on the tight last stage carrying
+  `lm_head` and draft KV while keeping double-buffered overlap).
+- `SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS` (default `200`, `0` disables)
+  paces empty PP0 micro-batch slots on disaggregated prefill while an earlier
+  forward is in flight so PP0 keeps polling ZMQ and consensus stores instead of
+  spinning straight into the output-collection barrier.
 - Needs torch_tpu 0.2.0 and libtpu 0.0.50 or later; a start-up self-test checks
   the routing and the bytes and fails fast otherwise.
 - HBM: a device holds up to `8 + SGLANG_TPU_PP_BUFFERED_SEND_DEPTH` hand-off

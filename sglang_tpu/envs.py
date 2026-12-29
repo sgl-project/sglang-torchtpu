@@ -612,6 +612,29 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF = EnvBool(False)
     # Buffered hand-off: forwards a stage may queue for sending before it blocks.
     SGLANG_TPU_PP_BUFFERED_SEND_DEPTH = EnvInt(2)
+    # Buffered hand-off: max outstanding posted receives per stage (1..7,
+    # bounded by the 8 hardware receive flags minus one spare). Also sets the
+    # KV-budget receive reservation floor (SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES).
+    SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES = EnvInt(7)
+    # Buffered hand-off: optional runtime cap (1..MAX_RECEIVES) on
+    # simultaneously live posted receives per receiving stage, decoupled from
+    # SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES so dynamic HBM pressure can be bounded
+    # without shrinking the KV reservation floor. Unset: uses MAX_RECEIVES.
+    SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES = EnvInt(None)
+    # Buffered hand-off: runtime live-receive cap (1..MAX_RECEIVES) for the last
+    # PP stage, which carries lm_head / draft weights / draft KV and has no
+    # outgoing send-queue backpressure when pure chunks skip output comm.
+    # Defaults to 2 (double-buffered overlap while keeping MAX_RECEIVES as the
+    # KV reservation floor); clamped to min(2, LIVE_RECEIVES, MAX_RECEIVES) when
+    # unset.
+    SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES = EnvInt(2)
+    # Buffered hand-off on disaggregated PP prefill: milliseconds PP0 paces each
+    # empty micro-batch slot while an earlier forward is still in flight, so PP0
+    # stays responsive to new arrivals instead of spinning straight into the
+    # output-collection barrier. Wakes immediately when new requests, bootstrap
+    # completions, last-stage outputs, or transfer-release consensus arrive.
+    # 0 disables.
+    SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS = EnvInt(200)
 
     # raiden KV-offload backend
     # Seconds a raiden DMA may stay pending, from each blocking wait or, when
