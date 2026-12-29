@@ -875,6 +875,8 @@ class TestRustServerExtension(CustomTestCase):
         does not serve, on every rank, listener or not."""
         parallel = SimpleNamespace(
             nnodes=1,
+            attn_dp_enabled=False,
+            dp_size=1,
             attn_dp_size=1,
             attn_dp_rank=0,
             dp_rank=0,

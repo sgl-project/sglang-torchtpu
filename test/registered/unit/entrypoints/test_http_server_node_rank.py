@@ -29,9 +29,13 @@ class TestHttpServerNodeRank(unittest.TestCase):
         server_args = SimpleNamespace(node_rank=initial_rank)
         resolved = SimpleNamespace(node_rank=initial_rank)
         scheduler = Mock(
-            scheduler_infos=[{}], rust_listener_procs=[], reserved_metrics_socket=None
+            scheduler_infos=[{}],
+            rust_listener_procs=[],
+            rust_dp_controller=None,
+            reserved_metrics_socket=None,
         )
-        tokenizer, template, ports, watchdog = (object() for _ in range(4))
+        tokenizer, template, watchdog = (object() for _ in range(3))
+        ports = SimpleNamespace(instance_id="test-node-rank")
 
         def launch(**kwargs):
             self.assertIs(kwargs["server_args"], server_args)

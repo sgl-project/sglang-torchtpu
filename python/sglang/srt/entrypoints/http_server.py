@@ -3403,20 +3403,13 @@ def launch_server(
             # Each Rust listener runs its own startup warmup and keeps /health at
             # 503 until it succeeds, so the main process does not warm up here. A
             # failed warmup signals this process as a crashed scheduler does.
-            from sglang.srt.rust_server.server import drain_notify_name
             from sglang.srt.rust_server.shutdown import RustServerSigtermDrain
 
-            drain = None
-            # Without a local listener (the DP controller starts the schedulers),
-            # SIGTERM keeps its previous effect. Installed before the sidecar
-            # block, so SIGTERM stops the sidecar first and then reaches the drain.
-            if scheduler_init_result.rust_listener_procs:
-                drain = RustServerSigtermDrain(
-                    scheduler_init_result.scheduler_procs,
-                    scheduler_init_result.rust_listener_procs,
-                    subprocess_watchdog,
-                    drain_notify_name(port_args.instance_id),
-                )
+            drain = RustServerSigtermDrain.for_launcher(
+                scheduler_init_result, subprocess_watchdog, port_args.instance_id
+            )
+            # Install first so SIGTERM stops the sidecar before the drain.
+            if drain is not None:
                 drain.install()
             # Every listener is bound before its scheduler reports ready, so the
             # sidecar can connect at once.

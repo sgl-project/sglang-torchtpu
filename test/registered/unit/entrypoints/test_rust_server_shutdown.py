@@ -13,12 +13,18 @@ import socket
 import sys
 import threading
 import time
+from datetime import timedelta
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
+import torch.distributed as dist
 
 from sglang.srt.entrypoints import engine
 from sglang.srt.entrypoints import sidecar as sidecar_module
+from sglang.srt.environ import envs
+from sglang.srt.managers import data_parallel_controller as dp_controller
 from sglang.srt.managers.io_struct import ShutdownReq
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.runtime_context import (
@@ -35,8 +41,9 @@ from sglang.srt.rust_server.server import (
     DRAIN_FORCE_REQUESTED,
     RustServer,
     claim_sigterm_before_compiles,
+    drain_notify_name,
 )
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -458,6 +465,229 @@ def test_main_process_relays_sigterm_and_waits_for_the_drain(
     assert watchdog.stopped
     assert (listener.exitcode, worker.exitcode) == (0, 0)
     assert time.monotonic() - start >= 2
+
+
+def _replica_scheduler(case, args, ports, gpu, tp, pp, dp, writer, *ranks):
+    # Stand in for the native listener and local PP/TP broadcast, not the
+    # shutdown decision: RustServer.drain must keep DP0's actual store alive.
+    terminated = threading.Event()
+    if tp == pp == 0:
+        signal.signal(signal.SIGTERM, lambda *_: terminated.set())
+        store = dist.TCPStore(
+            "127.0.0.1",
+            0 if dp == 0 else case.port_reader.recv(),
+            world_size=2,
+            is_master=dp == 0,
+            timeout=timedelta(seconds=10),
+            wait_for_workers=False,
+        )
+        if dp == 0:
+            store.set("handoff", "ready")
+            case.port_writer.send(store.port)
+        server = RustServer(_FakeServer(), http_port=0)
+        server._broadcasts_shutdown = True
+        server.replica_drain = (dp, ports.rust_replica_drained)
+        if dp == case.busy:
+            case.stream.send("first")
+        else:
+            case.idle_pid.value = os.getpid()
+    else:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    writer.send(dict(max_total_num_tokens=64, max_req_input_len=32, page_size=1))
+    if case.crash == "worker" and (dp, pp, tp) == (1, 1, 1):
+        assert case.workers[dp, pp, tp].wait(15)
+        os.kill(os.getpid(), signal.SIGKILL)
+    if tp == pp == 0:
+        assert terminated.wait(15)
+        if dp == case.busy:
+            assert case.idle_closed.wait(5)
+            if case.crash == "listener":
+                os.kill(os.getpid(), signal.SIGKILL)
+            # Stay busy beyond the controller's exit timeout. The idle
+            # listener has closed, but its schedulers must not have exited.
+            time.sleep(1)
+            assert store.get("handoff") == b"ready"
+            assert not case.done[1 - dp].is_set()
+            case.stream.send("last")
+        server.server.complete = True
+        _notify(drain_notify_name(ports.instance_id, dp))
+        requests = server.drain(8)
+        if dp != case.busy:
+            case.idle_closed.set()
+        deadline = time.monotonic() + 5
+        while not requests and time.monotonic() < deadline:
+            time.sleep(0.01)
+            requests = server.drain(8)
+        assert [type(req) for req in requests] == [ShutdownReq]
+        case.done[dp].set()
+    else:
+        assert case.done[dp].wait(15)
+        # A non-listener must survive SIGTERM until its own group stops.
+        case.workers[dp, pp, tp].set()
+
+
+def _replica_launcher(stream, crash, busy, direct):
+    mp.set_start_method("fork", force=True)
+    rust_shutdown._SCHEDULER_EXIT_TIMEOUT_SECS = 0.2
+    rust_shutdown._POLL_SECS = 0.05
+    args = ServerArgs(
+        model_path="dummy",
+        dp_size=2,
+        tp_size=2,
+        pp_size=2,
+        load_balance_method="round_robin",
+    )
+    with (
+        use_context(create_context(args, role="test")),
+        envs.SGLANG_RUST_SERVER.override(True),
+        patch.object(dp_controller, "bind_port"),
+        patch.object(dp_controller, "get_zmq_socket"),
+        patch.object(PortArgs, "init_new", side_effect=lambda _: MagicMock()),
+    ):
+        workers = {
+            (dp, pp, tp): mp.Event()
+            for dp in range(2)
+            for pp in range(2)
+            for tp in range(2)
+            if pp or tp
+        }
+        ports = MagicMock(instance_id=_name())
+        port_reader, port_writer = mp.Pipe(duplex=False)
+        case = SimpleNamespace(
+            stream=stream,
+            crash=crash,
+            busy=busy,
+            workers=workers,
+            done=[mp.Event(), mp.Event()],
+            idle_closed=mp.Event(),
+            idle_pid=mp.RawValue("i"),
+            port_reader=port_reader,
+            port_writer=port_writer,
+        )
+        fail_reap = mp.Event()
+
+        def unreaped(self):
+            assert fail_reap.wait(15)
+            raise RuntimeError("scheduler not reaped")
+
+        with contextlib.ExitStack() as stack:
+            if crash == "reap":
+                # Only the forked controller inherits this wait failure.
+                stack.enter_context(
+                    patch.object(rust_shutdown.RustServerSigtermDrain, "wait", unreaped)
+                )
+            result, _ = engine.Engine._launch_scheduler_processes(
+                args, ports, partial(_replica_scheduler, case)
+            )
+        result.wait_for_ready()
+        controller = result.rust_dp_controller
+        assert controller is not None
+        drain = rust_shutdown.RustServerSigtermDrain.for_launcher(
+            result, None, ports.instance_id
+        )
+        drain.install()
+        reported = []
+        signal.signal(signal.SIGQUIT, lambda *_: reported.append(True))
+        if crash == "worker":
+            workers[1, 1, 1].set()  # Simulate OOM before launcher SIGTERM.
+        elif direct:
+            assert case.idle_pid.value > 0
+            os.kill(case.idle_pid.value, signal.SIGTERM)
+        else:
+            os.kill(os.getpid(), signal.SIGTERM)
+        if crash == "reap":
+            fail_reap.set()
+        if crash:
+            with pytest.raises(ChildProcessError, match="controller"):
+                drain.wait()
+            assert reported and controller.exitcode != 0
+        else:
+            drain.wait()
+            assert not reported and controller.exitcode == 0
+            assert all(worker.is_set() for worker in workers.values())
+
+
+@pytest.mark.parametrize(
+    "crash, busy, direct",
+    [
+        (None, 1, False),
+        (None, 0, False),
+        (None, 1, True),
+        ("worker", 1, False),
+        ("listener", 1, False),
+        ("reap", 1, False),
+    ],
+)
+def test_controller_drains_idle_and_streaming_replicas(crash, busy, direct):
+    ctx = mp.get_context("fork")
+    reader, writer = ctx.Pipe(duplex=False)
+    launcher = ctx.Process(target=_replica_launcher, args=(writer, crash, busy, direct))
+    launcher.start()
+    writer.close()
+    try:
+        assert reader.poll(30)
+        assert reader.recv() == "first"
+        if not crash:
+            assert reader.poll(10)
+            assert reader.recv() == "last"
+        launcher.join(10)
+        assert launcher.exitcode == 0
+    finally:
+        if launcher.is_alive():
+            launcher.kill()
+            launcher.join()
+        reader.close()
+
+
+@pytest.mark.parametrize("notify_first", [False, True])
+@pytest.mark.parametrize("exitcode", [-signal.SIGKILL, 1])
+def test_replica_timeout_counts_early_vote_and_wedged_peer_notification(
+    monkeypatch, exitcode, notify_first
+):
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0)
+    names = [_name(), _name()]
+    procs = [
+        MagicMock(pid=os.getpid() + 1, exitcode=None),
+        MagicMock(pid=os.getpid(), exitcode=None),
+    ]
+    votes = mp.RawArray("b", 2)
+    drain = rust_shutdown.RustServerSigtermDrain(
+        procs,
+        procs,
+        None,
+        None,
+        replica_listeners={names[i]: (i, procs[i]) for i in (1, 0)},
+        replica_drained=votes,
+    )
+    # Our PID belongs to DP1: a datagram to DP0 must not initiate shutdown.
+    monkeypatch.setattr(rust_shutdown.os, "kill", MagicMock())
+    _notify(names[0])
+    drain._poll_notify()
+    assert not drain._sigterm_received and len(drain._pending) == 2
+    # Only DP1's native thread can still make progress. Its sole datagram
+    # must count even if it precedes DP0's vote and the controller's SIGTERM.
+    if notify_first:
+        _notify(names[1])
+    else:
+        votes[0] = 1
+    drain._poll_notify()
+    assert drain._sigterm_received and len(drain._pending) == 1
+    if notify_first:
+        votes[0] = 1
+    else:
+        _notify(names[1])
+    for proc, status in zip(procs, (0, exitcode)):
+        proc.is_alive.side_effect = [True, False]
+        proc.kill.side_effect = partial(setattr, proc, "exitcode", status)
+    if exitcode == 1:
+        # A genuine crash racing the timeout must not look like our kill.
+        with pytest.raises(ChildProcessError, match="exited with 1"):
+            drain.wait()
+    else:
+        drain.wait()
+    assert not drain._pending
+    for proc in procs:
+        proc.kill.assert_called_once()
 
 
 def _follower_listener_child(ready, done):

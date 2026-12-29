@@ -40,23 +40,30 @@ exit bound. A crashed scheduler exits non-zero after sending SIGQUIT to this
 process, whose handler kills the process tree; with a
 ``--custom-sigquit-handler`` that does not, the same bound applies with the
 watchdog left armed, so the other schedulers are killed once it expires and
-the launcher returns. Without a local
-listener-hosting scheduler (elastic EP joiners and plain data parallelism,
-whose schedulers the DP controller starts) the main process keeps its previous
+the launcher returns.
+
+For independent replicas the launcher relays to the DP controller, which
+owns the schedulers. Each replica's rank 0 drains separately, but holds its
+ShutdownReq until every listener has drained: an idle replica can own the
+shared store. The controller bounds teardown after the last native listener
+closes, even if a scheduler is wedged. Elastic EP joiners keep their previous
 SIGTERM behavior.
 """
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import multiprocessing.connection
 import os
 import signal
 import socket
+import struct
 import time
 from typing import Any, List, Optional
 
 from sglang.srt.managers.tokenizer_manager import _SCHEDULER_EXIT_TIMEOUT_SECS
+from sglang.srt.rust_server.server import drain_notify_name
 
 logger = logging.getLogger(__name__)
 
@@ -77,16 +84,46 @@ class RustServerSigtermDrain:
         scheduler_procs: List[Any],
         listener_procs: List[Any],
         subprocess_watchdog: Optional[Any],
-        notify_name: str,
+        notify_name: str | None,
+        *,
+        replica_listeners: dict[str, tuple[int, Any]] | None = None,
+        replica_drained: ctypes.Array | None = None,
     ):
         self._scheduler_procs = scheduler_procs
         self._listener_procs = listener_procs
         self._subprocess_watchdog = subprocess_watchdog
         self._sigterm_received = False
-        self._drain_ended = False
-        self._notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self._notify.bind("\0" + notify_name)
-        self._notify.setblocking(False)
+        # A direct launch has one gang notification. A controller has one
+        # notification per replica. Its parent just waits for the controller.
+        self._independent = replica_listeners is not None
+        self._replica_drained = replica_drained
+        self._relay_only = notify_name is None and not self._independent
+        self._pending = {}
+        names = {notify_name: (None, None)} if notify_name else replica_listeners or {}
+        for name, entry in names.items():
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            if self._independent:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            sock.bind("\0" + name)
+            sock.setblocking(False)
+            self._pending[sock] = entry
+
+    @classmethod
+    def for_launcher(
+        cls, result, watchdog, instance_id: str
+    ) -> RustServerSigtermDrain | None:
+        if result.rust_dp_controller is not None:
+            # The controller owns both the schedulers and their exit bound.
+            controller = result.rust_dp_controller
+            return cls([controller], [controller], watchdog, None)
+        if result.rust_listener_procs:
+            return cls(
+                result.scheduler_procs,
+                result.rust_listener_procs,
+                watchdog,
+                drain_notify_name(instance_id),
+            )
+        return None
 
     def install(self) -> None:
         signal.signal(signal.SIGTERM, self._on_sigterm)
@@ -108,15 +145,40 @@ class RustServerSigtermDrain:
         if self._subprocess_watchdog is not None:
             self._subprocess_watchdog.stop()
 
+    @staticmethod
+    def _listener_notified(sock, pid: int) -> bool:
+        # Abstract sockets have no permissions. Match the kernel's Linux
+        # ucred (pid, uid, gid) to this listener before acting on a direct drain.
+        ucred = struct.Struct("iII")
+        data, ancillary, _, _ = sock.recvmsg(64, socket.CMSG_SPACE(ucred.size))
+        return data == b"drained" and any(
+            level == socket.SOL_SOCKET
+            and kind == socket.SCM_CREDENTIALS
+            and ucred.unpack(cred)[0] == pid
+            for level, kind, cred in ancillary
+        )
+
     def _poll_notify(self) -> None:
-        # The abstract socket has no permissions: any local process can send
-        # to it, so a datagram counts only once this process got SIGTERM.
-        try:
-            while self._notify.recv(64):
-                if self._sigterm_received:
-                    self._drain_ended = True
-        except BlockingIOError:
-            pass
+        for sock, (rank, listener) in list(self._pending.items()):
+            try:
+                if listener is None:
+                    sock.recv(64)
+                    if not self._sigterm_received:
+                        continue
+                elif (
+                    listener.exitcode is None
+                    and not self._replica_drained[rank]
+                    and not self._listener_notified(sock, listener.pid)
+                ):
+                    continue
+            except BlockingIOError:
+                continue
+            # A directly signalled listener can close before its scheduler
+            # votes, or even if that scheduler is wedged. Relay to its peers.
+            if not self._sigterm_received:
+                self._on_sigterm()
+            del self._pending[sock]
+            sock.close()
 
     def wait(self) -> None:
         """Block until every scheduler exited, or, once draining (or once a
@@ -129,7 +191,27 @@ class RustServerSigtermDrain:
         procs = self._scheduler_procs
         exit_deadline = None
         announced = False
-        while alive := [proc for proc in procs if proc.is_alive()]:
+        while True:
+            alive = [proc for proc in procs if proc.is_alive()]
+            if self._relay_only and not alive and procs[0].exitcode != 0:
+                # A scheduler can SIGQUIT the controller directly. The launcher
+                # has stopped its watchdog during drain, so report it here.
+                raise ChildProcessError(
+                    f"DP controller {procs[0].pid} exited with {procs[0].exitcode}"
+                )
+            if self._independent and len(alive) < len(procs):
+                # The launcher sees only the controller. Report a crash even
+                # mid-drain. Our deliberate timeout kills return below.
+                for proc in procs:
+                    if proc.exitcode not in (None, 0):
+                        raise ChildProcessError(
+                            f"Scheduler {proc.pid} exited with {proc.exitcode}"
+                        )
+                if not self._sigterm_received:
+                    # A replica drained locally. Ask its peers to drain too.
+                    self._on_sigterm()
+            if not alive:
+                break
             self._poll_notify()
             if self._sigterm_received and not announced:
                 announced = True
@@ -140,7 +222,11 @@ class RustServerSigtermDrain:
             if (
                 exit_deadline is None
                 and self._sigterm_received
-                and (len(alive) < len(procs) or self._drain_ended)
+                and not self._relay_only
+                and (
+                    not self._pending
+                    or (not self._independent and len(alive) < len(procs))
+                )
             ):
                 exit_deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
             elif (
@@ -192,9 +278,15 @@ class RustServerSigtermDrain:
                     )
                     logger.error(message)
                     raise RuntimeError(message)
+                if self._independent:
+                    for proc in alive:
+                        if proc.exitcode not in (0, -signal.SIGKILL):
+                            raise ChildProcessError(
+                                f"Scheduler {proc.pid} exited with {proc.exitcode}"
+                            )
                 return
             multiprocessing.connection.wait(
-                [proc.sentinel for proc in alive] + [self._notify],
+                [proc.sentinel for proc in alive] + list(self._pending),
                 timeout=_POLL_SECS,
             )
         log = logger.info if self._sigterm_received else logger.error

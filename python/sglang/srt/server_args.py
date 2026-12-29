@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ctypes
 import dataclasses
 import functools
 import importlib
@@ -999,6 +1000,9 @@ class PortArgs:
     # Stable token shared by all processes in one server instance, used to
     # derive the /dev/shm path for load snapshots.
     instance_id: str = ""
+
+    # One shared byte per independent Rust listener, passed at process spawn.
+    rust_replica_drained: ctypes.Array | None = None
 
     @staticmethod
     def init_new(

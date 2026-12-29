@@ -280,6 +280,17 @@ def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
             cfg.disaggregation_bootstrap_port,
         )
         return
+    # Only the embedded registry needs per-listener registrations. Plain
+    # DP replicas all register their rows with the base listener.
+    if cfg.dp_size > 1 and not attn_dp_enabled_of(cfg):
+        raise ValueError(
+            f"SGLANG_RUST_SERVER prefill does not support --dp-size {cfg.dp_size} "
+            "replicas: every replica registers its KV bootstrap rows with the "
+            "--port listener, so the other replicas' listeners advertise "
+            "registries that never become ready. Launch one prefill server per "
+            "replica, or unset SGLANG_RUST_SERVER."
+        )
+
     default_port = next(
         f.default
         for f in record_fields(type(server_args))
