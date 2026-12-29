@@ -20,6 +20,16 @@ Both TPU platform entry points live in this distribution, so a TPU host needs
 it installed for either mode. Entry points are read from the install metadata:
 after pulling a change to them, re-run both commands above.
 
+## Cross-slice BF16 weight updates
+
+For the `tpu_delta.*` handlers, install the same approved wheel as the trainer on each
+worker. From the repository root, run
+`python -m pip install /path/to/tpu_weight_sync-0.2.0a3-py3-none-any.whl -e '.[tpu-delta]'`.
+The independent `tpu_sync.*` handlers work without this extra.
+
+Use the matching trainer adapter and a trusted network. If a model load or postprocessing
+fails after installation starts, replace the quarantined worker and send a full snapshot.
+
 ## Two platform identities, one code base
 
 | Mode | Select with | Platform class | `is_out_of_tree()` | Status |
