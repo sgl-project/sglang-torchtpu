@@ -672,6 +672,10 @@ class TpuEnvs:
     SGLANG_TPU_FOUR_STAGE_LOGIT_ROWS = EnvBool(False)
     # Preserve FP32 expert scales and apply GMM partial scales in FP32.
     SGLANG_TPU_FP8_MOE_FP32_SCALES = EnvBool(False)
+    # --quantization fp8 on a BF16 checkpoint with --tpu-fp8-runtime channelwise:
+    # quantize routed experts to FP4 E2M1 (f32 scale per expert, 256-wide K block
+    # and output channel; W4A8 on gmm_v2) instead of FP8 (rl/online_fp4_moe.py).
+    SGLANG_TPU_ONLINE_FP4_EXPERTS = EnvBool(False)
     # Store INT4 MoE group scales as f32 instead of bf16 (66 MB per layer per
     # device on Kimi-K2.6). vmem-fp8 always uses f32.
     SGLANG_TPU_INT4_MOE_FP32_SCALES = EnvBool(False)
