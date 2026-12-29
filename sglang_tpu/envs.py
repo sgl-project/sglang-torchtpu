@@ -644,6 +644,37 @@ class TpuEnvs:
     # waiting_queue prefixes) that PD prefill bootstrap-queue lookahead may
     # reclaim (0.0 disables live-HBM eviction for bootstrap lookahead).
     SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION = EnvFloat(0.0)
+    # Per-tick cap on cumulative host_hit tokens queued by HiCache lookahead
+    # load-back when packing multiple requests (0 disables). Always admits at
+    # least one lookahead request per tick so a single long prompt still
+    # overlaps H2D while preventing LOOKAHEAD_MAX_CHUNKS > 1 from flooding the
+    # PCIe bus with multi-hundred-k token bursts in one tick.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS = EnvInt(0)
+    # Cap concurrent in-flight HiCache load-back acks before lookahead starts
+    # another speculative load (0 = leave one BatchGateCounter slot free, or
+    # default to 1 when SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK=1).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT = EnvInt(0)
+    # Cap lookahead request packing to max(1, free_running_slots + headroom) so
+    # single-host serving does not prefetch requests dozens of ticks before a
+    # running slot opens and ping-pong evict them (0 disables).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_SLOT_HEADROOM = EnvInt(0)
+    # Trigger bounded async HiCache lookahead load-back on deferred decode ticks
+    # (when Scheduler._should_defer_prefill returns True, e.g. during
+    # prefill-decode-interval windows) whenever lockstep queue/ack/batch state
+    # changes, so waiting or arriving requests overlap H2D with decode steps.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_ON_DEFER_TICK = EnvBool(False)
+    # Deterministically defer admitting a waiting prefill request whose host
+    # KV load-back is still in flight (or start its async load-back and defer),
+    # letting single-host decode steps continue while H2D lands in TP lockstep.
+    # Off by default for safe A/B rollout.
+    SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK = EnvBool(False)
+    # Hard scheduler-iteration cap on how many steps a waiting request may be
+    # deferred for an unready HiCache load-back before falling back to normal
+    # synchronous admission (guarded by BatchGateCounter watermark wait).
+    SGLANG_TPU_HICACHE_DEFER_MAX_STEPS = EnvInt(128)
+    # Minimum active running decode batch size required to defer an unready
+    # prefill request; below this floor, admit immediately to keep decode fed.
+    SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS = EnvInt(6)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.

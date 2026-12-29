@@ -921,6 +921,7 @@ class _DraftSwaSidecar:
 class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
     """One side (Full or SWA) of the zero-fragmentation Logical-to-Physical unified allocator."""
 
+    _allow_hicache_contiguous_sort: bool = False
     free_pages = _store_attr("free_pages")
     staged_pages = _store_attr("staged_pages")
     num_staged_pages = _store_attr("num_staged_pages")
