@@ -85,26 +85,28 @@ class TestTpuOnlineFp8Linear(CustomTestCase):
         )
 
     def test_layer_keeps_post_load_layout_and_row_scales(self):
-        weight = torch.tensor([[1.0, -2.0, 0.5, 0.0], [0.0, 0.0, 0.0, 0.0]])
+        # _scaled_mm needs K, N % 16 == 0: rows 2..15 and columns 4..31 are zero.
+        weight = torch.zeros(16, 32)
+        weight[0, :4] = torch.tensor([1.0, -2.0, 0.5, 0.0])
 
         layer = _quantize_on_tpu(weight)
 
         self.assertEqual(layer.weight.dtype, _FP8)
-        self.assertEqual(tuple(layer.weight.shape), (4, 2))
+        self.assertEqual(tuple(layer.weight.shape), (32, 16))
         # apply_tpu_fp8_linear reads a contiguous [K, N] base tensor, not a
         # transposed view of the [N, K] weight.
         self.assertTrue(layer.weight.is_contiguous())
         self.assertIsNone(layer.weight.data._base)
         self.assertTrue(layer.weight_scale.is_contiguous())
-        self.assertEqual(tuple(layer.weight_scale.shape), (2, 1))
+        self.assertEqual(tuple(layer.weight_scale.shape), (16, 1))
         self.assertIsNone(layer.input_scale)
         fp8_max = torch.finfo(_FP8).max
-        expected_scales = torch.tensor([[2.0 / fp8_max], [1e-12]])
+        expected_scales = torch.tensor([[2.0 / fp8_max]] + [[1e-12]] * 15)
         self.assertTrue(torch.equal(layer.weight_scale, expected_scales))
         # An all-zero row keeps the finite floor scale and quantizes to zeros.
-        self.assertEqual(layer.weight[:, 1].float().tolist(), [0.0] * 4)
+        self.assertEqual(layer.weight[:, 1].float().tolist(), [0.0] * 32)
         self.assertEqual(
-            layer.weight[:, 0].float().tolist(), [224.0, -448.0, 112.0, 0.0]
+            layer.weight[:4, 0].float().tolist(), [224.0, -448.0, 112.0, 0.0]
         )
 
     def test_channelwise_round_trip_is_within_fp8_precision(self):
@@ -118,6 +120,33 @@ class TestTpuOnlineFp8Linear(CustomTestCase):
         dequant = layer.weight.t().float() * layer.weight_scale
         relative_error = (dequant - weight).abs().max() / weight.abs().max()
         self.assertLess(relative_error.item(), 0.07)
+
+    def test_unaligned_projections_stay_in_checkpoint_dtype(self):
+        # A GDN in_proj_ba shard at TP8 is [N=4, K=2048]; _scaled_mm needs K, N % 16 == 0.
+        gen = torch.Generator().manual_seed(2)
+        for out_size, in_size in ((4, 2048), (32, 24)):
+            with self.subTest(n=out_size, k=in_size):
+                weight = torch.randn(out_size, in_size, generator=gen).to(
+                    torch.bfloat16
+                )
+                layer = nn.Module()
+                layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
+                param = layer.weight
+
+                prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
+
+                self.assertIs(layer.weight, param)
+                self.assertEqual(layer.weight.dtype, torch.bfloat16)
+                self.assertTrue(layer.weight.is_contiguous())
+                self.assertTrue(torch.equal(layer.weight, weight.t()))
+                self.assertIsNone(layer.weight_scale)
+                self.assertIsNone(layer.input_scale)
+
+                x = torch.randn(3, in_size, generator=gen).to(torch.bfloat16)
+                out = apply_tpu_fp8_linear(
+                    x=x, weight=layer.weight, weight_scale=layer.weight_scale
+                )
+                torch.testing.assert_close(out, x @ weight.t())
 
 
 def _serialized_per_tensor_fp8_method(

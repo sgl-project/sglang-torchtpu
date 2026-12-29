@@ -224,8 +224,19 @@ def prepare_tpu_online_fp8_linear_weights(
     Used for online fp8 (``--quantization fp8`` on a bf16 checkpoint). Uses
     per-row scales instead of one per-tensor scale over the rank's shard, so
     TP-replicated kv heads stay byte-identical across ranks (#1767).
+    Projections with ``K % 16 != 0`` or ``N % 16 != 0`` (e.g. a GDN ``in_proj_ba``
+    shard with 4 heads per rank) stay in the checkpoint dtype, as in
+    ``prepare_tpu_per_tensor_fp8_linear_weights``: torch_tpu ``_scaled_mm``
+    cannot run them.
     """
-    _set_channelwise_fp8_weight(layer, layer.weight.data, dtype)
+    weight = layer.weight.data
+    out_size, in_size = weight.shape
+    if in_size % 16 != 0 or out_size % 16 != 0:
+        copy_or_rebind_param(layer, "weight", _as_base_contiguous(weight.t()))
+        _clear_replaced_param(layer, "weight_scale")
+        _clear_replaced_param(layer, "input_scale")
+        return
+    _set_channelwise_fp8_weight(layer, weight, dtype)
 
 
 def _as_base_contiguous(tensor: torch.Tensor) -> torch.Tensor:
