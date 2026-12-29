@@ -97,7 +97,12 @@ class Memory(msgspec.Struct):
         "backends; the allowed backends and the supported PD-disaggregation and "
         "speculative-decoding configurations are validated at startup. On TPU, hybrid "
         "sliding-window models served by the Pallas RPA backends instead share "
-        "one page pool between the full-attention and sliding-window layers.",
+        "one page pool between the full-attention and sliding-window layers. "
+        "Multi-host TPU (nnodes > 1): use --tpu-compile-tracer direct. The dynamo "
+        "tracer bakes each rank's vocab-shard offset into the graph, so ranks "
+        "compile different executables whose buffer layouts can differ; kernels "
+        "that write into peer buffers (e.g. the fused-RS MoE) then corrupt "
+        "outputs silently.",
     ] = False
     enable_session_radix_cache: A[
         bool,
