@@ -543,12 +543,21 @@ class TestTpuPlatformInitialization(CustomTestCase):
 
     def test_replicas_reject_a_shared_trainer_slice_before_native_setup(self):
         self.platform._dp_replica_session = ReplicaSession(1, 2, 4, 2, device=4)
+        fake_bootstrap = SimpleNamespace(
+            spec=lambda: object(),
+            enter_slice_env=MagicMock(),
+            join=MagicMock(),
+            joined=lambda: False,
+        )
         with (
             patch.dict(
                 os.environ,
                 {"RANK": "0", "WORLD_SIZE": "4", "SGLANG_TPU_SHARED_SLICE": "4,16,h:1"},
             ),
-            patch("sglang_tpu.shared_slice.enter_slice_env") as enter_slice,
+            patch(
+                "sglang_tpu.tpu_platform.get_shared_slice_bootstrap",
+                return_value=fake_bootstrap,
+            ),
             patch("sglang_tpu.patches._prepare_tpu_env") as prepare,
         ):
             with self.assertRaisesRegex(
@@ -557,7 +566,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 self.platform.init_backend()
             self.assertEqual(os.environ["RANK"], "0")
             self.assertEqual(os.environ["WORLD_SIZE"], "4")
-        enter_slice.assert_not_called()
+        fake_bootstrap.enter_slice_env.assert_not_called()
         prepare.assert_not_called()
 
     def test_registers_every_pallas_attention_backend_choice(self):

@@ -114,7 +114,6 @@
   "torch_tpu._internal.distributed.tpu_distributed": [
     "sglang_tpu/node_normalization.py",
     "sglang_tpu/pp_stage_chips.py",
-    "sglang_tpu/shared_slice.py",
     "test/manual/tpu/test_fp8_fused_rs_kernel.py",
     "test/manual/tpu/test_fused_moe_decode_kernel.py",
     "test/manual/tpu/test_nvfp4_fused_rs_execute.py",

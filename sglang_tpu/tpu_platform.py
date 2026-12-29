@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 import torch
@@ -22,7 +23,7 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
 # By module: importing dp_replicas first runs platform discovery from its own
 # sglang import, which loads this module before dp_replicas defines its names.
-from sglang_tpu import dp_replicas, shared_slice
+from sglang_tpu import dp_replicas
 from sglang_tpu._logging import get_logger
 from sglang_tpu.tpu_dma_hicache import (
     TPU_HICACHE_IO_BACKEND,
@@ -37,6 +38,40 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = get_logger(__name__)
+
+
+def get_shared_slice_bootstrap() -> Any | None:
+    """Return the installed shared-slice bootstrap plugin, if any."""
+    eps = list(entry_points(group="sglang_tpu.shared_slice_bootstrap"))
+    if not eps:
+        return None
+    if len(eps) > 1:
+        names = [ep.name for ep in eps]
+        raise RuntimeError(
+            f"Multiple 'sglang_tpu.shared_slice_bootstrap' plugins installed: {names}"
+        )
+    return eps[0].load()()
+
+
+def _discover_weight_update_handlers() -> dict:
+    handlers: dict[str, Callable[..., Any]] = {}
+    for ep in entry_points(group="sglang_tpu.weight_update_handlers"):
+        provided = ep.load()()
+        overlap = set(handlers).intersection(provided)
+        if overlap:
+            raise RuntimeError(
+                f"Duplicate weight-update handlers from entry point {ep.name!r}: {sorted(overlap)}"
+            )
+        handlers.update(provided)
+    return handlers
+
+
+def _discover_weight_update_receiver(backend: str, *, tp_rank: int):
+    for ep in entry_points(group="sglang_tpu.weight_update_receivers"):
+        receiver = ep.load()(backend, tp_rank=tp_rank)
+        if receiver is not None:
+            return receiver
+    return None
 
 
 # Platform discovery runs before worker bootstrap configures torch_tpu.
@@ -2012,16 +2047,10 @@ class TpuSRTPlatform(SRTPlatform):
             )
 
     def get_weight_update_handlers(self) -> dict:
-        from sglang_tpu.rl.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
-
-        return WEIGHT_UPDATE_HANDLERS
+        return _discover_weight_update_handlers()
 
     def create_weight_update_receiver(self, backend: str, *, tp_rank: int):
-        from sglang_tpu import shared_slice
-
-        if backend != shared_slice.BACKEND_NAME:
-            return None
-        return shared_slice.receiver(tp_rank)
+        return _discover_weight_update_receiver(backend, tp_rank=tp_rank)
 
     def get_mamba_pool_cls(self) -> type:
         # Hybrid GDN models (Qwen3.5 / Qwen3-Next) store their recurrent state
@@ -2470,14 +2499,21 @@ class TpuSRTPlatform(SRTPlatform):
                     "TorchTPU backend initialization requires worker WORLD_SIZE. "
                     "Initialize it from the scheduler worker bootstrap."
                 )
-            shared = shared_slice.spec()
+            bootstrap = get_shared_slice_bootstrap()
+            self._shared_slice_bootstrap = bootstrap
+            shared = bootstrap.spec() if bootstrap is not None else None
+            if bootstrap is None and os.environ.get("SGLANG_TPU_SHARED_SLICE"):
+                raise RuntimeError(
+                    "SGLANG_TPU_SHARED_SLICE is set, but no "
+                    "'sglang_tpu.shared_slice_bootstrap' plugin is installed."
+                )
             if shared is not None:
                 if session is not None:
                     raise ValueError(
                         "TPU engine DP cannot share a slice with a trainer"
                     )
                 # libtpu builds the whole slice, trainer included, from these
-                job = shared_slice.enter_slice_env(shared)
+                job = bootstrap.enter_slice_env(shared)
                 world_size = os.environ["WORLD_SIZE"]
 
             # Keep c10d_functional collectives inside the compiled graph. torch_tpu
@@ -2547,7 +2583,7 @@ class TpuSRTPlatform(SRTPlatform):
 
                 register_fp8_linear_small_m_op()
             if shared is not None:
-                shared_slice.join(shared, job)
+                bootstrap.join(shared, job)
             # Set before registering: importing the model registry imports model_runner,
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
@@ -2653,11 +2689,10 @@ class TpuSRTPlatform(SRTPlatform):
         return float(total - free)
 
     def get_device(self, device_id: int = 0) -> torch.device:
-        from sglang_tpu import shared_slice
-
         # a worker on a shared slice sees only its own device, at index 0; joining
         # started PJRT, so torch_tpu checks the index against that one device
-        if shared_slice.joined():
+        bootstrap = getattr(self, "_shared_slice_bootstrap", None)
+        if bootstrap is not None and bootstrap.joined():
             return torch.device("tpu", 0)
         return torch.device("tpu", device_id)
 
