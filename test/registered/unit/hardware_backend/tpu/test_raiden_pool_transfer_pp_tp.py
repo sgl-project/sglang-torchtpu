@@ -1982,7 +1982,9 @@ def test_dcp_raw_ring_page_and_platform_validation():
         tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True),
         srt_envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.override(True),
     ):
-        _validate_decode_context_parallel(cfg("decode"))
+        # The TPU resolution turns the deprecated 'raiden' into tpu-sync.
+        for transfer in ("tpu-sync", "raiden"):
+            _validate_decode_context_parallel(cfg("decode", transfer=transfer))
         with pytest.raises(ValueError, match="requires --disaggregation-mode decode"):
             _validate_decode_context_parallel(cfg("prefill"))
 
