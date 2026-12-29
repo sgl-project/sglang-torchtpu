@@ -22,7 +22,7 @@ from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import _ring
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import swa_prefetch_slots
 
-register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=2, suite="stage-a-test-tpu-cpu")
 
 _LAYERS = 62
 # Muse Spark at tp8: per-device heads and expert-TP intermediate slice.

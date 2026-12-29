@@ -13,7 +13,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import shared_compile_cost, spmd_compiler
 from sglang_tpu.compilation.spmd_compiler import SPMDCompiler
 
-register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-cpu")
 
 
 def _compiler(size, estimate):

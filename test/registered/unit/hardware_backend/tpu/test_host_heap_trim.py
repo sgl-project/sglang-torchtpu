@@ -21,7 +21,7 @@ from sglang_tpu import page_cache
 from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-register_tpu_ci(est_time=2, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=2, suite="stage-a-test-tpu-cpu")
 
 
 class _Scheduler:

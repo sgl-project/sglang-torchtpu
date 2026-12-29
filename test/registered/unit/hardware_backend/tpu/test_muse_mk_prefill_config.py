@@ -15,7 +15,7 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.spep.program import (
     _stacked_group_sizes,
 )
 
-register_tpu_ci(est_time=2, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=2, suite="stage-a-test-tpu-cpu")
 
 _LAYERS = 62
 _GEOMETRY = SimpleNamespace(

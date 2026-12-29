@@ -11,7 +11,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import (
     resolve_moe_mode,
 )
 
-register_tpu_ci(est_time=1, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=1, suite="stage-a-test-tpu-cpu")
 
 
 class TestMuseMoeMode(CustomTestCase):

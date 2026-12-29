@@ -6,7 +6,7 @@ from unittest.mock import patch
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-cpu")
 
 _T, _PAGE, _BLOCK = 4096, 256, 1024
 

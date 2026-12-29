@@ -75,6 +75,7 @@ Moving chips between them is a node-pool change by hand.
 
 ```
 pull_request ─▶ decide ─▶ build ─┬─▶ unit (1/2, 2/2) (stage-a-test-tpu-unit) ─┐
+                                 ├─▶ unit-cpu        (stage-a-test-tpu-cpu)  ─┤
                                  └─▶ e2e             (stage-b-test-tpu-4-v7) ─┴─▶ pr-test-tpu-finish
 ```
 
@@ -90,12 +91,15 @@ pull_request ─▶ decide ─▶ build ─┬─▶ unit (1/2, 2/2) (stage-a-te
    (`_tpu-build.yml`), tagged `YYYYMMDD-<actor>-<sha12>-<run_id>.<attempt>` in
    `us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci/sglang-tpu`. The base
    image is rebuilt only when `pyproject_tpu.toml` or the base Dockerfile changes.
-4. **`unit` and `e2e` run in parallel**, each as one JobSet in `tpu-prgate-1h` (the
-   shared 2x2x1 pool), with `SGLANG_PLATFORM=tpu_oot`:
+4. **`unit`, `unit-cpu`, and `e2e` run in parallel**, with `unit` and `e2e` as JobSets in
+   `tpu-prgate-1h` (the shared 2x2x1 pool) and `SGLANG_PLATFORM=tpu_oot`:
    - `unit` shards every file registered to `stage-a-test-tpu-unit` across two parallel
      slices (`--auto-partition-size 2`, balanced across serial and 4-way `chips=1` phases).
      Files registered with `chips=1` run four at a time, one per chip; the rest run one
      after another.
+   - `unit-cpu` runs `stage-a-test-tpu-cpu` on a GitHub-hosted runner, in the same image
+     with `JAX_PLATFORMS=cpu`: checks that need the TPU stack but no chip (tile and VMEM
+     math, lowering for an abstract TPU, Pallas interpret mode).
    - `e2e` runs every file registered to `stage-b-test-tpu-4-v7`, with the shared model
      weights mounted.
    - A PR run stops at its first failing file.
@@ -240,7 +244,7 @@ written; `gcloud storage rm -r` of that prefix resets it sooner.
 
 | To add | Do |
 |---|---|
-| A PR-gate test | `register_tpu_ci(est_time=..., suite="stage-a-test-tpu-unit")` (or `stage-b-test-tpu-4-v7`). Nothing else. |
+| A PR-gate test | `register_tpu_ci(est_time=..., suite="stage-a-test-tpu-unit")` (or `stage-b-test-tpu-4-v7`; `stage-a-test-tpu-cpu` for a file that never touches a chip). Nothing else. |
 | A single-host nightly test | `register_tpu_ci(..., suite="nightly-tpu-4-v7", nightly=True)`. Discovery adds the job. |
 | A multi-host nightly test | Register to `nightly-tpu-multihost` and add a `MULTIHOST_LAUNCH` dict plus its recipe. Discovery adds the job. |
 | A perf suite | Register it, add the suite to `run_suite.py`, and add the entry to both lists in `perf-test-tpu.yml` (the `model` choice and the default list), plus the `model` dispatch option. |

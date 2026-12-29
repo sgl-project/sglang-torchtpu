@@ -51,8 +51,7 @@ from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_tpu_ci(
     est_time=30,
-    suite="stage-a-test-tpu-unit",
-    chips=1,
+    suite="stage-a-test-tpu-cpu",
 )
 
 

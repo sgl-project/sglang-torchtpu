@@ -143,6 +143,7 @@ PER_COMMIT_SUITES = {
     ],
     HWBackend.TPU: [
         "stage-a-test-tpu-unit",
+        "stage-a-test-tpu-cpu",
         "stage-b-test-tpu-4-v7",
     ],
     HWBackend.XPU: [

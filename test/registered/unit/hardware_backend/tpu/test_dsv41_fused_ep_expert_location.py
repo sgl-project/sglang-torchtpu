@@ -42,11 +42,10 @@ except ImportError:  # minimal env without SGLang's runtime dependencies
         return None
 
 
-# The TPU unit lane has jax and ml_dtypes; the CPU lane does not.
+# The TPU image has jax and ml_dtypes; the upstream CPU lane does not.
 register_tpu_ci(
-    est_time=30,
-    suite="stage-a-test-tpu-unit",
-    chips=1,
+    est_time=80,
+    suite="stage-a-test-tpu-cpu",
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "dpa"],
 )
 
