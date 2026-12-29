@@ -137,6 +137,9 @@ class TpuMambaPool(MambaPool):
     allocation is handled separately by ``MambaSlotAllocator``.
     """
 
+    # True when the state lives in the KV pool's pages (unified_dsa_kda_pool).
+    unified = False
+
     def __init__(
         self,
         *,
