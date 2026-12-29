@@ -1192,6 +1192,16 @@ class TpuEnvs:
     # ordering. False (default) preserves upstream order.
     SGLANG_TPU_DECODE_STAGGER_PREALLOC = EnvBool(False)
 
+    # Defer Decode's _preallocate_new_requests() until right after run_batch()
+    # on single-stage overlap disaggregated Decode via core's native
+    # process_decode_queue(defer_prealloc=True) seam. Keeps move_transferred
+    # ahead of batch formation while overlapping move_preallocated (handshake
+    # drain, Gloo all_reduce, radix match/evict, pre_alloc, offer_host_prefix)
+    # with the launched TPU forward instead of stalling TPU launch. Mutually
+    # exclusive with SGLANG_TPU_DECODE_STAGGER_PREALLOC. False (default)
+    # preserves baseline order.
+    SGLANG_TPU_DECODE_DEFER_PREALLOC = EnvBool(False)
+
     # Cap private HBM KV tokens reserved by in-flight transfers on Decode as a
     # fraction of scheduler.max_total_num_tokens (e.g. 0.50 = 50% HBM) so cold
     # or evicted-session bursts cannot wipe out Decode's warm HBM radix cache.
