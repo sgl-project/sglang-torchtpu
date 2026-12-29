@@ -40,6 +40,16 @@ def get_compiled_ops() -> tuple[RegisteredCompiledOp, ...]:
     return tuple(_compiled_ops.values())
 
 
+@functools.lru_cache(maxsize=4096)
+def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
+    """Row-major strides of ``shape``, size-1 and size-0 dims counted as 1."""
+    strides, step = [], 1
+    for size in reversed(shape):
+        strides.append(step)
+        step *= max(size, 1)
+    return tuple(reversed(strides))
+
+
 def _canonical_tensor(value):
     if not isinstance(value, torch.Tensor):
         return value
@@ -54,6 +64,21 @@ def _canonical_tensor(value):
     return value.clone(memory_format=torch.contiguous_format)
 
 
+def _canonical_tensor_cached(value):
+    """``_canonical_tensor`` with the expected strides cached per shape
+    (SGLANG_OPT_COMPILED_OP_STRIDE_CACHE): it runs on every leaf of every
+    compiled-op call, on the serving host's critical path."""
+    if not isinstance(value, torch.Tensor):
+        return value
+    try:
+        expected = _contiguous_strides(tuple(value.shape))
+    except TypeError:  # symbolic sizes do not hash: take the uncached rule
+        return _canonical_tensor(value)
+    if value.storage_offset() == 0 and value.stride() == expected:
+        return value
+    return value.clone(memory_format=torch.contiguous_format)
+
+
 def _specialization_key(spmd_safe, *args, **kwargs):
     leaves, structure = tree_flatten((args, kwargs))
     key = tuple(
@@ -64,6 +89,19 @@ def _specialization_key(spmd_safe, *args, **kwargs):
     )
     # spmd_safe keys name shared graphs, so they must serialize to JSON.
     return key if spmd_safe else (structure, key)
+
+
+def compiled_op_fast_call():
+    """Platform seam for a serving-call fast path; ``None`` (the default) is off.
+
+    A platform plugin may replace this function (HookType.REPLACE) to return an
+    object with ``MISS``, ``call(compiled_fn, args, kwargs)`` and
+    ``learn(compiled_fn, signature, raw, canonical)``. ``call`` returns the
+    result of a direct-compiled serving call it recognises, else ``MISS``;
+    ``learn`` sees the raw and the bound, canonicalised arguments of a call that
+    took the generic path below.
+    """
+    return None
 
 
 def compiled_op(
@@ -119,10 +157,21 @@ def compiled_op(
             queue = current_warmup_queue() if _warmup_async else None
             if queue is not None and queue.verify and not spmd_safe:
                 return None
+            fast = compiled_op_fast_call() if use_direct and not _warmup_async else None
+            if fast is not None:
+                result = fast.call(compiled_fn, args, kwargs)
+                if result is not fast.MISS:
+                    return result
+                raw = (args, kwargs)
             # Positional warmups and keyword callers share a specialization.
             bound = signature.bind(*args, **kwargs)
             bound.apply_defaults()
-            args, kwargs = tree_map(_canonical_tensor, (bound.args, bound.kwargs))
+            canonical = (
+                _canonical_tensor_cached
+                if envs.SGLANG_OPT_COMPILED_OP_STRIDE_CACHE.get()
+                else _canonical_tensor
+            )
+            args, kwargs = tree_map(canonical, (bound.args, bound.kwargs))
             if compiled_fn is None:
                 use_direct = get_exec().graph.tpu_compile_tracer == "direct"
                 if use_direct:
@@ -171,6 +220,8 @@ def compiled_op(
                     device_module.set_rng_state(state)
                 return None
             result = compiled_fn(*args, **kwargs)
+            if fast is not None:
+                fast.learn(compiled_fn, signature, raw, (args, kwargs))
             return None if _warmup_async else result
 
         if warmup is not None:

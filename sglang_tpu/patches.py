@@ -989,6 +989,28 @@ def _patch_scheduler_reject_unservable_requests() -> None:
     Scheduler._add_request_to_queue = _add_request_to_queue
 
 
+def _patch_env_freeze() -> None:
+    """Serve hot EnvField reads from a validated memo after warmup, under
+    SGLANG_TPU_DSV41_FREEZE_ENV_READS.
+
+    See ``env_freeze``.
+    """
+    from sglang_tpu import env_freeze
+
+    env_freeze.install()
+
+
+def _patch_defer_decode_gc() -> None:
+    """Defer automatic CPython cyclic GC out of decode critical path after warmup,
+    under SGLANG_TPU_DEFER_DECODE_GC.
+
+    See ``defer_decode_gc``.
+    """
+    from sglang_tpu import defer_decode_gc
+
+    defer_decode_gc.install()
+
+
 def apply_tpu_patches() -> None:
     """Install process-local TorchTPU runtime patches.
 
@@ -1019,5 +1041,7 @@ def apply_tpu_patches() -> None:
 
     install_benchmark_batch_gate()
     _patch_host_heap_trim()
+    _patch_env_freeze()
+    _patch_defer_decode_gc()
     _patch_profile_auto()
     _patch_scheduler_reject_unservable_requests()

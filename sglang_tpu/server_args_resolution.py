@@ -190,6 +190,7 @@ def _declare_reconciled_batch_limits(server_args: Any) -> None:
             # attn_dp_size=N, dp_size=1 (handle_deprecated_dp_attention).
             attn_dp_size=cfg.attn_dp_size,
             attn_tp_size=attn_tp_size_of(cfg) if attn_dp_enabled_of(cfg) else 1,
+            server_args=server_args,
         )
     )
     declare_resolution(

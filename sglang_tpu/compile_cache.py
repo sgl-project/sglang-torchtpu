@@ -130,6 +130,13 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Wan megakernel: the eager forward around the kernel (whose layout the
         # op name carries).
         "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
+        # How a launch resolves its tensor inputs (the same tensors, in order).
+        "SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST",
+        # Host-side decode/extend tail fixes (same compiled graphs and bound inputs).
+        "SGLANG_TPU_DEFER_DECODE_GC",
+        "SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE",
+        "SGLANG_TPU_DSV41_HOST3_FAST",
+        "SGLANG_TPU_DSV41_EXTEND_HOST_FAST",
     }
 )
 
