@@ -42,6 +42,10 @@ def run_streamed(
         returncode = process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         kill_process_tree(process.pid)
+        process.wait()
         returncode = None
     reader.join(timeout=_READER_JOIN_TIMEOUT_S)
+    # Closing the pipe under a still-blocked reader would wait on that read.
+    if not reader.is_alive():
+        process.stdout.close()
     return returncode, "".join(lines)
