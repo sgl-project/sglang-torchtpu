@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
     PPDrainVoteKey,
     PPTransferVoteKey,
+    all_reduce_flags,
     poll_and_all_reduce_attn_cp_tp_group,
     pp_drain_vote_key,
     pp_transfer_vote_key,
@@ -474,6 +475,14 @@ class SchedulerPPMixin:
         tmbs = [None] * self.pp_loop_size
         transferred_rids: Dict[PPTransferVoteKey | PPDrainVoteKey, bool] = {}
         release_rids: Optional[Dict[PPTransferVoteKey | PPDrainVoteKey, bool]] = None
+        # Only independent Rust replicas relay a single listener's shutdown to
+        # every TP rank and stage here. Local attention DP can stop out of step.
+        replica_drain = (
+            envs.SGLANG_RUST_SERVER.get()
+            and get_parallel().dp_size > 1
+            and not get_parallel().attn_dp_enabled
+        )
+        drain_releases = False
         send_transfer_work = []
         send_release_work = []
 
@@ -509,7 +518,10 @@ class SchedulerPPMixin:
 
                 transferred_rids = self._pp_pd_get_prefill_transferred_ids()
                 self._pp_commit_comm_work(send_transfer_work)
-                tmbs[mb_id] = transferred_rids
+                # Stop opening release slots for one full turn. The last stage
+                # stops injecting verdicts first; earlier stages still relay
+                # the older ones before their matching receives stop.
+                tmbs[mb_id] = None if drain_releases else transferred_rids
 
                 control = self._pp_pd_send_control(
                     recv_reqs, [transferred_rids], before_forward=True
@@ -621,11 +633,41 @@ class SchedulerPPMixin:
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
+            if replica_drain and self.gracefully_exit and server_is_idle:
+                # All stages plan the same batches. An empty turn drains the
+                # forwards, but a release receive can still need the previous
+                # stage's *next* iteration. Empty that ring before voting.
+                if drain_releases and self._pp_prefill_can_exit(send_transfer_work):
+                    return
+                # If any rank still has work, reopen transfer consensus.
+                drain_releases = not drain_releases
+            else:
+                drain_releases = False
+
             # When the server is idle, self-check and re-init some states
             if server_is_idle:
                 self._sched_idled = True
                 if len(self.disagg_prefill_transfer_queue) == 0:
                     self.on_idle()
+
+    def _pp_prefill_can_exit(
+        self: Scheduler, send_transfer_work: List[P2PWork]
+    ) -> bool:
+        # Finish the final control sends before any peer tears down its group.
+        self._pp_commit_comm_work(self.send_req_work)
+        self._pp_commit_comm_work(send_transfer_work)
+        self._pp_commit_comm_work(self._pp_capacity_send_work)
+        for slot in range(self.pp_loop_size):
+            self._pp_pd_begin_control_step(slot)
+        # Each independent replica has its own TP x PP world. Even with no
+        # scheduled batch, a transfer or an aborted sender can still own KV.
+        return bool(
+            all_reduce_flags(
+                [int(self.is_fully_idle())],
+                self.world_group.cpu_group,
+                torch.distributed.ReduceOp.MIN,
+            )[0]
+        )
 
     @DynamicGradMode()
     def event_loop_pp_disagg_decode(self: Scheduler):

@@ -370,6 +370,11 @@ class Parallel(msgspec.Struct):
         "an attention-DP deployment with a group of its own that may be one "
         "rank wide.",
     )
+    dp_replica_placements = Derived(
+        fn="sglang.srt.runtime_context.dp_replica_placements_of",
+        doc="Single-host engine DP replicas in rank order. Empty for attention DP, "
+        "multi-node launches, or a single engine.",
+    )
     nnodes_per_dp_replica = Derived(
         fn="sglang.srt.runtime_context.nnodes_per_dp_replica_of",
         doc="How many nodes each `--dp-size` replica runs on when the replicas "

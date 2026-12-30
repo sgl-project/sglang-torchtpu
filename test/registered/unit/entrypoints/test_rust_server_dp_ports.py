@@ -18,6 +18,7 @@ from sglang.srt.managers import disagg_service
 from sglang.srt.managers.load_snapshot import create_load_snapshot_writer, shm_path_for
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.runtime_context import (
+    DPReplicaPlacement,
     derive_attention_ranks,
     get_context,
     get_parallel,
@@ -392,6 +393,49 @@ def test_plain_dp_replicas_bind_their_own_ports():
         assert ports == [30000, 30001]
 
 
+def test_replica_devices_are_local_but_listener_ranks_are_global():
+    # Simulate a launcher whose physical host order differs from rank order.
+    placements = (
+        DPReplicaPlacement(0, 1, 0),
+        DPReplicaPlacement(1, 1, 4),
+        DPReplicaPlacement(2, 0, 0),
+        DPReplicaPlacement(3, 0, 4),
+    )
+    assert rust_server._replica_endpoints(placements, ("host-a", "host-b"), 30000) == [
+        {"dp_rank": 0, "endpoint": "http://host-b:30000"},
+        {"dp_rank": 1, "endpoint": "http://host-b:30001"},
+        {"dp_rank": 2, "endpoint": "http://host-a:30002"},
+        {"dp_rank": 3, "endpoint": "http://host-a:30003"},
+    ]
+    with (
+        get_context().override_server_args(nnodes=2, dp_size=4, tp_size=4, port=30000),
+        get_parallel().override(dp_replica_placements=placements, node_rank=0),
+    ):
+        assert rust_server.node_listener_ports() == [30002, 30003]
+        assert rust_config._node_listeners(grpc_port=40000) == [
+            {"dp_rank": 2, "port_offset": 2, "http_port": 30002, "grpc_port": 40002},
+            {"dp_rank": 3, "port_offset": 3, "http_port": 30003, "grpc_port": 40003},
+        ]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_single_node_replicas_publish_all_listeners(rank):
+    # Each replica's PP2 world sees only its own first stage's listener.
+    world = SimpleNamespace(all_gather_object=lambda own: [own, None, None, None])
+    with (
+        get_context().override_server_args(
+            tp_size=2, pp_size=2, dp_size=2, host="::1", port=31000
+        ),
+        get_parallel().override(
+            tp_rank=0, dp_rank=rank, attn_dp_rank=0, world_group=world
+        ),
+    ):
+        assert rust_server.RustServer.gather_server_endpoints(True) == [
+            {"dp_rank": 0, "endpoint": "http://[::1]:31000"},
+            {"dp_rank": 1, "endpoint": "http://[::1]:31001"},
+        ]
+
+
 @pytest.mark.parametrize(
     "server_args,leaders",
     [
@@ -649,6 +693,31 @@ def test_rust_prefill_bootstrap_port_alias(server_class, bootstrap_port, expecte
     assert resolving_view(args).disaggregation_bootstrap_port == expected
 
 
+def test_rust_plain_dp_prefill_requires_a_backend_bootstrap_server():
+    args = ServerArgs(
+        model_path="dummy",
+        served_model_name="dummy",
+        chunked_prefill_size=8192,
+        page_size=512,
+        dp_size=2,
+        pp_size=2,
+        disable_overlap_schedule=True,
+        disaggregation_mode="prefill",
+    )
+    with (
+        envs.SGLANG_RUST_SERVER.override(True),
+        patch.object(
+            disagg_service, "get_kv_class", return_value=_HttpRegistry
+        ) as get_kv,
+    ):
+        with pytest.raises(ValueError, match="--dp-size 2"):
+            handle_pd_disaggregation(args)
+        get_kv.return_value = _OwnBootstrapServer
+        handle_pd_disaggregation(args)
+        args.check_server_args()
+        assert resolving_view(args).disaggregation_bootstrap_port == 8998
+
+
 @pytest.mark.parametrize(
     "mode,server_class,starts",
     [
@@ -679,7 +748,8 @@ def test_rust_mode_starts_only_a_bootstrap_server_rust_cannot_serve(
 
 
 @pytest.mark.parametrize("hosts", [True, False], ids=["host", "non-host"])
-def test_listener_rank_installs_the_sigterm_drain(hosts):
+@pytest.mark.parametrize("replica_rank", [None, 0, 1])
+def test_listener_rank_installs_the_sigterm_drain(hosts, replica_rank):
     # Every rank joins the endpoint and frontend-CPU gathers; only a listener
     # rank launches the server, with its CPU share, and it drains on SIGTERM,
     # reporting to the launcher's socket.
@@ -701,11 +771,21 @@ def test_listener_rank_installs_the_sigterm_drain(hosts):
     )
     with (
         envs.SGLANG_RUST_SERVER.override(True),
+        get_parallel().override(
+            dp_rank=replica_rank,
+            dp_replica_placements=(
+                DPReplicaPlacement(0, 0, 0),
+                DPReplicaPlacement(1, 0, 1),
+            )
+            if replica_rank is not None
+            else (),
+        ),
         patch.object(scheduler_module, "RustServerIdleSleeper"),
     ):
-        scheduler_module.Scheduler.maybe_init_rust_server(
-            scheduler, SimpleNamespace(instance_id="dp-ports-test")
+        ports = SimpleNamespace(
+            instance_id="dp-ports-test", rust_replica_drained=[0, 0]
         )
+        scheduler_module.Scheduler.maybe_init_rust_server(scheduler, ports)
 
     server_class.gather_server_endpoints.assert_called_once_with(hosts)
     server_class.gather_frontend_cpu_share.assert_called_once_with(hosts)
@@ -714,8 +794,10 @@ def test_listener_rank_installs_the_sigterm_drain(hosts):
         server_class.launch.assert_called_once_with(
             scheduler, frontend_cpu_share=(1, 2)
         )
+        if replica_rank is not None:
+            assert server.replica_drain == (replica_rank, ports.rust_replica_drained)
         server.install_sigterm_drain.assert_called_once_with(
-            notify=rust_server.drain_notify_name("dp-ports-test"),
+            notify=rust_server.drain_notify_name("dp-ports-test", replica_rank),
             hold_drain_end=False,
         )
     assert scheduler.rust_server is (server if hosts else None)

@@ -10,6 +10,7 @@ and delegates to it.
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import ipaddress
 import json
@@ -46,6 +47,7 @@ from sglang.srt.observability.request_dump import (
 )
 from sglang.srt.observability.startup_time import build_engine_startup_time
 from sglang.srt.runtime_context import (
+    DPReplicaPlacement,
     get_context,
     get_device,
     get_disagg,
@@ -134,10 +136,10 @@ def _rendezvous_is_loopback(dist_init_addr: Optional[str]) -> bool:
         return False
 
 
-def drain_notify_name(instance_id: str) -> str:
-    """The abstract Unix socket on which the launching process hears that the
-    rank-0 listener's drain ended (``Server.drain_signal_fd``'s ``notify``)."""
-    return f"sglang-rust-drain-{instance_id}"
+def drain_notify_name(instance_id: str, replica_rank: int | None = None) -> str:
+    """Independent replicas share an instance ID but drain separately."""
+    suffix = "" if replica_rank is None else f"-dp{replica_rank}"
+    return f"sglang-rust-drain-{instance_id}{suffix}"
 
 
 def claim_sigterm_before_compiles() -> None:
@@ -168,12 +170,15 @@ def _is_plain_dp() -> bool:
 
 
 def listener_port_offset(tp_rank: int, dp_rank: Optional[int]) -> int:
-    """The offset from ``--port`` of the listener that global TP rank
-    ``tp_rank`` (of replica ``dp_rank`` under plain DP) hosts: a node's
-    listeners bind consecutive ports, one per DP group led there."""
+    """Offset from the base port for the Rust listener hosted by this rank."""
     if _is_plain_dp():
-        # One TP group per replica, every leader on the same node.
+        # Engine DP: every replica's listener is TP rank 0 in its own group.
+        # Only the replica rank distinguishes listeners on the same host.
+        assert dp_rank is not None
         return dp_rank
+
+    # Attention DP: group leaders have distinct TP ranks within a node, so
+    # listener offsets can restart at zero on each node.
     parallel = get_parallel()
     if get_exec().moe.is_ep_scale_joiner:
         # The joining TP group is entirely local to this node.
@@ -195,6 +200,8 @@ def node_listener_ports() -> List[int]:
     )
 
     parallel = get_parallel()
+    if parallel.dp_replica_placements:
+        return [get_serving().port + p.dp_rank for p in parallel.local_dp_replicas()]
     pp_rank_range, tp_rank_range, _, _ = _calculate_rank_ranges(parallel.node_rank)
     if 0 not in pp_rank_range:
         return []
@@ -208,6 +215,19 @@ def node_listener_ports() -> List[int]:
         if _rank_hosts_rust_listener(0, tp_rank)
         for dp_rank in dp_ranks
     )
+
+
+def _replica_endpoints(
+    placements: tuple[DPReplicaPlacement, ...], hosts: tuple[str, ...], port: int
+) -> List[Dict[str, Any]]:
+    """Advertise engine DP listeners by replica rank, independent of host order."""
+    return [
+        {
+            "dp_rank": p.dp_rank,
+            "endpoint": NetworkAddress(hosts[p.node_rank], port + p.dp_rank).to_url(),
+        }
+        for p in placements
+    ]
 
 
 class RustServer:
@@ -249,6 +269,7 @@ class RustServer:
         # (global TP rank 0), and so stops them once its drain completes.
         self._broadcasts_shutdown = False
         self._shutdown_sent = False
+        self.replica_drain: tuple[int, ctypes.Array] | None = None
         self._force_shutdown = False
         # Whether this listener holds its drain's end until every
         # attention-DP listener closed (see `on_drain_rows`), how many listener
@@ -377,7 +398,7 @@ class RustServer:
 
     @classmethod
     def _port_offset(cls) -> int:
-        """This listener's offset from the base port based on per-node DP rank."""
+        """This listener's offset from the base port."""
         dp_rank = get_parallel().dp_rank if _is_plain_dp() else None
         return listener_port_offset(get_parallel().tp_rank, dp_rank)
 
@@ -464,6 +485,12 @@ class RustServer:
                     "SGLANG_RUST_SERVER: expected one Rust listener for each of "
                     f"{attn_dp_size} attention-DP ranks, gathered {ranks}"
                 )
+        # Each replica's collective sees only its own world. Use the launch
+        # plan, not the position in a node's port list, to identify peers.
+        elif get_parallel().nnodes == 1 and _is_plain_dp():
+            return _replica_endpoints(
+                get_parallel().dp_replica_placements, (host,), get_serving().port
+            )
         return table
 
     @classmethod
@@ -489,10 +516,11 @@ class RustServer:
         warmup_names = rust_server_warmup_names(get_serving().warmups)
         check_rust_server_warmups(warmup_names)
 
-        # Preserve the DP startup log; ports use node-local offsets.
-        dp_rank = (
-            get_parallel().attn_dp_rank if get_parallel().num_dp_ranks > 1 else None
-        )
+        # The attention rank is zero on every independent DP replica.
+        parallel = get_parallel()
+        dp_rank = None
+        if parallel.num_dp_ranks > 1:
+            dp_rank = parallel.dp_rank if _is_plain_dp() else parallel.attn_dp_rank
         port_offset = cls._port_offset()
         listen_port = get_serving().port + port_offset
         listen_addr = NetworkAddress(get_serving().host, listen_port).to_host_port_str()
@@ -909,6 +937,15 @@ class RustServer:
             and not self._shutdown_sent
             and self.server.drain_complete()
         ):
+            if self.replica_drain is not None:
+                # An idle replica can own the TCPStore that a busy peer still
+                # needs. Keep polling, not blocking the local PP/TP loop, until
+                # every listener has finished its requests.
+                rank, drained = self.replica_drain
+                if not drained[rank]:
+                    drained[rank] = 1
+                if not all(drained):
+                    return out
             # Rides the broadcast to every scheduler rank, as Python mode's
             # `sigterm_watchdog` dispatches it once its requests drained. With
             # a held drain end (`on_drain_rows`) every DP listener has closed.

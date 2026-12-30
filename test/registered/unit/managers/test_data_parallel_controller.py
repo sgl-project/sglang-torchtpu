@@ -27,6 +27,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.managers import data_parallel_controller as dp_controller
 from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
@@ -47,7 +48,7 @@ from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import DPReplicaPlacement, get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -71,6 +72,67 @@ _BASE_LOAD = msgspec.structs.replace(
     max_total_num_tokens=4096,
     max_running_requests=128,
 )
+
+
+class TestReplicaLaunch(CustomTestCase):
+    @staticmethod
+    def _launch_offsets_and_ranks():
+        dp = DataParallelController.__new__(DataParallelController)
+        dp.workers = [None] * get_parallel().dp_size
+        dp.context = MagicMock()
+        with (
+            patch.object(dp_controller.PortArgs, "init_new"),
+            patch.object(dp_controller, "bind_port"),
+            patch.object(dp_controller, "get_zmq_socket"),
+            patch.object(dp_controller, "threading") as threads,
+        ):
+            dp.launch_dp_schedulers(MagicMock(), MagicMock())
+            return [c.kwargs["args"][2:4] for c in threads.Thread.call_args_list]
+
+    def test_device_stride_scales_replica_bases(self):
+        with get_context().override_server_args(dp_size=2, tp_size=2, gpu_id_step=2):
+            self.assertEqual(self._launch_offsets_and_ranks(), [(0, 0), (4, 1)])
+
+    def test_pipeline_workers_get_distinct_devices(self):
+        dp = DataParallelController.__new__(DataParallelController)
+        dp.env_lock = threading.Lock()
+        dp.scheduler_procs = []
+        dp.local_kv_event_sources = []
+        dp.attn_replica_size = 1
+        dp.prelaunched_schedulers = None
+        dp.run_scheduler_process_func = MagicMock()
+        with (
+            get_context().override_server_args(dp_size=2, tp_size=2, pp_size=2),
+            patch.object(dp_controller.mp, "Process") as process,
+            patch.object(
+                dp_controller.mp, "Pipe", return_value=(MagicMock(), MagicMock())
+            ),
+            patch.object(dp_controller.TorchMemorySaverAdapter, "create"),
+            patch.object(dp_controller.numa_utils, "configure_subprocess"),
+            patch.object(
+                dp_controller, "maybe_reindex_device_id", side_effect=nullcontext
+            ),
+            patch.object(dp, "_record_scheduler_init_infos"),
+        ):
+            for base, rank in self._launch_offsets_and_ranks():
+                dp.launch_tensor_parallel_group(MagicMock(), MagicMock(), base, rank)
+            self.assertEqual(
+                [c.kwargs["args"][2:6] for c in process.call_args_list],
+                [(i, i % 2, (i // 2) % 2, i // 4) for i in range(8)],
+            )
+
+    def test_launch_only_assigned_replicas(self):
+        placements = (
+            DPReplicaPlacement(0, 1, 0),
+            DPReplicaPlacement(1, 1, 4),
+            DPReplicaPlacement(2, 0, 0),
+            DPReplicaPlacement(3, 0, 4),
+        )
+        with get_context().override_server_args(nnodes=2, dp_size=4, tp_size=4):
+            with self.assertRaisesRegex(ValueError, "No local DP replicas"):
+                self._launch_offsets_and_ranks()
+            with get_parallel().override(dp_replica_placements=placements):
+                self.assertEqual(self._launch_offsets_and_ranks(), [(0, 2), (4, 3)])
 
 
 def _load(**overrides) -> LoadSnapshot:

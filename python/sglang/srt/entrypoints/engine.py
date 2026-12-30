@@ -209,6 +209,8 @@ class SchedulerInitResult:
     # listener.
     scheduler_procs: List[Any] = dataclasses.field(default_factory=list)
     rust_listener_procs: List[Any] = dataclasses.field(default_factory=list)
+    # For independent replicas only the controller owns the listener processes.
+    rust_dp_controller: Optional[Any] = None
     # Rank zero hands this bound, not yet listening socket to the HTTP launcher.
     reserved_metrics_socket: Optional[socket.socket] = None
 
@@ -997,6 +999,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         scheduler_pipe_readers.append(reader)
 
         local_scheduler_procs = list(scheduler_procs)
+        rust_dp_controller = None
         if use_dp_controller:
             # Launch the data parallel controller
             reader, writer = mp.Pipe(duplex=False)
@@ -1017,6 +1020,8 @@ class Engine(EngineScoreMixin, EngineBase):
                 for _, init_pipe in prelaunched_schedulers.values():
                     init_pipe.close()
             scheduler_procs.insert(0, proc)
+            if envs.SGLANG_RUST_SERVER.get() and get_parallel().dp_replica_placements:
+                rust_dp_controller = proc
 
         all_child_pids = [proc.pid for proc in scheduler_procs]
         scheduler_infos = []
@@ -1066,6 +1071,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 block_until_scheduler_exits=block_until_scheduler_exits,
                 scheduler_procs=local_scheduler_procs,
                 rust_listener_procs=rust_listener_procs,
+                rust_dp_controller=rust_dp_controller,
             ),
             scheduler_procs,
         )

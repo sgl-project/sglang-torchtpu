@@ -2811,8 +2811,19 @@ class Scheduler(
         rust_server = self.get_rust_server_class().launch(
             self, frontend_cpu_share=frontend_cpu_share
         )
+        parallel = get_parallel()
+        if parallel.dp_replica_placements:
+            if port_args.rust_replica_drained is None:
+                raise RuntimeError("Missing Rust replica drain state")
+            rust_server.replica_drain = (
+                parallel.dp_rank,
+                port_args.rust_replica_drained,
+            )
         rust_server.install_sigterm_drain(
-            notify=drain_notify_name(port_args.instance_id),
+            notify=drain_notify_name(
+                port_args.instance_id,
+                parallel.dp_rank if parallel.dp_replica_placements else None,
+            ),
             hold_drain_end=self._holds_rust_drain_end(),
         )
         self.rust_server = rust_server

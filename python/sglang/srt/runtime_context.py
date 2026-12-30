@@ -207,6 +207,29 @@ def num_dp_ranks_of(cfg: Any) -> int:
     return cfg.dp_size * cfg.attn_dp_size
 
 
+class DPReplicaPlacement(msgspec.Struct, frozen=True):
+    """Placement of an independent engine DP replica, not an attention DP group."""
+
+    dp_rank: int
+    node_rank: int
+    device_offset: int
+
+
+def dp_replica_placements_of(cfg: Any) -> tuple[DPReplicaPlacement, ...]:
+    # Attention DP and replicas spanning nodes use the distributed launcher.
+    if cfg.nnodes != 1 or cfg.dp_size == 1 or attn_dp_enabled_of(cfg):
+        return ()
+
+    return tuple(
+        DPReplicaPlacement(
+            dp_rank=rank,
+            node_rank=0,
+            device_offset=rank * cfg.tp_size * cfg.pp_size,
+        )
+        for rank in range(cfg.dp_size)
+    )
+
+
 def nnodes_per_dp_replica_of(cfg: Any) -> int:
     """`nnodes_per_dp_replica` (n), computed at publish: replica k takes node ranks
     ``[k * n, (k + 1) * n)``."""
@@ -412,6 +435,11 @@ class ParallelContext:
                 f"parallel config, or state the width with get_parallel().override({name}=...)"
             )
         raise AttributeError(f"ParallelContext has no {name!r}")
+
+    def local_dp_replicas(self) -> tuple[DPReplicaPlacement, ...]:
+        return tuple(
+            p for p in self.dp_replica_placements if p.node_rank == self.node_rank
+        )
 
     def override_permanently(self, **values) -> None:
         """Set parallel values until ``clear_stamp`` or ``reset_context``.

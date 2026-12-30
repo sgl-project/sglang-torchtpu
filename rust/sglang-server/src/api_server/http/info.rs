@@ -740,6 +740,10 @@ mod tests {
                 rmpv::Value::from(1.5),
             ),
             (
+                rmpv::Value::from("compilation_cache_misses"),
+                rmpv::Value::from(37),
+            ),
+            (
                 rmpv::Value::from("rust_server_startup_time"),
                 rmpv::Value::Map(vec![
                     (rmpv::Value::from("load_weight"), rmpv::Value::from(1.5)),
@@ -835,6 +839,7 @@ mod tests {
             3
         );
         assert_eq!(body["internal_states"][0]["last_gen_throughput"], 1.5);
+        assert_eq!(body["internal_states"][0]["compilation_cache_misses"], 37);
         // A registered field passes through after the typed ones, its integer
         // keys stringified as Python's are; one the scheduler did not set
         // stays absent.

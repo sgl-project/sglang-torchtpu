@@ -9,7 +9,7 @@ import os
 import re
 import socket
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -465,10 +465,12 @@ def _hicache_host_total_tokens(tree_cache: BasePrefixCache) -> Optional[int]:
     return None if kv_entry is None else kv_entry.host_pool.logical_size
 
 
-def _node_listeners(*, grpc_port: Optional[int]) -> List[Dict[str, Any]]:
-    """`DeploymentInfo.node_listeners`: every Rust listener on this listener's
-    node, in port-offset order, so each of them reports the same table."""
+def _node_listener_slots() -> Iterable[tuple[int, int]]:
+    """Return (port offset, global DP rank) for each listener on this node."""
     parallel = get_parallel()
+    if parallel.dp_replica_placements:
+        # Only engine DP uses the replica rank itself as the listener port offset.
+        return [(p.dp_rank, p.dp_rank) for p in parallel.local_dp_replicas()]
     nnodes_per_tp_group = max(parallel.nnodes // parallel.pp_size, 1)
     tp_size_per_node = parallel.tp_size // nnodes_per_tp_group
     first_tp_rank = tp_size_per_node * (parallel.node_rank % nnodes_per_tp_group)
@@ -489,7 +491,12 @@ def _node_listeners(*, grpc_port: Optional[int]) -> List[Dict[str, Any]]:
         for dp_rank in replicas
         for tp_rank in leader_tp_ranks
     ]
-    # RustServer.launch offsets a listener by the node's listeners before it.
+    return enumerate(listener_dp_ranks)
+
+
+def _node_listeners(*, grpc_port: Optional[int]) -> List[Dict[str, Any]]:
+    """`DeploymentInfo.node_listeners`: every Rust listener on this listener's
+    node, in port-offset order, so each of them reports the same table."""
     return [
         {
             "port_offset": offset,
@@ -497,7 +504,7 @@ def _node_listeners(*, grpc_port: Optional[int]) -> List[Dict[str, Any]]:
             "http_port": get_serving().port + offset,
             "grpc_port": None if grpc_port is None else grpc_port + offset,
         }
-        for offset, dp_rank in enumerate(listener_dp_ranks)
+        for offset, dp_rank in _node_listener_slots()
     ]
 
 

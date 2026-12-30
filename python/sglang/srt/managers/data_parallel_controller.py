@@ -16,6 +16,7 @@
 import faulthandler
 import logging
 import multiprocessing as mp
+import os
 import signal
 import threading
 import time
@@ -72,6 +73,8 @@ from sglang.srt.runtime_context import (
     get_serving,
     publish,
 )
+from sglang.srt.rust_server.server import drain_notify_name
+from sglang.srt.rust_server.shutdown import RustServerSigtermDrain
 from sglang.srt.server_args import (
     DP_ATTENTION_HANDSHAKE_PORT_DELTA,
     PortArgs,
@@ -87,7 +90,7 @@ from sglang.srt.utils.network import (
     get_zmq_socket,
     get_zmq_socket_on_host,
 )
-from sglang.srt.utils.process import kill_itself_when_parent_died
+from sglang.srt.utils.process import kill_itself_when_parent_died, kill_process_tree
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.watchdog import Watchdog
 
@@ -239,6 +242,7 @@ class DataParallelController:
 
         # Launch data parallel workers
         self.scheduler_procs = []
+        self.rust_replica_listeners = {}
         self.local_kv_event_sources = []
         self.workers: list[zmq.Socket | None] = [None] * self.max_dp_size
         self.status: list[bool] = list(self.dp_active)
@@ -423,16 +427,30 @@ class DataParallelController:
         self._request_dispatcher.add_fallback_fn(self.send_control_message)
 
     def launch_dp_schedulers(self, server_args, port_args):
-        base_gpu_id = 0
-
+        parallel = get_parallel()
         threads = []
         sockets = []
         ready_events = []
-        for dp_rank in range(get_parallel().num_dp_ranks):
+        replicas = parallel.local_dp_replicas()
+        if not replicas:
+            raise ValueError(
+                f"No local DP replicas assigned to node {parallel.node_rank}"
+            )
+        # Only listener i writes byte i, once, from 0 to 1. A dead scheduler
+        # cannot strand its peers holding a lock or inside a collective.
+        self.rust_replica_drained = (
+            mp.RawArray("b", parallel.dp_size)
+            if envs.SGLANG_RUST_SERVER.get()
+            else None
+        )
+        for replica in replicas:
+            dp_rank = replica.dp_rank
+            base_gpu_id = replica.device_offset * get_device().gpu_id_step
             tmp_port_args = PortArgs.init_new(server_args)
             tmp_port_args.tokenizer_ipc_name = port_args.tokenizer_ipc_name
             tmp_port_args.detokenizer_ipc_name = port_args.detokenizer_ipc_name
             tmp_port_args.instance_id = port_args.instance_id
+            tmp_port_args.rust_replica_drained = self.rust_replica_drained
 
             # This port is checked free in PortArgs.init_new.
             # We hold it first so that the next dp worker gets a different port
@@ -445,15 +463,13 @@ class DataParallelController:
             thread = threading.Thread(
                 target=self.launch_tensor_parallel_group_thread,
                 args=(server_args, tmp_port_args, base_gpu_id, dp_rank, ready_event),
+                # In Rust mode the controller waits for the schedulers itself.
+                # Do not wait again at exit for these permanent parent threads.
+                daemon=envs.SGLANG_RUST_SERVER.get(),
             )
             threads.append(thread)
-            base_gpu_id += (
-                get_parallel().tp_size
-                * get_parallel().pp_size
-                * get_device().gpu_id_step
-            )
 
-            if get_parallel().node_rank == 0:
+            if parallel.node_rank == 0:
                 self.workers[dp_rank] = get_zmq_socket(
                     self.context,
                     zmq.PUSH,
@@ -811,6 +827,13 @@ class DataParallelController:
                         ):
                             proc.start()
                         self.scheduler_procs.append(proc)
+                        if (
+                            envs.SGLANG_RUST_SERVER.get()
+                            and get_parallel().dp_replica_placements
+                            and pp_rank == tp_rank == 0
+                        ):
+                            name = drain_notify_name(port_args.instance_id, dp_rank)
+                            self.rust_replica_listeners[name] = (dp_rank, proc)
                 scheduler_pipe_readers.append(reader)
 
         # Wait for model to finish loading
@@ -1050,6 +1073,31 @@ def run_data_parallel_controller_process(
             init_info["kv_event_sources"] = sorted(
                 controller.local_kv_event_sources, key=lambda source: source["dp_rank"]
             )
+        if controller.rust_replica_listeners:
+            # Rust handles ingress directly, not through the tokenizer's ZMQ
+            # dispatcher. Install before telling the launcher it can relay.
+            drain = RustServerSigtermDrain(
+                controller.scheduler_procs,
+                [proc for _, proc in controller.rust_replica_listeners.values()],
+                None,
+                None,
+                replica_listeners=controller.rust_replica_listeners,
+                replica_drained=controller.rust_replica_drained,
+            )
+            drain.install()
+            pipe_writer.send(init_info)
+            with controller.soft_watchdog.disable():
+                try:
+                    drain.wait()
+                except Exception:
+                    # A custom launcher SIGQUIT handler may return. Do not let
+                    # multiprocessing join an unreapable child without a bound.
+                    logger.exception("Rust replica shutdown failed")
+                    try:
+                        parent_process.send_signal(signal.SIGQUIT)
+                    finally:
+                        kill_process_tree(os.getpid())
+            return
         pipe_writer.send(init_info)
         # The primary owns routing for the expanded scheduler set.
         if get_parallel().node_rank == 0 and not get_exec().moe.is_ep_scale_joiner:

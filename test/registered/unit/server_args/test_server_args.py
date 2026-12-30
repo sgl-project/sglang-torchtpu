@@ -6187,7 +6187,7 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
             envs.SGLANG_RUST_SERVER.override(True),
             self.assertRaisesRegex(ValueError, "prefill does not support"),
         ):
-            args(disaggregation_mode="prefill", dp_size=2).check_server_args()
+            handle_pd_disaggregation(args(disaggregation_mode="prefill", dp_size=2))
 
         for rust_server, kwargs in (
             (True, dict(disaggregation_mode="prefill", tp_size=2, attn_dp_size=2)),
@@ -6198,7 +6198,9 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 self.subTest(rust_server=rust_server, **kwargs),
                 envs.SGLANG_RUST_SERVER.override(rust_server),
             ):
-                args(**kwargs).check_server_args()
+                server_args = args(**kwargs)
+                handle_pd_disaggregation(server_args)
+                server_args.check_server_args()
 
 
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
