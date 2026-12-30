@@ -98,6 +98,7 @@ from sglang_tpu.hooks.mhc import (
     register_mhc_ops,
     wire_hc_ffn_post_pre,
 )
+from sglang_tpu.hooks.mla_padded_query import padded_q_backend, try_fused_vc_o_proj
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
@@ -586,6 +587,18 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.layers.layernorm.RMSNorm.forward_native",
         rms_norm_forward_native,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla."
+        "DeepseekMLAForwardMixin._padded_q_backend",
+        padded_q_backend,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla."
+        "DeepseekMLAForwardMixin._try_fused_vc_o_proj",
+        try_fused_vc_o_proj,
         HookType.AROUND,
     ),
 ]

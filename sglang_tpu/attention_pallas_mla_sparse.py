@@ -104,6 +104,7 @@ def _build_pallas_sparse_mla_kernel_op(
     gather_chunk_tokens: Optional[int] = None,
     zero_rope: bool = False,
     window: bool = False,
+    head_major: bool = False,
 ):
     """Register the sparse MLA step as a torch custom op, once per process.
 
@@ -120,7 +121,7 @@ def _build_pallas_sparse_mla_kernel_op(
     ``sparse_mla_prefill_window`` instead: the queries and rows are one window
     of the batch, and the ``cu_kv_lens`` slot carries the window's cu_q_lens.
     """
-    key = (qblock_kpool, gather_chunk_tokens, zero_rope, window)
+    key = (qblock_kpool, gather_chunk_tokens, zero_rope, window, head_major)
     if key in _PALLAS_SPARSE_MLA_OPS:
         return _PALLAS_SPARSE_MLA_OPS[key]
 
@@ -151,6 +152,9 @@ def _build_pallas_sparse_mla_kernel_op(
         # No rope cache write or read: a different body, so a different name.
         op_name += "_zero_rope"
         chunk_kwargs["zero_rope"] = True
+    if head_major:
+        assert not (window or qblock_kpool), "head-major runs the plain fused op"
+        op_name += "_heads"
 
     # custom_jax_kernel reads this function's signature: every tensor has to
     # be a positional parameter annotated ``jax.Array``. The JAX step cannot be
@@ -206,6 +210,26 @@ def _build_pallas_sparse_mla_kernel_op(
                 sm_scale=sm_scale,
                 k_scale=k_scale,
             )
+        if head_major:
+            tokens, heads, width = ql_nope.shape
+            out, cache_nope, cache_rope = sparse_mla_attention_fused(
+                ql_nope.reshape(heads, tokens, width),
+                q_pe,
+                new_kv_c,
+                new_k_pe,
+                cache_nope,
+                cache_rope,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                topk_indices,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                head_major=True,
+                **chunk_kwargs,
+            )
+            return out.reshape(tokens, heads, out.shape[-1]), cache_nope, cache_rope
         return sparse_mla_attention_fused(
             ql_nope,
             q_pe,
@@ -425,6 +449,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # owning stripe before attending. The global lengths must count the rows
     # (_build_metadata_host).
     runs_dcp_target_verify = True
+    _padded_query_op = None
+    _padded_query_attn = None
+    _window_query_unpack_op = None
+    _fused_q_min_rows = 0
+    _head_major_op = None
+    _head_major_ok = False
+    _head_major_out = False
+    _tail_layer = None
+    _tail_inputs = None
+    _tail_query = None
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
@@ -447,6 +481,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._init_indexer_token_split()
         self._init_attention_token_split()
         self._init_dcp()
+        self._init_prefill_fused_query()
 
     def _init_dcp(self) -> None:
         """Build the DCP attention op; the base class set up the DCP group."""
@@ -525,6 +560,274 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         else:
             self._dcp_cut_indices_op = build_dsa_cut_indices_dcp_op()
         return True
+
+    def _init_prefill_fused_query(self) -> None:
+        """SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS: prefill fused query op."""
+        min_rows = tpu_envs.SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS.get()
+        if not min_rows:
+            return
+        if self._prefill_op is not None or self._zero_rope:
+            raise ValueError(
+                "SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS needs rope and no q-block prefill op"
+            )
+        from sglang_tpu.attention.pallas.mla_sparse.query_prep_ops import (
+            build_padded_query_op,
+        )
+
+        if self._padded_query_op is None:
+            self._padded_query_op = build_padded_query_op(
+                head_major=True, token_major=True
+            )
+        self._fused_q_min_rows = min_rows
+        if tpu_envs.SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS.get() > 0:
+            self._head_major_op = _build_pallas_sparse_mla_kernel_op(head_major=True)
+
+    def padded_query_eligible(
+        self, forward_batch: ForwardBatch, num_tokens: int, rotary_emb
+    ) -> bool:
+        from sglang.srt.layers.rotary_embedding.rope_variant import (
+            DeepseekScalingRotaryEmbedding,
+        )
+
+        self._head_major_ok = False
+        if not (
+            self._padded_query_op is not None
+            and isinstance(rotary_emb, DeepseekScalingRotaryEmbedding)
+            and rotary_emb.rotary_dim == rotary_emb.head_size
+        ):
+            return False
+        if self._attention_split_rows(forward_batch, num_tokens):
+            return getattr(self, "_window_query_unpack_op", None) is not None
+        fused = 0 < self._fused_q_min_rows <= num_tokens
+        self._head_major_ok = fused and self._head_major_op is not None
+        return fused
+
+    def build_padded_query(
+        self,
+        *,
+        q: torch.Tensor,
+        w_kc: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> torch.Tensor:
+        cos_sin, rot = rotary_emb.tpu_rope_tables(positions)
+        assert cos_sin.dtype == q.dtype, (cos_sin.dtype, q.dtype)
+        cos_sin, rot = cos_sin.contiguous(), rot.to(q.dtype).contiguous()
+        self._padded_query_attn = None
+        return self._padded_query_op(
+            q.reshape(q.shape[0], -1).contiguous(), w_kc.contiguous(), cos_sin, rot
+        )
+
+    def build_padded_query_and_key(
+        self,
+        *,
+        q: torch.Tensor,
+        k_pe: torch.Tensor,
+        w_kc: torch.Tensor,
+        positions: torch.Tensor,
+        rotary_emb,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if self._tail_inputs is not None:
+            tail = self._take_tail_query()
+            if tail is not None:
+                return tail[0], tail[1].view(k_pe.shape)
+            q = self._tail_inputs[2]()
+            self._tail_inputs = None
+        if self._takes_head_major(q):
+            return self._build_heads_query(
+                q=q, k_pe=k_pe, w_kc=w_kc, positions=positions, rotary_emb=rotary_emb
+            )
+        from sglang_tpu.attention.pallas.mla_sparse.query_prep_ops import (
+            build_padded_key_query_op,
+        )
+
+        cos_sin, rot = rotary_emb.tpu_rope_tables(positions)
+        assert cos_sin.dtype == q.dtype, (cos_sin.dtype, q.dtype)
+        self._padded_query_attn = None
+        use_hm = self._fused_q_min_rows > 0
+        query, key = build_padded_key_query_op(head_major=use_hm, token_major=use_hm)(
+            q.reshape(q.shape[0], -1).contiguous(),
+            w_kc.contiguous(),
+            cos_sin.contiguous(),
+            rot.to(q.dtype).contiguous(),
+            k_pe.reshape(k_pe.shape[0], -1).contiguous(),
+        )
+        return query, key.view(k_pe.shape)
+
+    def arm_tail_query(
+        self, *, attn, positions: torch.Tensor, forward_batch: ForwardBatch, prev_topk
+    ) -> None:
+        self._tail_layer = None
+        if (
+            tpu_envs.SGLANG_TPU_DSA_INDEX_TAIL_QUERY.get()
+            and attn.use_dsa
+            and attn.should_run_indexer(prev_topk)
+        ):
+            self._tail_layer = (attn, positions, forward_batch)
+
+    def disarm_tail_query(self) -> None:
+        self._tail_layer = self._tail_inputs = self._tail_query = None
+
+    def take_tail_q_b(self, *, attn, q_lora: torch.Tensor, q_b) -> bool:
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
+        from sglang_tpu.fp8_linear import fp8_rows_gemm_applies, mla_vc_o_proj_applies
+        from sglang_tpu.hooks.mla_padded_query import plain_absorbed_query
+
+        if self._tail_layer is None or self._tail_layer[0] is not attn:
+            return False
+        _, _, forward_batch = self._tail_layer
+        tokens = q_lora.shape[0]
+        w_qb = attn.q_b_proj.weight
+        if not (
+            q_lora.dtype == torch.bfloat16
+            and self._kpool <= 1
+            and not self._indexer_split_rows(forward_batch, tokens)
+            and fp8_rows_gemm_applies(q_lora, w_qb, attn.q_b_proj.weight_scale)
+            and plain_absorbed_query(attn)
+            and self.padded_query_eligible(forward_batch, tokens, attn.rotary_emb)
+            and self._head_major_ok
+            and mla_vc_o_proj_applies(
+                tokens=tokens,
+                lat=attn.kv_lora_rank,
+                dtype=q_lora.dtype,
+                w_vc=attn.w_vc,
+                o_proj=attn.o_proj,
+            )
+        ):
+            return False
+        latent = get_attn_tp_context().fetch_qkv_latent()
+        k_pe = latent[..., attn.q_lora_rank + attn.kv_lora_rank :]
+        self._tail_inputs = (q_lora, k_pe, q_b)
+        return True
+
+    def _index_topk_tail(
+        self,
+        forward_batch,
+        *,
+        layer_id,
+        query,
+        key,
+        head_weights,
+        weight_scale,
+        key_store,
+    ) -> torch.Tensor:
+        from sglang_tpu.dsa_indexer_tpu import build_dsa_index_topk_tail_op
+
+        assert self._tail_query is None, "an unconsumed tail query"
+        attn, positions, _ = self._tail_layer
+        q_lora, k_pe, _ = self._tail_inputs
+        metadata = self.forward_metadata
+        cos_sin, rot = attn.rotary_emb.tpu_rope_tables(positions)
+        assert cos_sin.dtype == q_lora.dtype, (cos_sin.dtype, q_lora.dtype)
+        rows, out, roped = build_dsa_index_topk_tail_op()(
+            query.contiguous(),
+            key.contiguous(),
+            head_weights.contiguous(),
+            self.token_to_kv_pool.get_index_key_cache(layer_id),
+            self._kv_lens(forward_batch),
+            metadata.page_indices,
+            metadata.cu_q_lens,
+            metadata.distribution,
+            q_lora.contiguous(),
+            attn.q_b_proj.weight,
+            attn.q_b_proj.weight_scale.reshape(-1).float(),
+            attn.w_kc.contiguous(),
+            cos_sin.contiguous(),
+            rot.to(q_lora.dtype).contiguous(),
+            k_pe.reshape(k_pe.shape[0], -1).contiguous(),
+            weight_scale,
+            self._topk,
+            metadata.decode_query_size,
+            metadata.segments,
+            key_store,
+        )
+        self._tail_query = (out, roped)
+        return rows
+
+    def _take_tail_query(self):
+        tail, self._tail_query = self._tail_query, None
+        if tail is None:
+            return None
+        assert not self._head_major_out, "an unconsumed head-major query"
+        self._tail_inputs = None
+        self._padded_query_attn = None
+        self._head_major_ok = False
+        self._head_major_out = True
+        return tail
+
+    def _takes_head_major(self, q: torch.Tensor) -> bool:
+        from sglang_tpu.fp8_linear import mla_vc_o_proj_applies
+
+        ok, self._head_major_ok = self._head_major_ok, False
+        attn = self._padded_query_attn
+        return ok and mla_vc_o_proj_applies(
+            tokens=q.shape[0],
+            lat=attn.kv_lora_rank,
+            dtype=q.dtype,
+            w_vc=attn.w_vc,
+            o_proj=attn.o_proj,
+        )
+
+    def _build_heads_query(self, *, q, k_pe, w_kc, positions, rotary_emb):
+        from sglang_tpu.attention.pallas.mla_sparse.query_prep_ops import (
+            build_key_rope_op,
+            build_padded_heads_query_op,
+        )
+
+        cos_sin, rot = rotary_emb.tpu_rope_tables(positions)
+        assert cos_sin.dtype == q.dtype, (cos_sin.dtype, q.dtype)
+        assert not self._head_major_out, "an unconsumed head-major query"
+        self._padded_query_attn = None
+        self._head_major_out = True
+        args = (
+            q.reshape(q.shape[0], -1).contiguous(),
+            w_kc.contiguous(),
+            cos_sin.contiguous(),
+            rot.to(q.dtype).contiguous(),
+        )
+        key = build_key_rope_op()(
+            k_pe.reshape(k_pe.shape[0], -1).contiguous(), args[2], args[3]
+        )
+        return build_padded_heads_query_op(with_key=False)(*args), key.view(k_pe.shape)
+
+    def _take_head_major(self) -> bool:
+        from sglang_tpu.fp8_linear import mark_head_major_latent
+
+        head_major, self._head_major_out = self._head_major_out, False
+        if head_major:
+            mark_head_major_latent()
+        return head_major
+
+    def _mla_kernel_args(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        layer: "RadixAttention",
+        forward_batch: ForwardBatch,
+        q_rope: Optional[torch.Tensor],
+        k_rope: Optional[torch.Tensor],
+    ) -> tuple:
+        if q.shape[-1] == layer.v_head_dim:
+            return super()._mla_kernel_args(
+                q=q,
+                k=k,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_rope=q_rope,
+                k_rope=k_rope,
+            )
+        args = super()._mla_kernel_args(
+            q=q[..., : layer.v_head_dim],
+            k=k,
+            layer=layer,
+            forward_batch=forward_batch,
+            q_rope=q_rope,
+            k_rope=k_rope,
+        )
+        if self._fused_q_min_rows:
+            return (q.contiguous(), *args[1:])
+        return (q.contiguous(), None, *args[2:])
 
     def _init_attention_token_split(self) -> None:
         """Set up SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT (on the indexer split)."""
@@ -763,6 +1066,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             layer_id=layer_id,
         )
 
+    def index_takes_quantized_query(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        return self._kpool <= 1 and not self._indexer_split_rows(
+            forward_batch, num_tokens
+        )
+
     def index_topk(
         self,
         *,
@@ -808,6 +1118,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         # The torch-to-JAX bridge passes raw buffers, so a tensor with strides
         # would be read wrongly. contiguous() makes each input dense.
+        if self._tail_inputs is not None:
+            return self._index_topk_tail(
+                forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                head_weights=head_weights,
+                weight_scale=weight_scale,
+                key_store=key_store,
+            )
         return self._index_topk_op(
             query.contiguous(),
             key.contiguous(),
@@ -1395,6 +1715,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             f"layer {layer.layer_id} reached pallas_tpu_mla_sparse without the "
             "indexer's top-k rows."
         )
+        head_major = self._take_head_major()
         if getattr(layer, "loop_prefix_layer_id", None) is not None:
             return self._forward_loop_later_cycle(
                 q=q,
@@ -1451,6 +1772,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 ).transpose(0, 1)
             else:
                 out = self._prefill_op(*args, topk_indices)
+        elif head_major:
+            out = self._head_major_op(*args, topk_indices)
         else:
             out = self._op(*args, topk_indices)
         # TODO(sglang-torchtpu#1072): avoid this reshape, as in pallas_tpu_mla.
