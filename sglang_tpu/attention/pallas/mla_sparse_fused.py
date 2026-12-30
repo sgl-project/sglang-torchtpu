@@ -29,6 +29,7 @@ from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     TENSORCORE_CACHE_LAYOUT,
+    prepare_q_inputs,
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
@@ -167,6 +168,196 @@ def _store_step(
     )
 
 
+def _block_union_plan(rows, page_indices, cu_q_lens, distribution, *, page_size):
+    """mla_sparse/block_union.py's plan for these rows, or None."""
+    from sglang_tpu.attention.pallas.mla_sparse import block_union
+
+    min_tokens = envs.SGLANG_TPU_DSA_PREFILL_BLOCK_UNION_MIN_TOKENS.get()
+    num_tokens, topk = rows.shape
+    pages_per_seq = page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
+    if (
+        not min_tokens
+        or num_tokens < min_tokens
+        or not block_union.union_supported(num_tokens, pages_per_seq * page_size, topk)
+    ):
+        return None
+    return block_union.union_plan(
+        rows,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        page_size=page_size,
+        mean_pieces=block_union.mean_pieces(),
+        mem_strided=True,
+        tile_rows=True,
+        split_slot=envs.SGLANG_TPU_DSA_BLOCK_UNION_SPLIT_SLOT.get(),
+    )
+
+
+def _union_split() -> tuple:
+    return (0.08, 0.25, 0.55)
+
+
+def _plan_ranges(plan, *, heads: int, num_tokens: int):
+    from sglang_tpu.attention.pallas.mla_sparse import block_union
+
+    if plan is None:
+        return None
+    return block_union.plan_split_ranges(
+        plan, heads=heads, num_tokens=num_tokens, split=_union_split()
+    )
+
+
+def _attend_rows(
+    q,
+    nope,
+    rope,
+    rows,
+    page_indices,
+    cu_q_lens,
+    distribution,
+    plan,
+    *,
+    sm_scale,
+    k_scale,
+    chunk,
+    return_lse,
+    ranges=None,
+    head_major=False,
+):
+    from sglang_tpu.attention.pallas.mla_sparse import block_union
+
+    num_tokens, heads = (q.shape[1], q.shape[0]) if head_major else q.shape[:2]
+    if ranges is None:
+        ranges = _plan_ranges(plan, heads=heads, num_tokens=num_tokens)
+
+    def per_query():
+        res = sparse_ragged_paged_attention(
+            jnp.swapaxes(q, 0, 1) if head_major else q,
+            nope,
+            rope,
+            rows,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            cache_layout=TENSORCORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=chunk,
+            return_lse=return_lse,
+        )
+        out = (res[0] if return_lse else res)[..., :NOPE_DIM]
+        if head_major:
+            out = jnp.swapaxes(out, 0, 1)
+        return (out, res[1]) if return_lse else out
+
+    if plan is None:
+        return per_query()
+    ok, *rest = plan
+    first_keys = None
+    if ranges is not None:
+        first_keys = block_union.first_range_keys(nope, rope, ranges, ok)
+
+    def union():
+        return block_union.union_attention(
+            q if head_major else prepare_q_inputs(q),
+            nope,
+            rope,
+            tuple(rest),
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            return_lse=return_lse,
+            paired=True,
+            row_halves=True,
+            fp8=3,
+            live_grid=True,
+            split=_union_split(),
+            ranges=ranges,
+            lse_dense=True,
+            head_major=head_major,
+            first_keys=first_keys,
+        )
+
+    return jax.lax.cond(ok, union, per_query)
+
+
+def _heads_fused(
+    q,
+    q_pe,
+    new_kv_c,
+    new_k_pe,
+    cache_nope,
+    cache_rope,
+    kv_lens,
+    page_indices,
+    cu_q_lens,
+    distribution,
+    topk_indices,
+    *,
+    sm_scale,
+    k_scale,
+    qblock_kpool,
+    gather_chunk_tokens,
+    zero_rope,
+):
+    num_tokens = q.shape[1]
+    plan = None
+    if not (zero_rope or qblock_kpool):
+        plan = _block_union_plan(
+            topk_indices,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            page_size=cache_nope.shape[1],
+        )
+    if plan is None:
+        out, cache_nope, cache_rope = sparse_mla_attention_fused(
+            jnp.swapaxes(q, 0, 1),
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            topk_indices,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            qblock_kpool=qblock_kpool,
+            gather_chunk_tokens=gather_chunk_tokens,
+            zero_rope=zero_rope,
+        )
+        return jnp.swapaxes(out, 0, 1), cache_nope, cache_rope
+    cache_nope, cache_rope = _store_step(
+        cache_nope,
+        cache_rope,
+        new_kv_c,
+        new_k_pe,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+    )
+    out = _attend_rows(
+        q,
+        cache_nope,
+        cache_rope,
+        topk_indices,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        plan,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        return_lse=False,
+        chunk=min(gather_chunk_tokens, max(64, num_tokens)),
+        head_major=True,
+    )
+    return out, cache_nope, cache_rope
+
+
 def _kernel_query(ql_nope: jax.Array, q_pe: jax.Array) -> jax.Array:
     """Return ``ql_nope`` directly if already padded (query_prep), else concatenate."""
     if ql_nope.shape[-1] > NOPE_DIM:
@@ -209,8 +400,8 @@ def sparse_mla_attention_fused(
     ``[max_num_tokens, num_q_heads, 512]`` and the two updated buffers.
     """
     if head_major:
-        out, cache_nope, cache_rope = sparse_mla_attention_fused(
-            jnp.swapaxes(ql_nope, 0, 1),
+        return _heads_fused(
+            ql_nope,
             q_pe,
             new_kv_c,
             new_k_pe,
@@ -227,7 +418,6 @@ def sparse_mla_attention_fused(
             gather_chunk_tokens=gather_chunk_tokens,
             zero_rope=zero_rope,
         )
-        return jnp.swapaxes(out, 0, 1), cache_nope, cache_rope
     if new_kv_c.shape[-1] != NOPE_DIM or new_k_pe.shape[-1] != ROPE_DIM:
         raise ValueError(
             f"sparse MLA needs a {NOPE_DIM}-wide latent and a {ROPE_DIM}-wide rope, "
@@ -283,6 +473,30 @@ def sparse_mla_attention_fused(
         return out, cache_nope, cache_rope
 
     # out: bf16[max_num_tokens, num_q_heads, 576].
+    if not zero_rope:
+        plan = _block_union_plan(
+            topk_indices,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            page_size=cache_nope.shape[1],
+        )
+        if plan is not None:
+            out = _attend_rows(
+                _kernel_query(ql_nope, q_pe),
+                cache_nope,
+                cache_rope,
+                topk_indices,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                plan,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                return_lse=False,
+                chunk=min(gather_chunk_tokens, max(64, ql_nope.shape[0])),
+            )
+            return out, cache_nope, cache_rope
     out = sparse_ragged_paged_attention(
         _kernel_query(ql_nope, q_pe),
         cache_nope,
@@ -357,22 +571,30 @@ def sparse_mla_prefill_window(
         cu_q_lens,
         distribution,
     )
-    out = sparse_ragged_paged_attention(
-        _kernel_query(ql_nope, q_pe),
+    q = _kernel_query(ql_nope, q_pe)
+    plan = _block_union_plan(
+        topk_indices,
+        page_indices,
+        window_cu_q_lens,
+        distribution,
+        page_size=cache_nope.shape[1],
+    )
+    chunk = min(DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, ql_nope.shape[0]))
+    out = _attend_rows(
+        q,
         cache_nope,
         cache_rope,
         topk_indices,
         page_indices,
         window_cu_q_lens,
         distribution,
+        plan,
         sm_scale=sm_scale,
         k_scale=k_scale,
-        cache_layout=TENSORCORE_CACHE_LAYOUT,
-        gather_and_attention_chunk_size=min(
-            DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, ql_nope.shape[0])
-        ),
+        chunk=chunk,
+        return_lse=False,
     )
-    return out[..., :NOPE_DIM], cache_nope, cache_rope
+    return out, cache_nope, cache_rope
 
 
 def sparse_mla_prefill_fused_tokens(
@@ -748,7 +970,14 @@ def sparse_mla_loop_dual_bank(
     head_major: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """GLM LoopLM later cycle: one softmax over prefix and window banks."""
-    if head_major:
+    plan = _block_union_plan(
+        prefix_topk,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        page_size=cache_nope.shape[1],
+    )
+    if head_major and plan is None:
         out, cache_nope, cache_rope = sparse_mla_loop_dual_bank(
             jnp.swapaxes(ql_nope, 0, 1),
             q_pe,
@@ -769,10 +998,15 @@ def sparse_mla_loop_dual_bank(
             gather_chunk_tokens=gather_chunk_tokens,
         )
         return jnp.swapaxes(out, 0, 1), cache_nope, cache_rope
-    num_tokens = ql_nope.shape[0]
+    num_tokens, heads = ql_nope.shape[:2]
+    if head_major:
+        num_tokens, heads = heads, num_tokens
+    ranges = _plan_ranges(plan, heads=heads, num_tokens=num_tokens)
     if num_tokens > 16:
-        new_kv_c, prefix_nope, prefix_rope, prefix_topk = jax.lax.optimization_barrier(
-            (new_kv_c, prefix_nope, prefix_rope, prefix_topk)
+        new_kv_c, prefix_nope, prefix_rope, prefix_topk, plan, ranges = (
+            jax.lax.optimization_barrier(
+                (new_kv_c, prefix_nope, prefix_rope, prefix_topk, plan, ranges)
+            )
         )
     cache_nope, cache_rope = _store_step(
         cache_nope,
@@ -786,6 +1020,39 @@ def sparse_mla_loop_dual_bank(
     )
     q = _kernel_query(ql_nope, q_pe)
     chunk = min(gather_chunk_tokens, max(64, num_tokens))
+    if plan is not None:
+        prefix = _attend_rows(
+            q,
+            prefix_nope,
+            prefix_rope,
+            prefix_topk,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            plan,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            chunk=chunk,
+            return_lse=True,
+            ranges=ranges,
+            head_major=head_major,
+        )
+        out = _merged_window_bank(
+            prefix,
+            q,
+            cache_nope,
+            cache_rope,
+            window_topk,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            chunk=chunk,
+            head_major=head_major,
+        )
+        return out.astype(ql_nope.dtype), cache_nope, cache_rope
     out_p, lse_p = sparse_ragged_paged_attention(
         q,
         prefix_nope,
@@ -852,7 +1119,15 @@ def sparse_mla_loop_dual_bank_window(
     q, prefix_nope, prefix_rope, prefix_topk = jax.lax.optimization_barrier(
         (q, prefix_nope, prefix_rope, prefix_topk)
     )
-    out_p, lse_p = _attend_lse(
+    plan = _block_union_plan(
+        prefix_topk,
+        page_indices,
+        window_cu_q_lens,
+        distribution,
+        page_size=cache_nope.shape[1],
+    )
+    chunk = min(DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, ql_nope.shape[0]))
+    out_p, lse_p = _attend_rows(
         q,
         prefix_nope,
         prefix_rope,
@@ -860,8 +1135,11 @@ def sparse_mla_loop_dual_bank_window(
         page_indices,
         window_cu_q_lens,
         distribution,
+        plan,
         sm_scale=sm_scale,
         k_scale=k_scale,
+        chunk=chunk,
+        return_lse=True,
     )
     out_c, lse_c = _attend_lse(
         q,
