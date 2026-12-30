@@ -160,5 +160,34 @@ def test_block_topk_selection_plan_resident_accounts_for_fetched_vector():
     assert exact_plan is not None and exact_plan[-2] is True and exact_plan[-1] == 1
 
 
+@pytest.mark.parametrize(
+    "shape,stride,expected",
+    [
+        ((16, 72, 128), 36, (32, 33, 128, 33, 36)),
+        ((16, 40, 128), 40, (16, 33, 128, 33, 40)),
+        ((1173 * 36, 128), 36, (1173, 33, 128, 33, 36)),
+        ((1173 * 40, 128), 40, (1173, 33, 128, 33, 40)),
+    ],
+)
+def test_fp8_cache_layout_accepts_tpu_contiguous_int32_shapes(shape, stride, expected):
+    from sglang_tpu.kernels.index_selection.fp8.pages import cache_layout
+
+    assert cache_layout(shape, jnp.dtype(jnp.int32), page_stride=stride) == expected
+
+
+@pytest.mark.parametrize(
+    "shape,stride",
+    [
+        ((16, 36, 128), 36),
+        ((16, 33, 128), None),
+    ],
+)
+def test_fp8_cache_layout_rejects_unaligned_3d_int32_dim1(shape, stride):
+    from sglang_tpu.kernels.index_selection.fp8.pages import cache_layout
+
+    with pytest.raises(ValueError, match="multiple of 8"):
+        cache_layout(shape, jnp.dtype(jnp.int32), page_stride=stride)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

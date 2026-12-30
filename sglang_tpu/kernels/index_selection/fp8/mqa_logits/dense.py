@@ -107,7 +107,8 @@ class _DenseKernel:
                 semaphores[4],
             )
         raw = kv_cache if kv_cache.dtype == jnp.int32 else kv_cache.bitcast(jnp.int32)
-        self.pool = raw.reshape(pages * row_stride, TOKENS_PER_ROW)
+        flat_shape = (pages * row_stride, TOKENS_PER_ROW)
+        self.pool = raw if raw.shape == flat_shape else raw.reshape(flat_shape)
         self.weights = pltpu.annotate(weights, no_store=True)
         self.keys = keys
         self.tokens, self.heads, self.dim = self.q.shape

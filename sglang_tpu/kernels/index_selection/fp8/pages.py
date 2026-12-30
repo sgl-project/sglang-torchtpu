@@ -7,6 +7,7 @@ Byte b of field f at slot t is stored at cache[page, f, b, t].
 
 WORD_BYTES = 4
 TOKENS_PER_ROW = 128
+TPU_SUBLANE_ALIGN = 8
 
 
 def key_fields(head_dim: int) -> int:
@@ -38,8 +39,9 @@ def cache_layout(
     Args:
         shape: Cache tensor shape — either tight packed bytes
             ``uint8 [pages, fields, 4, page_size]`` or word-row-padded
-            ``int32 [full_pages, rows_per_full, 128]`` / ``int32 [total_rows, 128]``
-            used when full pages are aligned to TPU ``(8, 128)`` HBM tiles.
+            ``int32 [full_pages, rows_per_full, 128]`` (with ``rows_per_full``
+            divisible by 8 for contiguous TPU ``(8, 128)`` HBM tiling) or
+            flat ``int32 [total_rows, 128]``.
         dtype: Cache element dtype (JAX, NumPy, or PyTorch).
         page_stride: Word rows between consecutive physical index pages. Required
             for padded ``int32`` caches when multiple subpages share a root page;
@@ -62,6 +64,13 @@ def cache_layout(
         and shape[-1] == TOKENS_PER_ROW
         and str(dtype).endswith("int32")
     ):
+        if len(shape) == 3 and shape[1] % TPU_SUBLANE_ALIGN != 0:
+            raise ValueError(
+                f"3D int32 packed FP8 cache dim 1 ({shape[1]}) must be a multiple of "
+                f"{TPU_SUBLANE_ALIGN} for contiguous TPU ({TPU_SUBLANE_ALIGN}, "
+                f"{TOKENS_PER_ROW}) HBM tiling; pass a 2D [total_rows, "
+                f"{TOKENS_PER_ROW}] view or {TPU_SUBLANE_ALIGN}-row-aligned full pages"
+            )
         fields = key_fields(head_dim)
         total_rows = shape[0] if len(shape) == 2 else shape[0] * shape[1]
         default_stride = fields if len(shape) == 2 else shape[1]

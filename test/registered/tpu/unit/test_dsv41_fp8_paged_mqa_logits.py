@@ -66,8 +66,14 @@ def _poison_unused_tail_slots(pool, table, lengths, owners, page_size):
                 pool[phys, -1, :, :] = neg_nan_bytes
 
 
-def _pack_int32_padded(pool, page_stride):
-    """Pack uint8 [pages, fields, 4, 128] into padded int32 [pages, page_stride, 128]."""
+def _pack_int32_padded(pool, page_stride, rows_per_full=None):
+    """Pack uint8 [pages, fields, 4, 128] into a TPU-contiguous padded int32 cache.
+
+    Returns flat ``[pages * page_stride, 128]`` when ``rows_per_full is None``,
+    or 3D ``[full_pages, rows_per_full, 128]`` when full pages group multiple
+    subpages to align dim 1 to TPU ``(8, 128)`` HBM tiles (e.g. ``72`` for
+    ``page_stride=36``, ``40`` for ``page_stride=40``).
+    """
     pages, fields, _, page_size = pool.shape
     assert page_size == 128
     live_words = (
@@ -75,11 +81,19 @@ def _pack_int32_padded(pool, page_stride):
         .view(np.int32)
         .reshape(pages, fields, page_size)
     )
+    if rows_per_full is None:
+        total_pages = pages
+    else:
+        assert rows_per_full % page_stride == 0
+        subpages_per_full = rows_per_full // page_stride
+        total_pages = -(-pages // subpages_per_full) * subpages_per_full
     padded = np.full(
-        (pages, page_stride, page_size), np.int32(0x7FC00000), dtype=np.int32
+        (total_pages, page_stride, page_size), np.int32(0x7FC00000), dtype=np.int32
     )
-    padded[:, :fields, :] = live_words
-    return padded
+    padded[:pages, :fields, :] = live_words
+    if rows_per_full is None:
+        return padded.reshape(total_pages * page_stride, page_size)
+    return padded.reshape(total_pages // subpages_per_full, rows_per_full, page_size)
 
 
 def _run_and_verify(
@@ -90,6 +104,7 @@ def _run_and_verify(
     reuse_keys=False,
     block_maxima=0,
     page_stride=None,
+    rows_per_full=None,
     seed=7,
 ):
     rng = np.random.default_rng(seed)
@@ -106,7 +121,9 @@ def _run_and_verify(
     pool, dequantized = _pack(keys, pages, page_size)
     _poison_unused_tail_slots(pool, table, lengths, owners, page_size)
     cache_arr = (
-        _pack_int32_padded(pool, page_stride) if page_stride is not None else pool
+        _pack_int32_padded(pool, page_stride, rows_per_full=rows_per_full)
+        if page_stride is not None
+        else pool
     )
     tokens = len(lengths)
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
@@ -196,8 +213,13 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
 
 
 @pytest.mark.parametrize("block_maxima", [0, 8])
-@pytest.mark.parametrize("page_stride", [36, 40])
-def test_paged_mqa_logits_padded_int32_page_stride(page_stride, block_maxima):
+@pytest.mark.parametrize(
+    "page_stride,rows_per_full",
+    [(36, None), (36, 72), (40, None), (40, 40)],
+)
+def test_paged_mqa_logits_padded_int32_page_stride(
+    page_stride, rows_per_full, block_maxima
+):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
     _run_and_verify(
@@ -205,8 +227,31 @@ def test_paged_mqa_logits_padded_int32_page_stride(page_stride, block_maxima):
         max_model_len=50000,
         block_maxima=block_maxima,
         page_stride=page_stride,
+        rows_per_full=rows_per_full,
         seed=17,
     )
+
+
+def test_paged_mqa_logits_rejects_unaligned_3d_int32_page_stride():
+    q = jnp.zeros((2, 32, 128), jnp.float8_e4m3fn)
+    kv_cache = jnp.zeros((4, 36, 128), jnp.int32)
+    weights = jnp.ones((2, 32), jnp.float32)
+    lengths = jnp.array([128, 128], jnp.int32)
+    table = jnp.array([[0, 1]], jnp.int32)
+    qsl = jnp.array([0, 2], jnp.int32)
+    with pytest.raises(ValueError, match="multiple of 8"):
+        fp8_paged_mqa_logits(
+            q,
+            kv_cache,
+            weights,
+            lengths,
+            table,
+            query_start_loc=qsl,
+            max_model_len=256,
+            q_scale=jnp.ones_like(weights),
+            query_size=2,
+            page_stride=36,
+        )
 
 
 @pytest.mark.parametrize(

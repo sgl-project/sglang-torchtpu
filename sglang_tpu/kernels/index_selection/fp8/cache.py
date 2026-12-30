@@ -203,7 +203,8 @@ def _write_sorted_packed_pages(
         sem,
     ):
         raw = output if output.dtype == jnp.int32 else output.bitcast(jnp.int32)
-        words = raw.reshape(num_pages * row_stride, TOKENS_PER_ROW)
+        flat_shape = (num_pages * row_stride, TOKENS_PER_ROW)
+        words = raw if raw.shape == flat_shape else raw.reshape(flat_shape)
         pid = pl.program_id(0)
         lanes = jnp.arange(TOKENS_PER_ROW)
 
