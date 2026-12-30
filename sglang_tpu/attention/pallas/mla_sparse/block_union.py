@@ -1242,15 +1242,17 @@ def _pair_score_kernel_bf16(
 
     def run(extra, size):
         # A step's pieces before the last are full; the last may be a partial tail.
+        # In a split-slot block any piece may end in pads, and cnt counts whole pieces.
         sources = [(*slots[k], PIECE) for k in range(extra)] + [(*slots[extra], size)]
+        split = split_ref is not None
         pieces = [
             _piece_keys(
                 nope_ref=nope_ref,
                 rope_ref=rope_ref,
                 mem_ref=mem_ref,
-                live_n=cnt - (local + i) * PIECE,
+                live_n=None if split else cnt - (local + i) * PIECE,
                 size=n,
-                zero_tail=i == len(sources) - 1,
+                zero_tail=split or i == len(sources) - 1,
                 head_major=head_major,
                 base=base,
             )
@@ -1264,7 +1266,7 @@ def _pair_score_kernel_bf16(
                 nope_ref=nope_ref,
                 rope_ref=rope_ref,
                 mem_ref=mem_ref,
-                live_n=cnt - (local + extra) * PIECE,
+                live_n=None,
                 size=size,
                 zero_tail=True,
                 head_major=head_major,
@@ -1280,7 +1282,7 @@ def _pair_score_kernel_bf16(
                 f_prev=m[at, :],
                 acc_prev=acc[at, :],
                 l_prev=l[at, :],
-                values=[k[:, :NOPE_DIM] for k, _, _ in halves[half]],
+                values=[v for v, _, _ in halves[half]],
                 scores=s,
             )
             s = s_next
@@ -1346,32 +1348,55 @@ def _fp8_nope(nope_ref, size, base=0):
     return pltpu.bitcast(nope.reshape(size, NOPE_DIM), FP8)
 
 
+def _zero_nope_tail(nope, live_n, size):
+    """FP8 ``nope`` [size, NOPE_DIM] with rows from ``live_n`` on zeroed, four rows per int32."""
+    # Byte k of word row g is key 4 * g + k. An FP8 select needs four times the registers.
+    d = live_n - lax.broadcasted_iota(jnp.int32, (size // 4, _TC_LANES), 0) * 4
+    rem = jnp.clip(d, 0, 3)
+    mask = jnp.where(d >= 4, jnp.int32(-1), (jnp.int32(1) << (rem * 8)) - 1)
+    x = pltpu.bitcast(nope, jnp.int32)
+    x = jnp.concatenate(
+        [x[:, c : c + _TC_LANES] & mask for c in range(0, NOPE_DIM, _TC_LANES)],
+        axis=-1,
+    )
+    return pltpu.bitcast(x, FP8)
+
+
 def _piece_keys(
     *, nope_ref, rope_ref, mem_ref, live_n, size, zero_tail, head_major=False, base=0
 ):  # fmt: skip
     """A piece's first ``size`` keys for _pair_score_kernel_bf16, from key ``base``
-    of the refs: FP8 keys, their transpose and the live mask ``bool[BLOCK, 1, size]``
-    (``head_major``: ``[2, 1, BLOCK, size]``, by row half)."""
+    of the refs: FP8 nope values ``[size, NOPE_DIM]``, transposed FP8 keys
+    ``[head_dim, size]``, and the live mask ``bool[BLOCK, 1, size]``
+    (``head_major``: ``[2, 1, BLOCK, size]``, by row half). ``live_n`` None (a
+    split-slot piece): live keys come first and pads have membership word 0."""
+    words = mem_ref[pl.ds(base, size)]
     nope = _fp8_nope(nope_ref, size, base=base)
     rope = pltpu.bitcast(rope_ref[pl.ds(base, size), :], FP8)
-    k = jnp.concatenate([nope, rope], axis=-1)
+    k_t = jnp.concatenate([nope, rope], axis=-1).T
     if zero_tail:
-        # Padding slots hold arbitrary cache rows: zero them (0 * NaN in PV).
-        k = jnp.where(lax.broadcasted_iota(jnp.int32, k.shape, 0) < live_n, k, 0)
+        # Padding slots hold arbitrary cache rows: zero the PV value rows
+        # (0 * NaN in PV); QK already masks pad columns via ``live``.
+        ln = live_n
+        if ln is None:
+            ln = jnp.sum((words[None, :] != 0).astype(jnp.int32), axis=1, keepdims=True)
+        nope = _zero_nope_tail(nope, ln, size)
     if head_major:
         # Per row half, its tokens' masks twice: one BF16 tile of a 2-head row pair.
         shape = (2, 1, BLOCK, size)
         qi = lax.broadcasted_iota(jnp.int32, shape, 0) * (BLOCK // 2)
         qi = qi + lax.broadcasted_iota(jnp.int32, shape, 2) % (BLOCK // 2)
-        si = lax.broadcasted_iota(jnp.int32, shape, 3)
-        word = mem_ref[pl.ds(base, size)].reshape(1, 1, 1, size)
-        member = jnp.bitwise_and(jnp.right_shift(word, qi), 1) == 1
-        return k, k.T, member & (si < live_n)
+        member = (
+            jnp.bitwise_and(jnp.right_shift(words.reshape(1, 1, 1, size), qi), 1) == 1
+        )
+        if live_n is not None:
+            member = member & (lax.broadcasted_iota(jnp.int32, shape, 3) < live_n)
+        return nope, k_t, member
     qi = lax.broadcasted_iota(jnp.int32, (BLOCK, size), 0)
-    si = lax.broadcasted_iota(jnp.int32, (BLOCK, size), 1)
-    words = mem_ref[pl.ds(base, size)][None, :]
-    member = jnp.bitwise_and(jnp.right_shift(words, qi), 1) == 1
-    return k, k.T, (member & (si < live_n))[:, None, :]
+    member = jnp.bitwise_and(jnp.right_shift(words[None, :], qi), 1) == 1
+    if live_n is not None:
+        member = member & (lax.broadcasted_iota(jnp.int32, (BLOCK, size), 1) < live_n)
+    return nope, k_t, member[:, None, :]
 
 
 def _bf16_flash_update(*, f_prev, acc_prev, l_prev, values, scores):
