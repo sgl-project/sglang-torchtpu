@@ -18,6 +18,7 @@
 
 import dataclasses
 import enum
+import math
 from typing import Any, ClassVar
 
 import jax
@@ -135,6 +136,9 @@ class GDNConfig:
     # KDA only: the small weights arrive as one f32 array (see
     # memory_ref.unpack_kda_weights) instead of three kernel operands.
     packed_weights: bool = False
+    # KDA only (with packed_weights): fuse sigmoid-gated RMSNorm (o_norm) into
+    # the kernel output epilogue with this epsilon.
+    onorm_eps: float | None = None
     # Short convolution only (sconv_wrapper): no recurrent state, b, a or SiLU;
     # out = (conv(x) [+ x_t]) * output_scale.
     conv_only: bool = False
@@ -242,6 +246,8 @@ class GDNConfig:
             return f"sconv_{kind}_{self.mode.value}{suffix}"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
+        if self.onorm_eps is not None:
+            suffix += "_onorm"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
@@ -253,6 +259,8 @@ class GDNConfig:
             # GDN / KDA kernels keep the metadata they had before the sconv fields.
             for name in ("conv_only", "use_residual", "output_scale", "dynamic"):
                 del cfgs_dict[name]
+        if self.onorm_eps is None:
+            del cfgs_dict["onorm_eps"]
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -273,6 +281,12 @@ class GDNConfig:
     # wrapper sizes the tile against the same factor.
     DEFAULT_VMEM_FRACTION: ClassVar[float] = 0.80
     WINDOWED_VMEM_FRACTION: ClassVar[float] = 0.90
+    # Headroom and floor for right-sized scoped VMEM limits on decode/verify
+    # kernels (see get_vmem_limit_bytes). Leaves XLA's memory-space assignment
+    # persistent VMEM room to keep weight prefetches in flight across the call.
+    SCOPED_VMEM_RATIO: ClassVar[float] = 1.35
+    SCOPED_VMEM_MARGIN_BYTES: ClassVar[int] = 6 * 1024 * 1024
+    MIN_SCOPED_VMEM_BYTES: ClassVar[int] = 16 * 1024 * 1024
     # 64 MiB TPU v7x VMEM capacity where dynamic tile timings were calibrated;
     # capping heuristic sizing here prevents larger-VMEM chips from picking
     # untimed tiles.
@@ -295,8 +309,16 @@ class GDNConfig:
         cls,
         window_size: int = 1,
         vmem_capacity_bytes: int | None = None,
+        estimated_bytes: int | None = None,
     ) -> int:
-        """Returns the VMEM limit for a kernel keeping window_size checkpoints."""
+        """Returns the VMEM limit for a kernel keeping window_size checkpoints.
+
+        When ``estimated_bytes`` is provided, right-sizes the scoped VMEM limit
+        above the kernel's estimated working set (rounded up to 1 MiB and
+        clamped between ``MIN_SCOPED_VMEM_BYTES`` and the chip's fraction
+        ceiling) so XLA's memory-space assignment retains VMEM room for
+        overlapping weight prefetches across the kernel.
+        """
         capacity = (
             pltpu.get_tpu_info().vmem_capacity_bytes
             if vmem_capacity_bytes is None
@@ -305,7 +327,15 @@ class GDNConfig:
         fraction = (
             cls.WINDOWED_VMEM_FRACTION if window_size > 1 else cls.DEFAULT_VMEM_FRACTION
         )
-        return int(fraction * capacity)
+        ceiling = int(fraction * capacity)
+        if estimated_bytes is None:
+            return ceiling
+        mib = 1 << 20
+        raw = math.ceil(
+            cls.SCOPED_VMEM_RATIO * estimated_bytes + cls.SCOPED_VMEM_MARGIN_BYTES
+        )
+        rounded = ((raw + mib - 1) // mib) * mib
+        return min(ceiling, max(cls.MIN_SCOPED_VMEM_BYTES, rounded))
 
     @classmethod
     def get_tiling_vmem_limit_bytes(cls, window_size: int = 1) -> int:

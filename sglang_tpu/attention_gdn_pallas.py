@@ -153,6 +153,8 @@ def build_gdn_pallas_op():
         read_offsets: Optional[jax.Array] = None,
         num_spec_tokens: int = 0,
         max_mixed_tile_size: Optional[int] = None,
+        onorm_gate: Optional[jax.Array] = None,
+        onorm_eps: Optional[float] = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         conv_dim = n_kq * d_k * 2 + n_v * d_v
         if fused_qkvg:
@@ -205,6 +207,8 @@ def build_gdn_pallas_op():
                 track_end=track_end,
                 num_spec_tokens=num_spec_tokens,
                 max_mixed_tile_size=max_mixed_tile_size,
+                onorm_gate=onorm_gate,
+                onorm_eps=onorm_eps,
             )
         # Flatten the ((conv, rec), out) return so the bridge can alias the two
         # state buffers (outputs 0, 1) back onto the donated inputs (args 3, 4).
@@ -222,9 +226,9 @@ def build_gdn_pallas_op():
         _wrapped,
         name=f"jax_{op_name}",
         # n_kq, n_v, d_k, d_v, kernel_size, kda, gate_lower_bound, batched_only,
-        # prefill_only, fused_qkvg, num_spec_tokens and max_mixed_tile_size are
-        # static.
-        static_argnums=(13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28),
+        # prefill_only, fused_qkvg, num_spec_tokens, max_mixed_tile_size and
+        # onorm_eps are static.
+        static_argnums=(13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 27, 28, 30),
         donate_argnums=(3, 4),
         input_output_aliases={3: 0, 4: 1},
         warn_deprecated=False,
@@ -264,6 +268,8 @@ def build_gdn_pallas_op():
         track_end: Optional[torch.Tensor] = None,
         read_offsets: Optional[torch.Tensor] = None,
         num_spec_tokens: int = 0,
+        onorm_gate: Optional[torch.Tensor] = None,
+        onorm_eps: Optional[float] = None,
     ) -> torch.Tensor:
         # Second half of the CPU-mesh export guard (see `_wrapped`). Mosaic
         # lowering queries TPU metadata again (`_check_block_mappings` ->
@@ -295,6 +301,7 @@ def build_gdn_pallas_op():
             track_indices,
             track_end,
             read_offsets,
+            onorm_gate,
         )
         chunk_cap = _mamba_chunk_cap()
         key = (
@@ -311,6 +318,7 @@ def build_gdn_pallas_op():
             fused_qkvg,
             num_spec_tokens,
             chunk_cap,
+            onorm_eps,
         )
         if key in _exported_shapes:
             _new_conv, _new_rec, output = jax_kernel(
@@ -343,6 +351,8 @@ def build_gdn_pallas_op():
                 read_offsets,
                 num_spec_tokens,
                 chunk_cap,
+                onorm_gate,
+                onorm_eps,
             )
         else:
             with (
@@ -379,6 +389,8 @@ def build_gdn_pallas_op():
                     read_offsets,
                     num_spec_tokens,
                     chunk_cap,
+                    onorm_gate,
+                    onorm_eps,
                 )
             _exported_shapes.add(key)
         return output
@@ -412,6 +424,8 @@ def build_gdn_pallas_op():
         track_end: Optional[torch.Tensor] = None,
         read_offsets: Optional[torch.Tensor] = None,
         num_spec_tokens: int = 0,
+        onorm_gate: Optional[torch.Tensor] = None,
+        onorm_eps: Optional[float] = None,
     ) -> torch.Tensor:
         num_tokens = qkv.shape[0]
         return qkv.new_empty((num_tokens, n_v, d_v))

@@ -28,6 +28,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.attention.pallas.gdn import config
+from sglang_tpu.kda_layout import kda_packed_dt_bias_is_horizontal
 
 
 @jax.tree_util.register_dataclass
@@ -42,6 +43,7 @@ class ConvWeightsRef:
 class GDNWeightsRef:
     a_log: Any
     dt_bias: Any
+    onorm_w: Any | None = None
 
 
 @jax.tree_util.register_dataclass
@@ -201,15 +203,25 @@ def unpack_metadata(packed_ref: jax.Array, layout: tuple) -> MetadataRef:
 
 def unpack_kda_weights(packed_ref: jax.Array, cfg: config.GDNConfig) -> WeightRefs:
     """WeightRefs viewing the packed f32 array (layout:
-    hardware_backend/tpu/kda_layout.kda_packed_weights_shape)."""
-    k, n_v = cfg.kernel_size, cfg.num_v_heads
+    sglang_tpu.kda_layout.kda_packed_weights_shape)."""
+    k, n_v, d_k = cfg.kernel_size, cfg.num_v_heads, cfg.kq_head_dim
+    if kda_packed_dt_bias_is_horizontal(cfg.dim_size, n_v, d_k):
+        dt_bias = packed_ref.at[pl.ds(k, 1), pl.ds(0, n_v * d_k)]
+        a_log_row = k + 1
+    else:
+        dt_bias = packed_ref.at[pl.ds(k, n_v), pl.ds(0, d_k)]
+        a_log_row = k + n_v
+    onorm_w = None
+    if cfg.onorm_eps is not None:
+        onorm_w = packed_ref.at[pl.ds(a_log_row + 1, 1), pl.ds(0, cfg.v_head_dim)]
     return WeightRefs(
         conv=ConvWeightsRef(
             weight=packed_ref.at[pl.ds(0, k), pl.ds(0, cfg.dim_size)], bias=None
         ),
         gdn=GDNWeightsRef(
-            a_log=packed_ref.at[k + n_v, pl.ds(0, n_v)],
-            dt_bias=packed_ref.at[pl.ds(k, n_v), pl.ds(0, cfg.kq_head_dim)],
+            a_log=packed_ref.at[a_log_row, pl.ds(0, n_v)],
+            dt_bias=dt_bias,
+            onorm_w=onorm_w,
         ),
     )
 
@@ -253,9 +265,16 @@ class BaseBufferedRef(pltpu.BufferedRef):
         )
 
 
+def _bf16_sub_align() -> int:
+    """Sublane-aligned row step for 2D bf16 HBM/VMEM DMAs (16 on 8-sublane TPUs)."""
+    return pltpu.get_tpu_info().num_sublanes * 2
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class InBufferedRef(BaseBufferedRef):
+    is_2d_bf16: bool = dataclasses.field(default=False, metadata=dict(static=True))
+
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
         assert self.window_ref is not None
@@ -263,6 +282,25 @@ class InBufferedRef(BaseBufferedRef):
         sem = self.sem_recvs.at[slot]
         vmem_ref = self.window_ref.at[slot]
         p_id = grid_indices[0]
+
+        if self.is_2d_bf16:
+            sub_align = _bf16_sub_align()
+            for idx in range(self.cfg.seq_tile_size):
+                r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
+                r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+                start_block = r_base // sub_align
+                end_block = (r_base + r_size + sub_align - 1) // sub_align
+                r_aligned = pl.multiple_of(start_block * sub_align, sub_align)
+                dma_rows = pl.multiple_of(
+                    jnp.where(r_size > 0, end_block - start_block, 0) * sub_align,
+                    sub_align,
+                )
+                pltpu.make_async_copy(
+                    src_ref.at[pl.ds(r_aligned, dma_rows)],
+                    vmem_ref.at[idx, pl.ds(0, dma_rows)],
+                    sem,
+                ).start()
+            return
 
         for idx in range(self.cfg.seq_tile_size):
             r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
@@ -280,6 +318,20 @@ class InBufferedRef(BaseBufferedRef):
         sem = self.sem_recvs.at[slot]
         vmem_ref = self.window_ref.at[slot]
         p_id = grid_indices[0]
+
+        if self.is_2d_bf16:
+            sub_align = _bf16_sub_align()
+            dma_blocks = 0
+            for idx in range(self.cfg.seq_tile_size):
+                r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
+                r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+                start_block = r_base // sub_align
+                end_block = (r_base + r_size + sub_align - 1) // sub_align
+                dma_blocks += jnp.where(r_size > 0, end_block - start_block, 0)
+            dma_rows = pl.multiple_of(dma_blocks * sub_align, sub_align)
+            wait_ref = vmem_ref.at[0, pl.ds(0, dma_rows)]
+            pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+            return
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
@@ -837,6 +889,34 @@ def create_conv_allocs(
     return qkv_alloc, out_alloc, conv_in_alloc, conv_out_alloc
 
 
+def create_onorm_gate_alloc(
+    metadata_ref: MetadataRef,
+    onorm_gate_ref: jax.Array,
+    cfg: config.GDNConfig,
+) -> InBufferedRef:
+    """Double-buffered o_norm gate tile: 2D bf16 or [seq, chunk, n_v, d_v]."""
+    if onorm_gate_ref.ndim == 2 and onorm_gate_ref.dtype == jnp.bfloat16:
+        sub_align = _bf16_sub_align()
+        vmem_rows = pl.cdiv(cfg.chunk_size + sub_align - 1, sub_align) * sub_align
+        gate_shape = (cfg.seq_tile_size, vmem_rows, cfg.v_dim_size)
+        return InBufferedRef.input(
+            spec=_tile_spec(cfg, gate_shape),
+            dtype_or_type=onorm_gate_ref,
+            buffer_count=cfg.num_buffers,
+            use_lookahead=False,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+            is_2d_bf16=True,
+        )
+    gate_shape = (
+        cfg.seq_tile_size,
+        cfg.chunk_size,
+        cfg.num_v_heads,
+        cfg.v_head_dim,
+    )
+    return create_input_alloc(metadata_ref, onorm_gate_ref, gate_shape, cfg)
+
+
 def create_allocs(
     metadata_ref: MetadataRef,
     qkv_ref: jax.Array,
@@ -873,11 +953,34 @@ def create_allocs(
     if cfg.state_out_buffers != cfg.num_buffers and cfg.state_plan is not None:
         raise ValueError("state_out_buffers applies to dense states only.")
 
-    qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
-    b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
+    qkv_is_2d_bf16 = qkv_ref.ndim == 2 and qkv_ref.dtype == jnp.bfloat16
+    b_is_2d_bf16 = b_ref.ndim == 2 and b_ref.dtype == jnp.bfloat16
+    a_is_2d_bf16 = a_ref.ndim == 2 and a_ref.dtype == jnp.bfloat16
+    if qkv_is_2d_bf16 or b_is_2d_bf16 or a_is_2d_bf16:
+        sub_align = _bf16_sub_align()
+        vmem_rows_2d_bf16 = (
+            pl.cdiv(cfg.chunk_size + sub_align - 1, sub_align) * sub_align
+        )
+    else:
+        vmem_rows_2d_bf16 = 0
+
+    qkv_shape = (
+        (cfg.seq_tile_size, vmem_rows_2d_bf16, cfg.dim_size)
+        if qkv_is_2d_bf16
+        else (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
+    )
+    b_shape = (
+        (cfg.seq_tile_size, vmem_rows_2d_bf16, cfg.aligned_num_v_heads)
+        if b_is_2d_bf16
+        else (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
+    )
     # Same shape as b under GDN; under KDA the gate is per-channel, so it is
     # d_k times wider (see GDNConfig.gate_dim).
-    a_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
+    a_shape = (
+        (cfg.seq_tile_size, vmem_rows_2d_bf16, cfg.aligned_gate_dim)
+        if a_is_2d_bf16
+        else (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
+    )
 
     out_shape = (
         cfg.seq_tile_size,
@@ -905,9 +1008,15 @@ def create_allocs(
         cfg=cfg,
         metadata_ref=metadata_ref,
     )
-    qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
-    b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
-    a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
+    qkv_alloc = in_buffered_partial(
+        spec=qkv_spec, dtype_or_type=qkv_ref, is_2d_bf16=qkv_is_2d_bf16
+    )
+    b_alloc = in_buffered_partial(
+        spec=b_spec, dtype_or_type=b_ref, is_2d_bf16=b_is_2d_bf16
+    )
+    a_alloc = in_buffered_partial(
+        spec=a_spec, dtype_or_type=a_ref, is_2d_bf16=a_is_2d_bf16
+    )
 
     out_alloc = OutBufferedRef.output(
         spec=block_spec_partial(block_shape=out_shape),

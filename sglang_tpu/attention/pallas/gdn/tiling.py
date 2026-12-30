@@ -32,14 +32,19 @@ def decode_tile_target(
     n_v: int,
     tile_sizes: tuple[int, ...] = GDNConfig.DECODE_TILE_SIZES,
     step_cost_in_head_transfers: int = 16,
+    window_size: int = 1,
 ) -> int:
-    """Returns the largest candidate T with T^2 * n_v <= K * num_seqs, else 1.
+    """Returns the largest candidate T balancing step overhead and state DMA, else 1.
 
     Each grid step pays a fixed pipeline overhead across (num_seqs / T) steps,
-    while the unoverlapped first state fetch and last write-back scale with
-    T * n_v. Balancing those terms gives T^2 * n_v <= K * num_seqs, where K
-    (step_cost_in_head_transfers) is the step overhead in per-head state
-    transfers.
+    while the unoverlapped first state fetch (1 checkpoint) and last write-back
+    (window_size checkpoints) grow with window_size. At window_size=1 this
+    reduces to T^2 * n_v <= K * num_seqs, where K (step_cost_in_head_transfers)
+    is the step overhead in per-head state transfers. For multi-checkpoint
+    verify windows (window_size > 1), scaling the head-transfer term by
+    (5 + window_size) / 6 (= 1.5x at window_size=4) via exact integer
+    arithmetic and capping T <= 4 keeps verify DMA-pipelined without hitting
+    high-tile VMEM cliffs.
 
     Args:
       num_seqs: Upper bound on active sequences in the decode batch.
@@ -47,12 +52,22 @@ def decode_tile_target(
       tile_sizes: Candidate sequence tile sizes in descending order.
       step_cost_in_head_transfers: Per-step pipeline overhead in per-head state
         transfers (K).
+      window_size: Number of state checkpoints written per sequence in decode
+        (1 for plain decode, num_spec_tokens + 1 for speculative verify).
 
     Returns:
       Target decode sequence tile size T.
     """
     budget = step_cost_in_head_transfers * num_seqs
-    return next((t for t in tile_sizes if t * t * n_v <= budget), 1)
+    return next(
+        (
+            t
+            for t in tile_sizes
+            if (window_size == 1 or t <= 4)
+            and t * t * n_v * (5 + window_size) <= 6 * budget
+        ),
+        1,
+    )
 
 
 def align_to(x: int, alignment: int) -> int:
@@ -514,7 +529,10 @@ def get_tile_sizes(
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
         )
-        decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
+        decode_tile_size = min(
+            decode_tile_target(active_num_seqs, n_v, window_size=window_size),
+            vmem_fit,
+        )
 
     if mixed_tile_size is None or mixed_tile_size <= 0:
         # Keep the VMEM-fitted prefill chunk invariant across token buckets and

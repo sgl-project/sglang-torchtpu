@@ -123,20 +123,26 @@ def chunked_kda_per_seq(
     # validates: the activated gate is <= 0, i.e. `gate_lower_bound` is
     # negative when given.
     #
-    # TODO(alynie): a bounded gate could take the factored path on the
-    # diagonal too, collapsing the rank-4 [H, BC, BC, K] VPU contraction into
-    # one more GEMM. The largest exponent that produces is the spread of
-    # g_cumsum across one sub-block, |lower_bound| * (block_size - 1): 75 at
-    # -5.0 and block_size=16, against float32's exp overflow at ~88.7. The
-    # headroom is thin and scales with block_size -- 32 gives 155 and
-    # overflows even bounded -- so it needs a guard on
-    # `triangular_block_size` as well as on the bound.
+    # For a bounded gate (`gate_lower_bound < 0`), the per-sub-block spread is
+    # bounded, so the diagonal can take the factored MXU path as well.
+    # Anchoring at the sub-block midpoint `g_row[:, block_size // 2 : ...]`
+    # halves the maximum positive exponent to
+    # `|gate_lower_bound| * (block_size // 2)` (40.0 at -5.0 and
+    # block_size=16, well below float32's exp overflow at ~88.7). Guarding on
+    # `<= 70.0` keeps both factors safely inside float32's normal range for
+    # every causal pair and falls back to the exact VPU path for unbounded
+    # gates or larger sub-blocks.
     block_size = min(cfg.triangular_block_size, cfg.chunk_size)
     assert cfg.chunk_size % block_size == 0, (
         f"chunk_size ({cfg.chunk_size}) must be divisible by "
         f"triangular block_size ({block_size})"
     )
     num_blocks = cfg.chunk_size // block_size
+    use_factored_diag = (
+        cfg.gate_lower_bound is not None
+        and cfg.gate_lower_bound < 0
+        and abs(cfg.gate_lower_bound) * (block_size // 2) <= 70.0
+    )
 
     identity_chunk = jnp.eye(cfg.chunk_size, dtype=jnp.float32)
     causal_mask_block = (
@@ -158,6 +164,7 @@ def chunked_kda_per_seq(
 
         aqk_col_blocks = []
         L_interaction_blocks = []
+        L_diag = None
 
         for c_b in range(num_blocks):
             c_start, c_end = c_b * block_size, (c_b + 1) * block_size
@@ -185,15 +192,37 @@ def chunked_kda_per_seq(
                 L_interaction_blocks.append(b_L)
 
             elif c_b == r_b:
-                # Diagonal: exact pairwise differences on the VPU. [H, BC,
-                # BC, K].
-                delta_g = g_row[:, :, None, :] - g_col[:, None, :, :]
-                decay_diag = jnp.exp(jnp.minimum(delta_g, 0.0))
-                k_col_decayed = k_col[:, None, :, :] * decay_diag
+                if use_factored_diag:
+                    # Bounded diagonal: midpoint-anchored factored MXU GEMM.
+                    # [H, 2*BC, K] @ [H, BC, K]^T -> [H, 2*BC, BC], computing
+                    # both Aqk[r_b, r_b] and L[r_b, r_b] in one instruction.
+                    mid = block_size // 2
+                    g_mid = g_row[:, mid : mid + 1, :]
+                    exp_pos = jnp.exp(g_row - g_mid)
+                    exp_neg = jnp.exp(g_mid - g_row)
 
-                # Exact channel contraction: sum_k (q[r] * k[c] * decay).
-                b_aqk = jnp.sum(q_row[:, :, None, :] * k_col_decayed, axis=-1)
-                b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
+                    qk_diag_merged = jnp.concat(
+                        [q_row * exp_pos, (k_row * beta_row) * exp_pos], axis=1
+                    )
+                    k_diag_scaled = k_row * exp_neg
+                    gemm_out = jax.lax.dot(
+                        qk_diag_merged,
+                        k_diag_scaled,
+                        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+                        preferred_element_type=jnp.float32,
+                    )
+                    b_aqk, L_diag = jnp.split(gemm_out, 2, axis=1)
+                    b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
+                else:
+                    # Diagonal: exact pairwise differences on the VPU. [H, BC,
+                    # BC, K].
+                    delta_g = g_row[:, :, None, :] - g_col[:, None, :, :]
+                    decay_diag = jnp.exp(jnp.minimum(delta_g, 0.0))
+                    k_col_decayed = k_col[:, None, :, :] * decay_diag
+
+                    # Exact channel contraction: sum_k (q[r] * k[c] * decay).
+                    b_aqk = jnp.sum(q_row[:, :, None, :] * k_col_decayed, axis=-1)
+                    b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
                 aqk_col_blocks.append(b_aqk)
 
             else:
@@ -235,17 +264,22 @@ def chunked_kda_per_seq(
             if i == 0:
                 x_row = rhs_row
             else:
-                # Pairwise channel decay against strictly preceding
-                # tokens in this sub-block.
-                delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
-                k_decayed_prev = k_row[:, :i, :] * jnp.exp(jnp.minimum(delta_g_i, 0.0))
+                if L_diag is not None:
+                    L_row_i = L_diag[:, i, :i]  # [H, i]
+                else:
+                    # Pairwise channel decay against strictly preceding
+                    # tokens in this sub-block.
+                    delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
+                    k_decayed_prev = k_row[:, :i, :] * jnp.exp(
+                        jnp.minimum(delta_g_i, 0.0)
+                    )
 
-                # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
-                L_row_i = jnp.sum(
-                    (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
-                    * k_decayed_prev,
-                    axis=-1,
-                )  # [H, i]
+                    # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
+                    L_row_i = jnp.sum(
+                        (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
+                        * k_decayed_prev,
+                        axis=-1,
+                    )  # [H, i]
 
                 # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
                 solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
@@ -377,7 +411,9 @@ def recurrent_kda(
     a_log: jax.Array,
     dt_bias: jax.Array,
     cfg: config.GDNConfig,
-) -> tuple[jax.Array, jax.Array]:
+    *,
+    state_out_ref: jax.Ref | None = None,
+) -> tuple[jax.Array, jax.Array | None]:
     """Run the token recurrence and retain one state per verify position.
 
     BATCHED speculative decode sets ``chunk_size == window_size`` so every
@@ -385,7 +421,33 @@ def recurrent_kda(
     one-token window. Invalid ragged tail rows have q/k/v/beta zeroed and a
     unit decay, therefore their output is zero and their state is unchanged;
     memory_ref only writes checkpoints belonging to real rows.
+
+    When ``state_out_ref`` is provided (dense batched decode/verify), each
+    retained checkpoint is streamed directly into ``state_out_ref`` inside the
+    token loop (preserving full cross-head batching across ``seq_tile_size *
+    num_v_heads`` while avoiding holding all ``window_size`` checkpoints live
+    across tokens and the caller's ``o_norm`` epilogue), and ``(out, None)`` is
+    returned.
     """
+    w_start = cfg.chunk_size - cfg.window_size
+    if state_out_ref is not None:
+        if w_start < 0:
+            raise ValueError(
+                f"window_size ({cfg.window_size}) exceeds "
+                f"chunk_size ({cfg.chunk_size})"
+            )
+        expected_state_out_shape = (
+            cfg.seq_tile_size,
+            cfg.window_size,
+            cfg.num_v_heads,
+            cfg.kq_head_dim,
+            cfg.v_head_dim,
+        )
+        if state_out_ref.shape != expected_state_out_shape:
+            raise ValueError(
+                f"state_out_ref shape {state_out_ref.shape} != expected "
+                f"{expected_state_out_shape}"
+            )
     mask_dtype = compute_gdn.get_mask_dtype(cfg.dtypes.compute)
     iota = jax.lax.broadcasted_iota(
         mask_dtype, (cfg.seq_tile_size, 1, cfg.chunk_size, 1, 1), 2
@@ -481,7 +543,17 @@ def recurrent_kda(
         # changing there and trailing checkpoints repeat the state of the last
         # real token. Checkpoints of the positions dropped here are dead code
         # that the compiler eliminates.
-        if c_idx >= cfg.chunk_size - cfg.window_size:
-            state_list.append(state)
+        if c_idx >= w_start:
+            if state_out_ref is not None:
+                w_idx = c_idx - w_start
+                for idx in range(cfg.seq_tile_size):
+                    state_out_ref[idx, w_idx] = state[idx].astype(
+                        state_out_ref.dtype
+                    )
+            else:
+                state_list.append(state)
 
-    return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+    out = jnp.stack(out_list, axis=1)
+    if state_out_ref is not None:
+        return out, None
+    return out, jnp.stack(state_list, axis=1)

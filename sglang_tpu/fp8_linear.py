@@ -614,8 +614,13 @@ def register_static_fp8_gemv_op() -> None:
         def _op(
             x: jax.Array, w: jax.Array, out_scale: jax.Array, inv_x: jax.Array
         ) -> jax.Array:
+            rows_pad = _static_fp8_gemv.padded_rows(x.shape[0])
             return _static_fp8_gemv.static_fp8_gemv_jax(
-                x, w, out_scale, inv_x, _static_fp8_gemv.block_k(x.shape[1], w.shape[1])
+                x,
+                w,
+                out_scale,
+                inv_x,
+                _static_fp8_gemv.block_k(x.shape[1], w.shape[1], rows_pad),
             )
 
         def _fake(x, w, out_scale, inv_x):
@@ -628,12 +633,13 @@ def register_static_fp8_gemv_op() -> None:
         def _op_vw(
             x: jax.Array, w: jax.Array, out_scale: jax.Array, inv_x: jax.Array
         ) -> jax.Array:
+            rows_pad = _static_fp8_gemv.padded_rows(x.shape[0])
             return _static_fp8_gemv.static_fp8_gemv_jax(
                 x,
                 w,
                 out_scale,
                 inv_x,
-                _static_fp8_gemv.block_k(x.shape[1], w.shape[1]),
+                _static_fp8_gemv.block_k(x.shape[1], w.shape[1], rows_pad),
                 vmem_weight=True,
             )
 
@@ -649,7 +655,11 @@ def static_fp8_gemv_with_weight(
     """``w``'s Pallas GEMV reading ``weight`` (a copy of ``w.weight``, e.g.
     already prefetched into VMEM) instead of ``w.weight``; None when the Pallas
     GEMV does not apply to ``x``."""
-    if not _static_fp8_gemv_eligible(x, w) or weight.shape != w.weight.shape:
+    if (
+        not _static_fp8_gemv_eligible(x, w)
+        or x.shape[0] > _static_fp8_gemv._ROWS
+        or weight.shape != w.weight.shape
+    ):
         return None
     out = _STATIC_FP8_GEMV_VW_OP(x, weight, w.out_scale, w.inv_x)
     return out[:, : w.n_out] if w.n_out else out
@@ -664,11 +674,15 @@ def _static_fp8_gemv_eligible(x: torch.Tensor, w: StaticFp8Weight) -> bool:
     return (
         _STATIC_FP8_GEMV_READY
         and x.dim() == 2
+        and w.weight.dim() == 2
         and 0 < x.shape[0] <= _static_fp8_gemv.MAX_TOKENS
         and x.dtype == torch.bfloat16
         # The binder pads N to a 128 multiple only when the op is registered.
         and w.weight.shape[1] % 128 == 0
-        and _static_fp8_gemv.block_k(x.shape[1], w.weight.shape[1]) > 0
+        and _static_fp8_gemv.block_k(
+            x.shape[1], w.weight.shape[1], _static_fp8_gemv.padded_rows(x.shape[0])
+        )
+        > 0
     )
 
 
