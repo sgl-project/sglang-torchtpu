@@ -58,7 +58,6 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel, process_model_config
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-from sglang_tpu import shared_slice
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
@@ -493,7 +492,10 @@ def _experts_quant_config(
 
     Muse NVFP4 excludes only the first and last layers.
     """
-    if quant_config is None and shared_slice.spec() is not None:
+    from sglang_tpu.tpu_platform import get_shared_slice_bootstrap
+
+    bootstrap = get_shared_slice_bootstrap()
+    if quant_config is None and bootstrap is not None and bootstrap.spec() is not None:
         if _use_megakernel():
             raise ValueError(
                 "BF16 experts on SGLANG_TPU_SHARED_SLICE require "
@@ -1191,7 +1193,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         # Disk reloads and rollback still require complete, global expert stacks.
         self._load_weights(
-            weights, incremental=isinstance(weights, shared_slice.SharedSliceBucket)
+            weights, incremental=bool(getattr(weights, "incremental", False))
         )
 
     def _load_weights(

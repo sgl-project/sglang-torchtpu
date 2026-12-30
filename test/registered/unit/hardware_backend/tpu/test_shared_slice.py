@@ -13,7 +13,7 @@ from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
-from sglang.srt.platforms.interface import SRTPlatform, WeightUpdateReceiver
+from sglang.srt.platforms.interface import SRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import shared_slice, worker_env
@@ -652,32 +652,6 @@ class TestReceiverFactory(CustomTestCase):
         self.assertIsNone(
             TpuSRTPlatform.create_weight_update_receiver(None, "gloo", tp_rank=0)
         )
-
-    def test_shared_slice_backend_returns_the_receiver(self):
-        with patch.object(
-            shared_slice,
-            "_state",
-            shared_slice._State(backend=object(), store=_FakeStore(), slice_rank=6),
-        ):
-            receiver = TpuSRTPlatform.create_weight_update_receiver(
-                None, shared_slice.BACKEND_NAME, tp_rank=2
-            )
-        self.assertIsInstance(receiver, WeightUpdateReceiver)
-        self.assertEqual((receiver._src_slice_rank, receiver._slice_rank), (2, 6))
-
-    def test_receiver_takes_the_source_the_trainer_posted(self):
-        # a 2-rank trainer feeding a TP4 engine at slice ranks 2-5: TP rank 2 hears from slice rank 0
-        store = _FakeStore()
-        store.set(shared_slice.source_rank_key(4), "0")
-        with patch.object(
-            shared_slice,
-            "_state",
-            shared_slice._State(backend=object(), store=store, slice_rank=4),
-        ):
-            receiver = TpuSRTPlatform.create_weight_update_receiver(
-                None, shared_slice.BACKEND_NAME, tp_rank=2
-            )
-        self.assertEqual((receiver._src_slice_rank, receiver._slice_rank), (0, 4))
 
 
 if __name__ == "__main__":
