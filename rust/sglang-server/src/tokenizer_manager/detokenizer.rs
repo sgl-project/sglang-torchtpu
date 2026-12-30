@@ -22,6 +22,7 @@
 //!   ChunkEvent{finish:Some}  -> step ids -> delta -> final frame
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::message::detok::DetokMsg;
 use crate::message::finish_reason::Matched;
@@ -135,6 +136,7 @@ impl DetokenizerBackend {
 
 struct DetokState {
     sink: ResponseSink,
+    first_output_at: Option<Instant>,
     /// `return_text_in_logprobs`: whether to decode this request's logprob token
     /// ids to text (in this shard) for the `[logprob, token_id, text]` tuples.
     decode_logprob_text: bool,
@@ -202,6 +204,7 @@ impl Runnable for DetokenizerWorker {
                         rid.clone(),
                         DetokState {
                             sink,
+                            first_output_at: None,
                             decode_logprob_text,
                             no_stop_trim,
                             decoder: self.backend.new_decoder(skip_special_tokens),
@@ -383,6 +386,11 @@ fn handle_chunk(
     ev.stop_token_trimmed = stop_token_trimmed;
 
     if finished {
+        // A slow client can delay polling either output. Stamp both here,
+        // carrying them only on the terminal chunk, not on every token.
+        let now = Instant::now();
+        ev.extras.get_or_insert_default().output_times =
+            Some((st.first_output_at.unwrap_or(now), now));
         // The Done frame *is* the final frame: Finalizing → Completed.
         let sent = st.sink.try_send(ResponseItem::Done(ev)).is_ok();
         let _ = st.fsm.apply(if sent {
@@ -392,6 +400,7 @@ fn handle_chunk(
         });
         table.remove(&rid);
     } else {
+        st.first_output_at.get_or_insert_with(Instant::now);
         // Every intermediate chunk emits its delta frame. A failed send means the
         // client can't receive it — `Closed` (gone) or `Full` (backpressure: not
         // reading fast enough). Either way we can't buffer unboundedly, and
@@ -466,6 +475,7 @@ mod tests {
             Rid::from("1"),
             DetokState {
                 sink: ResponseSink::Local(tx),
+                first_output_at: None,
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
@@ -537,6 +547,7 @@ mod tests {
             Rid::from("d1"),
             DetokState {
                 sink: ResponseSink::Local(tx),
+                first_output_at: None,
                 decode_logprob_text: false,
                 no_stop_trim: false,
                 decoder: None,
@@ -583,6 +594,7 @@ mod tests {
         let mut table = HashMap::new();
         let state = |tx| DetokState {
             sink: ResponseSink::Local(tx),
+            first_output_at: None,
             decode_logprob_text: false,
             no_stop_trim: false,
             decoder: None,
@@ -625,6 +637,18 @@ mod tests {
             "bob must not receive alice's tokens"
         );
         assert_eq!(table.len(), 2, "neither registration evicted the other");
+
+        let between = Instant::now();
+        let mut last = chunk("alice", 33);
+        last.finish_reason =
+            serde_json::from_value(serde_json::json!({"type":"length", "length":2})).unwrap();
+        handle_chunk(&mut table, last, &DetokenizerBackend::Skip, &tm_tx);
+        let before_poll = Instant::now();
+        let ResponseItem::Done(out) = rx_a.try_recv().unwrap() else {
+            panic!("expected Done")
+        };
+        let (first, finished) = out.extras.unwrap().output_times.unwrap();
+        assert!(first <= between && between <= finished && finished <= before_poll);
     }
 
     /// Drive a final (`finish_reason`) chunk through `handle_chunk` in skip mode and
@@ -642,6 +666,7 @@ mod tests {
                 sink: ResponseSink::Local(tx),
                 decode_logprob_text: false,
                 no_stop_trim,
+                first_output_at: None,
                 decoder: None, // skip mode → output_ids passthrough
                 fsm: RequestState::Queued,
             },
@@ -711,6 +736,7 @@ mod tests {
                     sink: ResponseSink::Local(tx),
                     decode_logprob_text: false,
                     no_stop_trim,
+                    first_output_at: None,
                     decoder: backend.new_decoder(skip_special_tokens),
                     fsm: RequestState::Queued,
                 },

@@ -9,7 +9,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::app::AppState;
 use super::auth::DeclaredRoute;
@@ -49,9 +49,8 @@ use sglang_api_types::api::v1 as api;
 /// API-local timing for one request.
 ///
 /// Python records time-to-first-token on the first output batch and end-to-end
-/// latency when that request finishes. Keep both measurements here even though
-/// `/generate` currently exposes only `e2e_latency`; this avoids putting
-/// API-only timestamps onto scheduler messages.
+/// latency when that request finishes. Keep these API-only timestamps off
+/// scheduler messages.
 #[derive(Clone, Debug)]
 pub(super) struct RequestTiming {
     // TODO: Move request lifecycle timing into a dedicated tracing/metrics
@@ -110,14 +109,16 @@ impl RequestTiming {
 /// started for it.
 pub(super) struct RequestState {
     timing: RequestTiming,
+    /// The engine's first and final output, before the HTTP response queue.
+    output_times: Option<(Instant, Instant)>,
     /// The scheduler's decode latency, sent for a finished non-streaming
     /// request: this frontend sees that request's first output only up to
     /// `SGLANG_FORCE_STREAM_INTERVAL` tokens late, not when its first token
     /// was sampled.
     scheduler_decode_latency: Option<Duration>,
-    /// Metrics are on, so the terminal frame reports the decode throughput
-    /// after the scheduler's request stats, as Python's TokenizerManager does.
-    report_decode_throughput: bool,
+    /// Report timing and decode throughput on the terminal frame, as
+    /// Python's TokenizerManager does with `--enable-metrics`.
+    report_metrics: bool,
     /// The output token logprobs the request has returned so far, for the
     /// hook's terminal view.
     output_token_logprobs: usize,
@@ -141,8 +142,9 @@ impl RequestState {
     ) -> Self {
         Self {
             timing,
+            output_times: None,
             scheduler_decode_latency: None,
-            report_decode_throughput: state.server_args.metrics.is_some(),
+            report_metrics: state.server_args.metrics.is_some(),
             output_token_logprobs: 0,
             customized_info: CustomizedInfoState::default(),
             hook: state.generate_hook.as_ref().map(|hook| RequestHook {
@@ -163,7 +165,10 @@ impl RequestState {
     fn finish(&mut self, terminal: &mut CoreOutput) {
         self.customized_info
             .observe(terminal.take_customized_info());
+        // Keep e2e_latency and the hook on the HTTP clock. A slow client can
+        // delay polling, so the engine timestamps use the detokenizer instead.
         self.timing.observe_terminal_output();
+        self.output_times = terminal.extras.as_deref().and_then(|e| e.output_times);
         self.scheduler_decode_latency = terminal.scheduler_decode_latency();
         self.count_output_token_logprobs(terminal);
     }
@@ -189,10 +194,53 @@ impl RequestState {
             .or_else(|| self.timing.decode_latency())
     }
 
+    /// Project the start onto the wall clock once. Both intervals stay on
+    /// the monotonic clock, so a first and only output shares its finish stamp.
+    fn add_time_stats(
+        &self,
+        stats: &mut serde_json::Map<String, serde_json::Value>,
+        mode: FrameMode,
+        scheduler: Option<&RequestStats>,
+    ) {
+        let (first_output, elapsed) = match self.output_times {
+            Some((first, last)) => (
+                first.duration_since(self.timing.created_at),
+                last.duration_since(self.timing.created_at),
+            ),
+            None => self
+                .timing
+                .terminal_latencies()
+                .expect("a terminal frame has complete request timing"),
+        };
+        let received = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the system clock is after the Unix epoch")
+            .saturating_sub(self.timing.created_at.elapsed())
+            .as_secs_f64();
+        let finished = received + elapsed.as_secs_f64();
+        // Non-streaming outputs can be batched. Use the scheduler's actual
+        // first-token stamp, not finish minus a duration that excludes egress.
+        let mut first = first_output.as_secs_f64();
+        if mode == FrameMode::Unary
+            && let Some(RequestStats(scheduler)) = scheduler
+            && let Some(stamp) = scheduler
+                .get("prefill_finished_time")
+                .or_else(|| scheduler.get("decode_prebuilt_finish_time"))
+                .and_then(serde_json::Value::as_f64)
+            && received < stamp
+            && stamp <= finished
+        {
+            first = stamp - received;
+        }
+        stats.insert("request_received_ts".into(), received.into());
+        stats.insert("request_finished_ts".into(), finished.into());
+        stats.insert("first_token_latency".into(), first.into());
+    }
+
     /// One frame as the client receives it, from `output`: the request's
     /// cumulative output, or one step's delta in an incremental stream. The
     /// schema's keys, then a finished request's stats, then the
-    /// `customized_info` keys it reports, then the hook's keys.
+    /// `customized_info` keys it reports, then the hook's keys and frontend timing.
     fn frame(
         &mut self,
         mut output: CoreOutput,
@@ -208,7 +256,7 @@ impl RequestState {
             None
         };
         let mut request_stats = output.take_request_stats();
-        if self.report_decode_throughput
+        if self.report_metrics
             && let Some(RequestStats(stats)) = request_stats.as_mut()
             && let Some(throughput) = decode_throughput(decode_latency, output.completion_tokens)
         {
@@ -227,8 +275,17 @@ impl RequestState {
             frames.annotate(&info, &mut added);
             keys = Some(Box::new(added));
         }
+        // Frontend timing is independent of the scheduler stats (which can
+        // be absent) and must not change what the terminal hook receives.
+        if finished && self.report_metrics {
+            self.add_time_stats(
+                &mut keys.get_or_insert_default().meta_info,
+                mode,
+                request_stats.as_ref(),
+            );
+        }
         let hook = self.hook.as_ref().map(|request| &request.hook);
-        let hook_keys = keys.as_deref().map(|keys| &keys.meta_info);
+        let added_keys = keys.as_deref().map(|keys| &keys.meta_info);
         let stats_keys = request_stats.as_ref().map(|RequestStats(stats)| stats);
         let customized_info = self.customized_info.report(mode, |key| {
             if hook.is_some_and(|hook| hook.consumes_customized_info_key(key)) {
@@ -236,7 +293,7 @@ impl RequestState {
             }
             let repeated = SCHEMA_META_INFO_KEYS.contains(&key)
                 || stats_keys.is_some_and(|stats| stats.contains_key(key))
-                || hook_keys.is_some_and(|keys| keys.contains_key(key));
+                || added_keys.is_some_and(|keys| keys.contains_key(key));
             if repeated && !REPEATED_KEY_WARNED.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     key,
@@ -419,7 +476,7 @@ impl serde::Serialize for ReportedCustomizedInfo {
 
 /// One native `/generate` frame: the `api.v1` frame, then in its `meta_info`
 /// a finished request's stats, the request's `customized_info` keys and the
-/// keys a model package's hook added.
+/// keys a model package's hook or the frontend added.
 #[derive(Debug)]
 pub(super) struct NativeFrame {
     frame: api::GenerateResponse,
@@ -1354,8 +1411,9 @@ mod tests {
                     time_to_first_token: None,
                     e2e_latency: None,
                 },
+                output_times: None,
                 scheduler_decode_latency: None,
-                report_decode_throughput: false,
+                report_metrics: false,
                 output_token_logprobs: 0,
                 customized_info: CustomizedInfoState::default(),
                 hook: None,
@@ -2684,6 +2742,7 @@ mod tests {
     /// reach its terminal frame only, after the schema's keys and before the
     /// hook's, with the decode throughput when metrics are on; a request whose
     /// terminal output carries no stats (an older scheduler) reports neither.
+    /// The frontend's terminal timestamps need only metrics, not scheduler stats.
     /// The hook starts from each item's request, the HTTP headers and the
     /// sampling params the client sent for it (without the launch-time
     /// preferred ones), and sees each terminal frame once. An HTTP layer's
@@ -2831,6 +2890,7 @@ mod tests {
                 "sampling_params": sampling_params,
             });
             let layer_work = Duration::from_secs(5);
+            let before = SystemTime::now() - layer_work;
             let request = Request::builder()
                 .method("POST")
                 .uri("/generate")
@@ -2892,6 +2952,36 @@ mod tests {
                         e2e_latency >= layer_work.as_secs_f64(),
                         "{case}: {e2e_latency}"
                     );
+                }
+                for key in [
+                    "request_received_ts",
+                    "request_finished_ts",
+                    "first_token_latency",
+                ] {
+                    assert_eq!(meta.contains_key(key), terminal && metrics, "{case}: {key}");
+                }
+                if terminal && metrics {
+                    let received = meta["request_received_ts"].as_f64().unwrap();
+                    let finished = meta["request_finished_ts"].as_f64().unwrap();
+                    let first = meta["first_token_latency"].as_f64().unwrap();
+                    let epoch = |t: SystemTime| t.duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+                    assert!(received >= epoch(before) - 0.001, "{case}");
+                    assert!(finished <= epoch(SystemTime::now()) + 0.001, "{case}");
+                    assert!(
+                        (finished - received - e2e_latency.unwrap()).abs() < 1e-6,
+                        "{case}"
+                    );
+                    assert!(first > 0.0 && received + first <= finished, "{case}");
+                    if stream {
+                        assert!(first >= layer_work.as_secs_f64(), "{case}");
+                    }
+                    if stream && hook {
+                        let decode = meta["decode_s"].as_f64().unwrap();
+                        assert!(
+                            (first + decode - e2e_latency.unwrap()).abs() < 1e-9,
+                            "{case}"
+                        );
+                    }
                 }
                 let stats = terminal && index == 0;
                 assert_eq!(meta.get("num_retractions").is_some(), stats, "{case}");
@@ -3470,6 +3560,67 @@ mod tests {
         }
     }
 
+    /// The HTTP consumer polls long after both outputs. The stream must use
+    /// their enqueue times, and unary must use an in-range scheduler stamp.
+    #[tokio::test]
+    async fn engine_times_exclude_response_backlog() {
+        for (stream, key, offset, use_scheduler) in [
+            (true, "prefill_finished_time", 1.0, false),
+            (false, "prefill_finished_time", 1.0, true),
+            (false, "decode_prebuilt_finish_time", 1.5, true),
+            (false, "prefill_finished_time", -1.0, false),
+            (false, "decode_prebuilt_finish_time", 4.0, false),
+        ] {
+            let (tx, rx) = mpsc::channel(2);
+            let (mut call, mut request) = timed_call(10, rx);
+            request.report_metrics = true;
+            let start = Instant::now() - Duration::from_secs(5);
+            request.timing = RequestTiming::starting_at(start);
+            let received = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+                - 5.0;
+            let ResponseItem::Done(mut chunk) = done(10, "b") else {
+                unreachable!()
+            };
+            chunk.extras = Some(Box::new(crate::message::response::ChunkExtras {
+                output_times: Some((
+                    start + Duration::from_secs(2),
+                    start + Duration::from_secs(3),
+                )),
+                request_stats: Some(RequestStats(serde_json::Map::from_iter([(
+                    key.into(),
+                    (received + offset).into(),
+                )]))),
+                decode_latency: (!stream).then_some(0.25),
+                ..Default::default()
+            }));
+            tx.send(frame(10, "a")).await.unwrap();
+            tx.send(ResponseItem::Done(chunk)).await.unwrap();
+            let value = if stream {
+                let frames = generation_event_stream(vec![(call, request)], false, false);
+                futures::pin_mut!(frames);
+                parse(&frames.next().await.unwrap())
+            } else {
+                serde_json::to_value(drain_unary_frame(&mut call, "r", request).await.unwrap())
+                    .unwrap()
+            };
+            let meta = &value["meta_info"];
+            // The terminal hook uses HTTP e2e_latency to reconstruct receipt
+            // from poll time. It must still include the two seconds in queue.
+            assert!(meta["e2e_latency"].as_f64().unwrap() >= 5.0);
+            let received = meta["request_received_ts"].as_f64().unwrap();
+            assert!((meta["request_finished_ts"].as_f64().unwrap() - received - 3.0).abs() < 1e-6);
+            let first = meta["first_token_latency"].as_f64().unwrap();
+            if use_scheduler {
+                assert_eq!(received + first, meta[key].as_f64().unwrap());
+            } else {
+                assert_eq!(first, 2.0);
+            }
+        }
+    }
+
     /// The native unary response uses the same names and meanings as Python's
     /// TokenizerManager metadata, and adds e2e_latency only on the terminal
     /// result. The timer is seconds from normalized-request acceptance through
@@ -3502,8 +3653,9 @@ mod tests {
         };
         let request = RequestState {
             timing,
+            output_times: None,
             scheduler_decode_latency: None,
-            report_decode_throughput: false,
+            report_metrics: false,
             output_token_logprobs: 0,
             customized_info: CustomizedInfoState::default(),
             hook: None,
@@ -3524,8 +3676,9 @@ mod tests {
         );
         assert!(
             value["meta_info"].get("ttft").is_none()
-                && value["meta_info"].get("time_to_first_token").is_none(),
-            "TTFT is recorded internally but is not part of this PR's API"
+                && value["meta_info"].get("time_to_first_token").is_none()
+                && value["meta_info"].get("first_token_latency").is_none(),
+            "first-token timing is absent with metrics off"
         );
     }
 
@@ -4030,10 +4183,13 @@ mod tests {
 
     /// The single-request shape (`with_index=false`, one receiver) omits the
     /// `index` field entirely, and still terminates with `[DONE]`.
+    /// Its only token arrives at the finish, even without scheduler stats.
     #[tokio::test]
     async fn single_shape_omits_index() {
         let (tx, rx) = mpsc::channel(8);
-        let calls = vec![timed_call(10, rx)];
+        let (call, mut request) = timed_call(10, rx);
+        request.report_metrics = true;
+        let calls = vec![(call, request)];
         let stream = generation_event_stream(calls, false, false);
         futures::pin_mut!(stream);
 
@@ -4041,7 +4197,9 @@ mod tests {
         let v = parse(&stream.next().await.unwrap());
         assert_eq!(v["text"], "hi");
         assert!(v.get("index").is_none(), "single response has no index");
-        assert!(v["meta_info"]["e2e_latency"].as_f64().unwrap() >= 0.010);
+        let meta = &v["meta_info"];
+        assert!(meta["e2e_latency"].as_f64().unwrap() >= 0.010);
+        assert_eq!(meta["first_token_latency"], meta["e2e_latency"]);
 
         assert_eq!(stream.next().await.unwrap(), "[DONE]");
     }
