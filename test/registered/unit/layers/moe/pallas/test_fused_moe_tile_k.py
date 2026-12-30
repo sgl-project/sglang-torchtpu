@@ -10,10 +10,10 @@ The regression under test: ``calculate_tiling`` rejects a ``tile_k`` that
 straddles rhs quantization blocks, but the tuned-lookup and pinned tile paths
 bypass it. A straddling tile_k does not fail loudly -- ``IndexMaps``
 ``rhs_scale_index_map`` just loads the wrong scale window for every
-``k_id >= 1``. NVFP4 is the exposed case: ``TUNED_BLOCK_SIZES`` carries no fp4
-entries, so every NVFP4 call falls through to the heuristic, and the heuristic
-returns ``tile_k`` values (e.g. 1280 for ``size_k=5120``) that are neither a
-multiple nor a divisor of the 512 block size.
+``k_id >= 1``. NVFP4 is the exposed case: a ``TUNED_BLOCK_SIZES`` miss falls
+through to the heuristic, and the heuristic returns ``tile_k`` values (e.g. 1280
+for ``size_k=5120``) that are neither a multiple nor a divisor of the 512 block
+size.
 """
 
 from types import SimpleNamespace

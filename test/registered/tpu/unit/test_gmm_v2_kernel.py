@@ -496,5 +496,48 @@ class TestGmmV2ThreeDScales(unittest.TestCase):
         self.assertTrue(bool(jnp.array_equal(y3, y4)), "3-D scales differ from 4-D")
 
 
+@unittest.skipUnless(_has_tpu_via_jax(), _SKIP_REASON)
+class TestGmmV2DeepSeekV41Tile(unittest.TestCase):
+    def test_down_projection(self):
+        """DeepSeek-V4.1 Flash's packed FP4 down projection takes one tile per expert
+        at every pinned size, with the values of the default tile: empty and short
+        groups, one that ends at the tile and one over three tiles."""
+        from sglang_tpu.moe.pallas.fused_moe_op import _gmm2_tile_source
+        from sglang_tpu.moe.pallas.gmm_v2 import TileSizes, gmm_v2
+
+        k, n, experts = 2560, 5120, 48
+        spec = jax.ShapeDtypeStruct
+        w2 = spec((experts, k // 2, n), jnp.uint8)
+        w2_scale = spec((experts, k // 512, 1, n), jnp.float32)
+        for rows_per_rank in (8, 16, 32, 64, 48, 96, 192, 384, 512, 1024, 2048):
+            lhs = spec((8 * rows_per_rank * 6, k), jnp.bfloat16)
+            tiles = _gmm2_tile_source(lhs, w2, w2_scale, experts, w2_packed=True)
+            with self.subTest(rows_per_rank=rows_per_rank):
+                self.assertEqual(tiles, TileSizes(128, k, n))
+
+        group_sizes = jnp.array([0, 1, 77, 128, 300, 0, 6], jnp.int32)
+        groups = group_sizes.shape[0]
+        key_l, key_r, key_s = jax.random.split(jax.random.key(0), 3)
+        lhs = jax.random.normal(key_l, (512, k), jnp.bfloat16)
+        rhs = jax.random.randint(key_r, (groups, k // 2, n), 0, 256, jnp.uint8)
+        scale = jax.random.uniform(
+            key_s, (groups, k // 512, 1, n), jnp.float32, 0.005, 0.02
+        )
+        pinned, default = (
+            gmm_v2(
+                lhs,
+                rhs,
+                group_sizes,
+                rhs_scale=scale,
+                preferred_element_type=jnp.bfloat16,
+                maybe_quantize_lhs=True,
+                packed_fp4=True,
+                tile_info=tile_info,
+            )
+            for tile_info in (TileSizes(128, k, n), TileSizes(512, 512, 1280))
+        )
+        self.assertTrue(bool(jnp.array_equal(pinned, default)))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -511,6 +511,18 @@ TUNED_BLOCK_SIZES = {
         256 * 8,
         256 * 16,
     ),
+    # DeepSeek-V4.1 Flash's packed FP4 down projection at EP8, measured on gmm_v2. The
+    # default cuts K at the 512-row scale blocks and N in four: 20 tiles per expert.
+    # Rows are 8 ranks x bucket x top-6: decode batches, DSpark verify batches (6 rows
+    # per request), prefill chunks.
+    **{
+        (8 * rows * 6, 2560, 5120, 48, 48, "bfloat16", "float4_e2m1fn", 512): (
+            128,
+            2560,
+            5120,
+        )
+        for rows in (8, 16, 32, 64, 48, 96, 192, 384, 512, 1024, 2048)
+    },
 }
 
 # Same key, measured on gmm_v2 itself (VMEM fit included). The only entries
