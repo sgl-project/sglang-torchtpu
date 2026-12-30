@@ -33,9 +33,10 @@
   mla_sparse/block_union.py): its SparseCore union lists against numpy, and the
   unsharded plain and dual-bank ops against the per-query path within 2 bf16 ulp
   (same keys per query, another accumulation order); a batch whose blocks span
-  two requests falls back and is bit-equal. SGLANG_TPU_DSA_BLOCK_UNION_FP8
-  (FP8 QK and PV in its scoring) stays within bounds of float64 and reaches
-  both ops; head counts without whole FP8 tiles keep BF16, bit for bit.
+  two requests falls back and is bit-equal, but the last request may end inside
+  a block. SGLANG_TPU_DSA_BLOCK_UNION_FP8 (FP8 QK and PV in its scoring) stays
+  within bounds of float64 and reaches both ops; head counts without whole FP8
+  tiles keep BF16, bit for bit.
 
 * SGLANG_TPU_DSA_HEAD_MAJOR_ATTN: the head-major query kernel, the ops on a
   head-major query (union, band, fallbacks) and mla_vc_quant's head-major latent
@@ -995,6 +996,25 @@ class TestBlockUnion(CustomTestCase):
                     _f32(got[name][0])[: c["real"]], _f32(ref[name][0])[: c["real"]]
                 )
 
+    def test_last_request_may_end_inside_a_block(self):
+        """The batch takes the union path, its open block is as close to float64 as
+        the others, and the padding rows after it (NaN queries, no picks) and the
+        unwritten NaN keys behind it do not reach the output."""
+        for requests, seed in (([(3000, 377)], 11), ([(3000, 256), (100, 101)], 12)):
+            c = make_case(requests, 384, seed=seed)
+            real, seq = c["real"], len(requests) - 1
+            end = sum(requests[-1])
+            pages = c["page_indices"].reshape(NUM_SEQS, -1)
+            c["nope"][pages[seq, end // PAGE], end % PAGE :] = np.nan
+            c["q"][real:] = np.nan
+            c["rows"][real:] = -1  # as the indexer returns them
+            ref = reference(c)
+            out, _ = union_out(c, 0)  # asserts the union path
+            whole = real // 16 * 16
+            with self.subTest(requests=requests):
+                self.assertLess(rel_l2(out[:whole], ref[:whole]), 0.004)
+                self.assertLess(rel_l2(out[whole:], ref[whole:]), 0.004)
+
     def test_fallback_counter_mirrors_the_plan(self):
         """SGLANG_TPU_DEBUG_DSA_UNION_FALLBACK's predicate is union_plan's ok:
         blocks inside requests (union path), a block across two requests, and
@@ -1004,6 +1024,7 @@ class TestBlockUnion(CustomTestCase):
 
         cases = (
             ([(5000, 512), (300, 400)], 72, True),
+            ([(5000, 512), (300, 405)], 72, True),
             ([(5000, 500), (300, 400)], 72, False),
             ([(60000, 1024)], 480, False),
         )
