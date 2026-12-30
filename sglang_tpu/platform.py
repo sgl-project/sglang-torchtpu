@@ -49,7 +49,8 @@ class TpuOOTPlatform(TpuSRTPlatform):
         # model_runner.py calls this at module import on the OOT path, in every
         # process and before the per-rank TPU env exists; the worker bootstrap
         # (TpuSRTPlatform.prepare_worker) calls it again; that call is the real one.
-        if os.environ.get(_WORKER_BOOTSTRAP_MARKER) is None:
+        # In an embedded engine's process, init_embedded_backend is the real one.
+        if os.environ.get(_WORKER_BOOTSTRAP_MARKER) is None and not self._embedded:
             logger.debug("Deferring TPU backend init to the worker bootstrap.")
             return
         super().init_backend()
