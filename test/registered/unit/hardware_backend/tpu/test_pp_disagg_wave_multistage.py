@@ -18,6 +18,7 @@ maybe_stub_sgl_kernel()
 import torch  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import scheduler_pp_mixin  # noqa: E402
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E402
 from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
@@ -140,11 +141,13 @@ class Fabric:
         return SimpleNamespace(result=result)
 
 
-def stage(fabric, rank, mode, schedule, depth):
+def stage(fabric, rank, mode, schedule, depth, *, shutdown=False):
     scheduler = SchedulerPPMixin()
     # Every stage shares this process, so each thread reads its own topology.
     scheduler.test_parallel = SimpleNamespace(
         pp_size=fabric.size,
+        dp_size=2 if shutdown else 1,
+        attn_dp_enabled=False,
         pp_rank=rank,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
@@ -158,6 +161,8 @@ def stage(fabric, rank, mode, schedule, depth):
     step = [-1]
     processed = []
     scheduler.disaggregation_mode = mode
+    scheduler.gracefully_exit = False
+    scheduler.world_group = SimpleNamespace(cpu_group=None)
     scheduler.waiting_queue = []
     scheduler.disagg_prefill_transfer_queue = []
     scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(kv_manager=Mock())
@@ -215,6 +220,8 @@ def stage(fabric, rank, mode, schedule, depth):
             fabric.steps[rank] = step[0]
         data = ["requests", step[0]] if rank == 0 else fabric.receive(rank, "raw")
         assert data == ["requests", step[0]], (rank, step[0], data)
+        if shutdown and step[0] == len(schedule):
+            scheduler.gracefully_exit = True
         return data
 
     scheduler.ingest_requests = receive_requests
@@ -318,15 +325,22 @@ def stage(fabric, rank, mode, schedule, depth):
                 if len(fabric.done) == fabric.size:
                     fabric.stop.set()
 
-    scheduler.on_idle = idle
+    scheduler.on_idle = idle if not shutdown else Mock()
+    scheduler.is_fully_idle = lambda: (
+        processed == expected and wave.owed == 0 and wave.pending is None
+    )
     return scheduler, wave
 
 
 class TestMultiStageDisaggregatedWave(unittest.TestCase):
     @parameterized.expand([(1,), (2,)])
     def test_pp8_cold_start_lone_prompt_idle_restart_and_prebuilt(self, depth):
-        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
-            with self.subTest(mode=mode):
+        for mode, shutdown in (
+            (DisaggregationMode.PREFILL, False),
+            (DisaggregationMode.DECODE, False),
+            (DisaggregationMode.PREFILL, True),
+        ):
+            with self.subTest(mode=mode, shutdown=shutdown):
                 forward = (
                     ForwardMode.EXTEND
                     if mode == DisaggregationMode.PREFILL
@@ -341,8 +355,18 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                     )
                 fabric = Fabric(8)
                 stages = [
-                    stage(fabric, rank, mode, schedule, depth) for rank in range(8)
+                    stage(fabric, rank, mode, schedule, depth, shutdown=shutdown)
+                    for rank in range(8)
                 ]
+                stopped = threading.Barrier(fabric.size, timeout=10)
+
+                def agree(flags, group, op):
+                    # Every stage must arrive after its last result and send.
+                    self.assertTrue(shutdown)
+                    self.assertEqual(flags, [1])
+                    stopped.wait()
+                    self.assertEqual(fabric.control_waits, fabric.control_sends)
+                    return flags
 
                 def run(scheduler):
                     stage_parallel.value = scheduler.test_parallel
@@ -353,6 +377,12 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                             else scheduler.event_loop_pp_disagg_decode
                         )
                         loop()
+                        self.assertTrue(shutdown and scheduler.gracefully_exit)
+                        self.assertTrue(scheduler.is_fully_idle())
+                        with fabric.lock:
+                            fabric.done.add(stage_parallel.value.pp_rank)
+                            if len(fabric.done) == fabric.size:
+                                fabric.stop.set()
                     except Stopped:
                         pass
                     except Exception as exc:
@@ -362,6 +392,10 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
 
                 stage_parallel = threading.local()
                 with (
+                    envs.SGLANG_RUST_SERVER.override(shutdown),
+                    patch.object(
+                        scheduler_pp_mixin, "all_reduce_flags", side_effect=agree
+                    ),
                     # The PP loop fences on torch.accelerator.current_stream();
                     # CPU CI has no accelerator, so stub it like device_module.
                     patch.object(torch.accelerator, "current_stream"),
@@ -399,6 +433,9 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                 self.assertFalse(any(thread.is_alive() for thread in threads))
                 self.assertEqual(fabric.errors, [])
                 self.assertEqual(fabric.done, set(range(8)))
+                if shutdown:
+                    self.assertEqual(fabric.control_waits, fabric.control_sends)
+                    self.assertFalse(fabric.describe()["queued"])
                 self.assertEqual(len(set(fabric.counts)), 1)
                 packets_per_step = 5 if mode == DisaggregationMode.PREFILL else 7
                 for rank, (scheduler, _) in enumerate(stages):
