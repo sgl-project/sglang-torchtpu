@@ -318,18 +318,7 @@ def build_chain_block_inputs(
     """
     # Callers pass flat tokens: a [:, None] view input costs an eager as_strided per bucket.
     tokens = tokens.reshape(seq_lens.shape[0], -1)
-    inputs = _block_inputs(tokens, rows, seq_lens, live_mask, offset=offset)
-    # TARGET_VERIFY RPA adds the row width to seq_lens itself; the post-row length
-    # would let each row attend width stale draft KV slots past it. Built anew
-    # rather than with _replace, which Dynamo cannot trace.
-    return DraftBlockInputs(
-        input_ids=inputs.input_ids,
-        positions=inputs.positions,
-        cache_locs=inputs.cache_locs,
-        seq_lens=inputs.extend_prefix_lens.to(seq_lens.dtype),
-        extend_prefix_lens=inputs.extend_prefix_lens,
-        extend_seq_lens=inputs.extend_seq_lens,
-    )
+    return _block_inputs(tokens, rows, seq_lens, live_mask, offset=offset)
 
 
 # One program per commit tail: at small batch the host's launches, not the chip,
@@ -377,12 +366,15 @@ def _block_inputs(
     live = live_mask.to(seq_lens.dtype)
     extend_seq_lens = live.to(torch.int32) * width
     end = offset + width
+    pre_row_lens = seq_lens + live * offset
     return DraftBlockInputs(
         input_ids=tokens.reshape(-1),
         positions=rows.positions[:, offset:end].reshape(-1),
         cache_locs=rows.cache_locs[:, offset:end].reshape(-1),
-        seq_lens=seq_lens + live * end,
-        extend_prefix_lens=(seq_lens + live * offset).to(torch.int32),
+        # TARGET_VERIFY RPA adds the row width to seq_lens itself; the post-row length
+        # would let each row attend width stale draft KV slots past it.
+        seq_lens=pre_row_lens,
+        extend_prefix_lens=pre_row_lens.to(torch.int32),
         extend_seq_lens=extend_seq_lens,
     )
 
