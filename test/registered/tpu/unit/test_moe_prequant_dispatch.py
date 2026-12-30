@@ -162,6 +162,33 @@ class TestPrequantGmm(unittest.TestCase):
     def test_unfused(self):
         self._check(1024, 512, [16, 0, 400, 3, 97, 0, 0, 508], None, 2)
 
+    def test_pinned_tiles_same_values(self):
+        """GLM-5.3-Flash's pinned tiles (256 rows, a body every 64) against
+        calculate_tiling: empty and short groups, groups that end at a step, one
+        over two tiles. Only the sign of a zero may differ."""
+        from sglang_tpu.moe.pallas import gmm_v2 as g
+        from sglang_tpu.moe.pallas.fused_moe_op import _lookup_tile_info
+
+        sizes = [0, 1, 63, 64, 65, 512, 513, 46]
+        m, bf16 = sum(sizes), jnp.bfloat16
+        for k, n, act in ((4096, 512, "silu_and_mul_clamp:10.0"), (256, 4096, None)):
+            kx, kw = jax.random.split(jax.random.PRNGKey(k))
+            x = _activations(kx, m, k)
+            w, s = _fp8_weights(kw, len(sizes), k, n)
+            rows = jax.ShapeDtypeStruct((32768, k), bf16)
+            experts = jax.ShapeDtypeStruct((288, k, n), w.dtype)
+            pinned = _lookup_tile_info(rows, experts, s, 288, gmm_v2_only=True)
+            self.assertEqual(pinned, g.TileSizes(256, k, n, 64))
+            pinned, ref = (
+                g.gmm_v2(
+                    x, w, _group_sizes(sizes), s, tile_info=tiles,
+                    preferred_element_type=bf16, fuse_act=act,
+                )
+                for tiles in (pinned, g.calculate_tiling)
+            )  # fmt: skip
+            with self.subTest(k=k, n=n):
+                self.assertTrue(bool(jnp.all(pinned == ref)))
+
     def test_prequant_supported(self):
         from sglang_tpu.moe.pallas import gmm_v2 as g
 
