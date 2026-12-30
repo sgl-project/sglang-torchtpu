@@ -20,6 +20,7 @@ layout the sparse kernels read.
 # annotation-introspection note in attention_pallas_rpa_v3.py.
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -314,6 +315,255 @@ def _build_pallas_sparse_mla_kernel_op(
     custom_op.register_fake(_fake_impl)
 
     _PALLAS_SPARSE_MLA_OPS[key] = custom_op
+    return custom_op
+
+
+_FUSED_OUT_DIM = 512
+
+
+def _build_loop_dual_bank_op(head_major: bool = False):
+    """Register the GLM LoopLM later-cycle Pallas dual-bank step once."""
+    op_name = "sglang_tpu_pallas::sparse_mla_loop_dual_bank"
+    if head_major:
+        op_name += "_heads"
+    if op_name in _PALLAS_SPARSE_MLA_OPS:
+        return _PALLAS_SPARSE_MLA_OPS[op_name]
+
+    import jax
+
+    from sglang_tpu.attention.pallas.mla_sparse_fused import sparse_mla_loop_dual_bank
+
+    def _wrapped(
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        new_kv_c: jax.Array,
+        new_k_pe: jax.Array,
+        cache_nope: jax.Array,
+        cache_rope: jax.Array,
+        prefix_nope: jax.Array,
+        prefix_rope: jax.Array,
+        kv_lens: jax.Array,
+        page_indices: jax.Array,
+        cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        prefix_topk: jax.Array,
+        window_topk: jax.Array,
+        sm_scale: float,
+        k_scale: float,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        if head_major:
+            tokens, heads, width = ql_nope.shape
+            out, cache_nope, cache_rope = sparse_mla_loop_dual_bank(
+                ql_nope.reshape(heads, tokens, width),
+                q_pe,
+                new_kv_c,
+                new_k_pe,
+                cache_nope,
+                cache_rope,
+                prefix_nope,
+                prefix_rope,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                prefix_topk,
+                window_topk,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                head_major=True,
+            )
+            return out.reshape(tokens, heads, out.shape[-1]), cache_nope, cache_rope
+        return sparse_mla_loop_dual_bank(
+            ql_nope,
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            prefix_nope,
+            prefix_rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            prefix_topk,
+            window_topk,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
+
+    nope_argnum, rope_argnum = argnums(_wrapped, "cache_nope", "cache_rope")
+    jax_kernel = torch.tpu.pallas.custom_jax_kernel(
+        _wrapped,
+        name="jax_" + op_name.replace("::", "_"),
+        static_argnums=argnums(_wrapped, "sm_scale", "k_scale"),
+        donate_argnums=(nope_argnum, rope_argnum),
+        input_output_aliases={nope_argnum: 1, rope_argnum: 2},
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(
+        op_name, mutates_args=("cache_nope", "cache_rope"), device_types=["tpu"]
+    )
+    def custom_op(
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        new_kv_c: torch.Tensor,
+        new_k_pe: torch.Tensor,
+        cache_nope: torch.Tensor,
+        cache_rope: torch.Tensor,
+        prefix_nope: torch.Tensor,
+        prefix_rope: torch.Tensor,
+        kv_lens: torch.Tensor,
+        page_indices: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        prefix_topk: torch.Tensor,
+        window_topk: torch.Tensor,
+        sm_scale: float,
+        k_scale: float,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            output, _updated_nope, _updated_rope = jax_kernel(
+                ql_nope,
+                q_pe,
+                new_kv_c,
+                new_k_pe,
+                cache_nope,
+                cache_rope,
+                prefix_nope,
+                prefix_rope,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                prefix_topk,
+                window_topk,
+                sm_scale,
+                k_scale,
+            )
+        return output
+
+    custom_op.register_fake(
+        lambda ql_nope, *args, **kwargs: ql_nope.new_empty(
+            (*ql_nope.shape[:-1], _FUSED_OUT_DIM)
+        )
+    )
+    _PALLAS_SPARSE_MLA_OPS[op_name] = custom_op
+    return custom_op
+
+
+def _build_loop_dual_bank_window_op():
+    """Register the token-split window variant of ``sparse_mla_loop_dual_bank``."""
+    op_name = "sglang_tpu_pallas::sparse_mla_loop_dual_bank_window"
+    if op_name in _PALLAS_SPARSE_MLA_OPS:
+        return _PALLAS_SPARSE_MLA_OPS[op_name]
+
+    import jax
+
+    from sglang_tpu.attention.pallas.mla_sparse_fused import (
+        sparse_mla_loop_dual_bank_window,
+    )
+
+    def _wrapped(
+        ql_nope: jax.Array,
+        q_pe: jax.Array,
+        new_kv_c: jax.Array,
+        new_k_pe: jax.Array,
+        cache_nope: jax.Array,
+        cache_rope: jax.Array,
+        prefix_nope: jax.Array,
+        prefix_rope: jax.Array,
+        kv_lens: jax.Array,
+        page_indices: jax.Array,
+        cu_q_lens: jax.Array,
+        attend_cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        prefix_topk: jax.Array,
+        window_topk: jax.Array,
+        sm_scale: float,
+        k_scale: float,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return sparse_mla_loop_dual_bank_window(
+            ql_nope,
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            prefix_nope,
+            prefix_rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            attend_cu_q_lens,
+            distribution,
+            prefix_topk,
+            window_topk,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
+
+    nope_argnum, rope_argnum = argnums(_wrapped, "cache_nope", "cache_rope")
+    jax_kernel = torch.tpu.pallas.custom_jax_kernel(
+        _wrapped,
+        name="jax_" + op_name.replace("::", "_"),
+        static_argnums=argnums(_wrapped, "sm_scale", "k_scale"),
+        donate_argnums=(nope_argnum, rope_argnum),
+        input_output_aliases={nope_argnum: 1, rope_argnum: 2},
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(
+        op_name, mutates_args=("cache_nope", "cache_rope"), device_types=["tpu"]
+    )
+    def custom_op(
+        ql_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        new_kv_c: torch.Tensor,
+        new_k_pe: torch.Tensor,
+        cache_nope: torch.Tensor,
+        cache_rope: torch.Tensor,
+        prefix_nope: torch.Tensor,
+        prefix_rope: torch.Tensor,
+        kv_lens: torch.Tensor,
+        page_indices: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        attend_cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        prefix_topk: torch.Tensor,
+        window_topk: torch.Tensor,
+        sm_scale: float,
+        k_scale: float,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            output, _updated_nope, _updated_rope = jax_kernel(
+                ql_nope,
+                q_pe,
+                new_kv_c,
+                new_k_pe,
+                cache_nope,
+                cache_rope,
+                prefix_nope,
+                prefix_rope,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                attend_cu_q_lens,
+                distribution,
+                prefix_topk,
+                window_topk,
+                sm_scale,
+                k_scale,
+            )
+        return output
+
+    custom_op.register_fake(
+        lambda ql_nope, *args, **kwargs: ql_nope.new_empty(
+            (*ql_nope.shape[:-1], _FUSED_OUT_DIM)
+        )
+    )
+    _PALLAS_SPARSE_MLA_OPS[op_name] = custom_op
     return custom_op
 
 
@@ -843,26 +1093,21 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     def _init_attention_token_split(self) -> None:
         """Set up SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT (on the indexer split)."""
         self._attn_split_world = 0
+        self._split_xla_a2a = False
+        self._attn_split_pg = None
         if not tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.get():
             return
         import torch.distributed as dist
 
         from sglang.srt.runtime_context import get_parallel
 
-        # The all-to-all addresses peers by mesh position, which is the global
-        # rank (get_pallas_mesh is rank-aligned): the attention-TP group must be
-        # the whole world, in order. The pooled indexer has no local rows.
         world = dist.get_world_size()
-        if (
-            self._kpool > 1
-            or self._idx_split_group is None
-            or self._idx_split_size != world
-            or get_parallel().attn_tp_rank != dist.get_rank()
-        ):
+        self._split_xla_a2a = tpu_envs.SGLANG_TPU_DSA_TOKEN_SPLIT_XLA_A2A.get()
+        tp = self._idx_split_size
+        if self._kpool > 1 or self._idx_split_group is None or tp <= 1:
             raise RuntimeError(
                 "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT needs plain DSA "
-                "(index kpool 1) and an attention-TP group that spans the "
-                "world in rank order."
+                "(index kpool 1) and attn_tp_size > 1."
             )
         if self._dcp > 1:
             raise RuntimeError(
@@ -870,11 +1115,40 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 "attention over the attention-TP ranks, whose KV caches hold "
                 "different stripes under decode context parallelism."
             )
-        from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
+        if tp != world or get_parallel().attn_tp_rank != dist.get_rank():
+            if not self._split_xla_a2a:
+                raise RuntimeError(
+                    "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT with attn_tp < world "
+                    "requires SGLANG_TPU_DSA_TOKEN_SPLIT_XLA_A2A=1."
+                )
+            self._attn_split_pg = get_parallel().attn_tp_group.device_group
+        from sglang_tpu.oneshot_collectives import (
+            get_oneshot_all_to_all_op,
+            get_xla_all_to_all_op,
+        )
 
-        get_oneshot_all_to_all_op(world)  # build before torch.compile traces
+        if self._attn_split_pg is None:
+            if self._split_xla_a2a:
+                get_xla_all_to_all_op(tp, 0, 1)
+                get_xla_all_to_all_op(tp, 1, 0)
+            else:
+                get_oneshot_all_to_all_op(tp)
         self._window_op = _build_pallas_sparse_mla_kernel_op(window=True)
-        self._attn_split_world = world
+        self._attn_split_world = tp
+        if (
+            tpu_envs.SGLANG_TPU_DSA_TOKEN_SPLIT_FUSED_QUERY.get()
+            and self._window_query_unpack_op is None
+            and self._attn_split_pg is None
+            and self._split_xla_a2a
+        ):
+            from sglang_tpu.attention.pallas.mla_sparse.query_prep_ops import (
+                build_padded_query_op,
+                build_window_query_unpack_op,
+            )
+
+            self._padded_query_op = build_padded_query_op()
+            self._window_query_unpack_op = build_window_query_unpack_op()
+            get_xla_all_to_all_op(tp, 0, 0)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if self._dcp > 1 and forward_batch.forward_mode.is_mixed():
@@ -1129,6 +1403,91 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         # The torch-to-JAX bridge passes raw buffers, so a tensor with strides
         # would be read wrongly. contiguous() makes each input dense.
+        stride_shards = int(
+            os.environ.get("SGLANG_TPU_DSA_DECODE_INDEX_STRIDE_SHARDS", "0")
+        )
+        if (
+            stride_shards > 1
+            and self._dcp == 1
+            and (metadata.segments == "decode" or metadata.decode_query_size > 1)
+            and num_tokens <= 16
+            and getattr(self, "_tail_inputs", None) is None
+        ):
+            from sglang.srt.layers.dp_attention import _rank_tensor
+            from sglang.srt.runtime_context import get_parallel
+            from sglang_tpu.dsa_indexer_tpu import (
+                build_dsa_index_topk_strided_op,
+                build_dsa_strided_merge_op,
+            )
+            from sglang_tpu.oneshot_collectives import oneshot_all_gather
+
+            world_size = get_parallel().tp_size
+            shard_k = max(256, self._topk // stride_shards)
+            need_merge = (shard_k * stride_shards) > self._topk
+            if world_size % stride_shards == 0 and (
+                need_merge or shard_k * stride_shards == self._topk
+            ):
+                rank_t = _rank_tensor("attn_tp", query.device)
+                role = (rank_t % stride_shards).to(torch.int32).reshape(1)
+                rows_pad = ((num_tokens + 7) // 8) * 8
+                out_local = build_dsa_index_topk_strided_op()(
+                    query.contiguous(),
+                    key.contiguous(),
+                    head_weights.contiguous(),
+                    self.token_to_kv_pool.get_index_key_cache(layer_id),
+                    _index_kv_lens(self, forward_batch),
+                    _index_page_indices(self),
+                    metadata.cu_q_lens,
+                    metadata.distribution,
+                    role,
+                    weight_scale,
+                    stride_shards,
+                    shard_k,
+                    metadata.decode_query_size,
+                    metadata.segments,
+                    key_store,
+                    need_merge,
+                )
+                if need_merge:
+                    gathered = oneshot_all_gather(
+                        out_local.contiguous(),
+                        rank_input=role,
+                        world_size=world_size,
+                    ).view(stride_shards, 2 * rows_pad, shard_k)
+                    all_idx = (
+                        gathered[:, :num_tokens, :]
+                        .transpose(0, 1)
+                        .contiguous()
+                        .view(num_tokens, stride_shards * shard_k)
+                    )
+                    all_scores = (
+                        gathered[:, rows_pad : rows_pad + num_tokens, :]
+                        .transpose(0, 1)
+                        .contiguous()
+                        .view(num_tokens, stride_shards * shard_k)
+                        .view(torch.float32)
+                    )
+                    return build_dsa_strided_merge_op(False)(
+                        all_idx.contiguous(), all_scores.contiguous(), self._topk
+                    )
+                g_in = (
+                    torch.nn.functional.pad(
+                        out_local, (0, 0, 0, rows_pad - num_tokens), value=-1
+                    )
+                    if rows_pad != num_tokens
+                    else out_local
+                )
+                gathered = oneshot_all_gather(
+                    g_in.contiguous(),
+                    rank_input=role,
+                    world_size=world_size,
+                ).view(stride_shards, rows_pad, shard_k)
+                return (
+                    gathered[:, :num_tokens, :]
+                    .transpose(0, 1)
+                    .contiguous()
+                    .view(num_tokens, self._topk)
+                )
         if getattr(self, "_tail_inputs", None) is not None:
             return self._index_topk_tail(
                 forward_batch,
@@ -1738,6 +2097,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 q_rope=q_rope,
                 k_rope=k_rope,
                 topk_indices=topk_indices,
+                head_major=head_major,
             )
         if self._zero_rope:
             # The zero-rope ops are exact only for a zero rope lane, which
@@ -1802,8 +2162,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         q_rope: Optional[torch.Tensor],
         k_rope: Optional[torch.Tensor],
         topk_indices: torch.Tensor,
+        head_major: bool = False,
     ) -> torch.Tensor:
-        from sglang_tpu.glm_loop_attention import loop_dual_bank_attention
+        from sglang_tpu.glm_loop_attention import loop_window_rows
 
         prefix_layer = layer.loop_prefix_layer_id
         assert prefix_layer is not None and layer.loop_window > 0
@@ -1815,84 +2176,263 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             q_rope=q_rope,
             k_rope=k_rope,
         )
-        ql_nope, q_pe = args[0], args[1]
-        (
+        kv_lens, page_indices, cu_q_lens, distribution, sm_scale, k_scale = args[6:12]
+        pool = forward_batch.token_to_kv_pool
+        prefix_caches = (
+            pool.get_nope_cache(prefix_layer),
+            pool.get_rope_cache(prefix_layer),
+        )
+        window_rows = loop_window_rows(
+            num_tokens=q.shape[0],
+            window=layer.loop_window,
+            kv_lens=kv_lens,
+            cu_q_lens=cu_q_lens,
+            num_real_seqs=distribution[2],
+        )
+        split_rows = self._attention_split_rows(forward_batch, q.shape[0])
+        if split_rows:
+            out = self._forward_loop_token_split(
+                args,
+                prefix_caches=prefix_caches,
+                prefix_rows=topk_indices,
+                window_rows=window_rows,
+                rows=split_rows,
+            )
+            return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+        out = _build_loop_dual_bank_op(head_major)(
+            *args[:6],
+            *prefix_caches,
             kv_lens,
             page_indices,
             cu_q_lens,
-            _cu_kv_lens,
             distribution,
+            topk_indices.contiguous(),
+            window_rows,
             sm_scale,
-            k_scale,
-        ) = args[6:13]
-        pool = self.token_to_kv_pool
-        # Store this slot's latents in its own cache; the op's attention over
-        # the cycle-0 rows of this slot's cache is not the loop's and is unused.
-        self._op(*args, topk_indices)
-        out = loop_dual_bank_attention(
-            ql_nope=ql_nope,
-            q_pe=q_pe,
-            prefix_cache=(
-                pool.get_nope_cache(prefix_layer),
-                pool.get_rope_cache(prefix_layer),
-            ),
-            current_cache=(
-                pool.get_nope_cache(layer.layer_id),
-                pool.get_rope_cache(layer.layer_id),
-            ),
-            topk_positions=topk_indices,
-            window=layer.loop_window,
-            kv_lens=kv_lens,
-            page_indices=page_indices,
-            cu_q_lens=cu_q_lens,
-            num_real_seqs=distribution[2],
-            page_size=self.page_size,
-            sm_scale=sm_scale,
-            k_scale=1.0 if k_scale is None else k_scale,
+            1.0 if k_scale is None else k_scale,
         )
         return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
 
     def _forward_mla_token_split(
         self, args: tuple, topk_indices: torch.Tensor, rows: int
     ) -> torch.Tensor:
-        """Prefill attention with SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.
+        ql_nope, q_pe, cu_q_lens = args[0], args[1], args[8]
+        num_tokens, heads, nope = ql_nope.shape
+        q, window_cu_q_lens, _ = self._split_queries(ql_nope, q_pe, cu_q_lens, rows)
+        q_n, q_r = (
+            (q.contiguous(), q[..., :1].contiguous())
+            if q_pe is None
+            else (q[..., :nope].contiguous(), q[..., nope:].contiguous())
+        )
+        out = self._window_op(
+            q_n,
+            q_r,
+            *args[2:9],
+            window_cu_q_lens,
+            *args[10:],
+            topk_indices.contiguous(),
+        )
+        return self._unsplit_output(out, heads=heads, num_tokens=num_tokens)
 
-        Each rank holds its heads' queries for all T tokens and the indexer
-        rows of its window ``[rank * rows, (rank + 1) * rows)``. An all-to-all
-        gives each rank its window's queries for every head; the window op
-        stores the step's latents (every token, on every rank) and attends the
-        window; a second all-to-all returns each rank's heads for every token.
-        Returns ``[T, heads, 512]``, as the per-query op does.
-        """
+    def _split_queries(
+        self, ql_nope: torch.Tensor, q_pe: Optional[torch.Tensor], cu_q_lens, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from sglang.srt.layers.dp_attention import _rank_tensor
         from sglang_tpu.oneshot_collectives import oneshot_all_to_all
 
-        ql_nope, q_pe, cu_q_lens = args[0], args[1], args[8]
-        num_tokens, heads, nope = ql_nope.shape
+        num_tokens, heads, _ = ql_nope.shape
         world = self._attn_split_world
-        # Send block j = window j's tokens: [world, rows * heads * (512 + 64)].
-        q = torch.cat([ql_nope, q_pe], dim=-1)
+        q = ql_nope if q_pe is None else torch.cat([ql_nope, q_pe], dim=-1)
         if world * rows != num_tokens:
             q = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, world * rows - num_tokens))
-        q = oneshot_all_to_all(q.reshape(world, -1), world_size=world)
-        # Received block i = rank i's heads: [rows, world * heads, 512 + 64].
-        q = q.view(world, rows, heads, -1).transpose(0, 1)
-        q = q.reshape(rows, world * heads, -1)
-        # The window's own cu_q_lens: each request's tokens inside the window.
+        if q_pe is None:
+            from sglang_tpu.oneshot_collectives import xla_all_to_all
+
+            q = xla_all_to_all(
+                q,
+                world_size=world,
+                split_axis=0,
+                concat_axis=0,
+                process_group=self._attn_split_pg,
+            )
+            q = self._window_query_unpack_op(q.view(world, rows, heads, -1))
+        elif self._attn_split_pg is not None:
+            import torch.distributed as dist
+
+            inp = q.view(world, rows, heads, -1).contiguous()
+            recv = torch.empty_like(inp)
+            dist.all_to_all_single(recv, inp, group=self._attn_split_pg)
+            q = recv.transpose(0, 1).reshape(rows, world * heads, -1).contiguous()
+        elif self._split_xla_a2a:
+            from sglang_tpu.oneshot_collectives import xla_all_to_all
+
+            q = xla_all_to_all(q, world_size=world, split_axis=0, concat_axis=1)
+        else:
+            q = oneshot_all_to_all(q.reshape(world, -1), world_size=world)
+            q = q.view(world, rows, heads, -1).transpose(0, 1)
+            q = q.reshape(rows, world * heads, -1)
         rank = _rank_tensor("attn_tp", q.device)
         window_cu_q_lens = (cu_q_lens - rank * rows).clamp(0, rows).to(torch.int32)
-        out = self._window_op(
-            q[..., :nope].contiguous(),
-            q[..., nope:].contiguous(),
-            *args[2:9],
-            window_cu_q_lens,  # in the cu_kv_lens slot
-            *args[10:],
-            topk_indices.contiguous(),
-        )  # [rows, world * heads, 512]
-        # Send block i = this window for rank i's heads; receive every window.
+        return q, window_cu_q_lens, rank
+
+    def _unsplit_output(
+        self, out: torch.Tensor, *, heads: int, num_tokens: int
+    ) -> torch.Tensor:
+        from sglang_tpu.oneshot_collectives import oneshot_all_to_all
+
+        rows, world, nope = out.shape[0], self._attn_split_world, out.shape[-1]
+        if self._attn_split_pg is not None:
+            import torch.distributed as dist
+
+            inp = out.view(rows, world, heads, nope).transpose(0, 1).contiguous()
+            recv = torch.empty_like(inp)
+            dist.all_to_all_single(recv, inp, group=self._attn_split_pg)
+            return recv.reshape(world * rows, heads, nope)[:num_tokens]
+        if self._split_xla_a2a:
+            from sglang_tpu.oneshot_collectives import xla_all_to_all
+
+            out = xla_all_to_all(out, world_size=world, split_axis=1, concat_axis=0)
+            return out[:num_tokens]
         out = out.view(rows, world, heads, nope).transpose(0, 1)
         out = oneshot_all_to_all(out.reshape(world, -1), world_size=world)
         return out.view(world * rows, heads, nope)[:num_tokens]
+
+    def _forward_loop_token_split(
+        self,
+        args: tuple,
+        *,
+        prefix_caches: tuple[torch.Tensor, torch.Tensor],
+        prefix_rows: torch.Tensor,
+        window_rows: torch.Tensor,
+        rows: int,
+    ) -> torch.Tensor:
+        ql_nope, q_pe, cu_q_lens = args[0], args[1], args[8]
+        num_tokens, heads, nope = ql_nope.shape
+        assert prefix_rows.shape[0] == rows, (prefix_rows.shape, rows)
+        q, window_cu_q_lens, rank = self._split_queries(ql_nope, q_pe, cu_q_lens, rows)
+        world = self._attn_split_world
+        if world * rows != num_tokens:
+            window_rows = torch.nn.functional.pad(
+                window_rows, (0, 0, 0, world * rows - num_tokens), value=-1
+            )
+        local = rank * rows + torch.arange(rows, device=window_rows.device)
+        k_scale = args[12]
+        q_n, q_r = (
+            (q.contiguous(), q[..., :1].contiguous())
+            if q_pe is None
+            else (q[..., :nope].contiguous(), q[..., nope:].contiguous())
+        )
+        out = _build_loop_dual_bank_window_op()(
+            q_n,
+            q_r,
+            *args[2:6],
+            *prefix_caches,
+            *args[6:9],
+            window_cu_q_lens,
+            args[10],
+            prefix_rows.contiguous(),
+            window_rows.index_select(0, local).contiguous(),
+            args[11],
+            1.0 if k_scale is None else k_scale,
+        )
+        return self._unsplit_output(out, heads=heads, num_tokens=num_tokens)
+
+    def forward_mla_window_local(
+        self,
+        *,
+        q_window: torch.Tensor,
+        k_nope: torch.Tensor,
+        k_rope: torch.Tensor,
+        layer: "RadixAttention",
+        forward_batch: ForwardBatch,
+        topk_indices: torch.Tensor,
+        rows: int,
+    ) -> torch.Tensor:
+        """Run this rank's window attention locally with zero all_to_all."""
+        from sglang.srt.layers.dp_attention import _rank_tensor
+        from sglang_tpu.attention_pallas_mla import _quantize_kv_to_fp8
+
+        kv_lora_rank = layer.v_head_dim
+        rope_dim = layer.qk_head_dim - layer.v_head_dim
+        num_tokens = k_nope.shape[0]
+        new_kv_c = k_nope.reshape(num_tokens, kv_lora_rank).contiguous()
+        new_k_pe = k_rope.reshape(num_tokens, rope_dim).contiguous()
+        if self.kv_cache_quant_dtype is not None:
+            k_scale = layer.k_scale_float if layer.k_scale_float is not None else 1.0
+            v_scale = k_scale
+            new_kv_c = _quantize_kv_to_fp8(new_kv_c, k_scale, self.kv_cache_quant_dtype)
+            new_k_pe = _quantize_kv_to_fp8(new_k_pe, k_scale, self.kv_cache_quant_dtype)
+        else:
+            k_scale = None
+            v_scale = None
+        cache_nope, cache_rope = self._kv_cache_buffers(layer.layer_id)
+        kv_lens = self._kv_lens(forward_batch)
+        page_indices = self.forward_metadata.page_indices
+        cu_q_lens = self.forward_metadata.cu_q_lens
+        distribution = self.forward_metadata.distribution
+        sm_scale = float(layer.scaling)
+        rank = _rank_tensor("attn_tp", q_window.device)
+        window_cu_q_lens = (cu_q_lens - rank * rows).clamp(0, rows).to(torch.int32)
+        q_n = q_window.contiguous()
+        q_r = q_window[..., :1].contiguous()
+
+        if layer.loop_prefix_layer_id is not None:
+            from sglang_tpu.glm_loop_attention import loop_window_rows
+
+            pool = self.token_to_kv_pool
+            prefix_layer = layer.loop_prefix_layer_id
+            prefix_nope = pool.get_nope_cache(prefix_layer)
+            prefix_rope = pool.get_rope_cache(prefix_layer)
+            window_rows = loop_window_rows(
+                num_tokens=num_tokens,
+                window=layer.loop_window,
+                kv_lens=kv_lens,
+                cu_q_lens=cu_q_lens,
+                num_real_seqs=distribution[2],
+            )
+            world = self._attn_split_world
+            if world * rows != num_tokens:
+                window_rows = torch.nn.functional.pad(
+                    window_rows, (0, 0, 0, world * rows - num_tokens), value=-1
+                )
+            local = rank * rows + torch.arange(rows, device=window_rows.device)
+            return _build_loop_dual_bank_window_op()(
+                q_n,
+                q_r,
+                new_kv_c,
+                new_k_pe,
+                cache_nope,
+                cache_rope,
+                prefix_nope,
+                prefix_rope,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                window_cu_q_lens,
+                distribution,
+                topk_indices.contiguous(),
+                window_rows.index_select(0, local).contiguous(),
+                sm_scale,
+                1.0 if k_scale is None else k_scale,
+            )
+
+        return self._window_op(
+            q_n,
+            q_r,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            window_cu_q_lens,
+            distribution,
+            sm_scale,
+            k_scale,
+            v_scale,
+            topk_indices.contiguous(),
+        )
 
     def _kv_cache_buffers(self, layer_id: int) -> tuple:
         # This backend's pool has two buffers per layer where the fused pool
