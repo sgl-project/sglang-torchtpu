@@ -704,6 +704,7 @@ def make_plan(kind, knobs=""):
         segments=segments,
         allowed=frozenset({(SEGMENT[0], SEGMENT[-1])}),
         loop_max_rows=64,
+        max_rows=48,
         topk=6,
         moe_tp=2,
         knobs=prog.parse_knobs(knobs),

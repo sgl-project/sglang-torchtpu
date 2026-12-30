@@ -118,7 +118,7 @@ EXIT_MODES = ("pending_y", "index_pre")
 EXIT_BIG = ("attn_mix", "qa_w")  # the exit layer's streamed weights (its small ones: the slab's row L)
 ENGRAM_INS = ("eg_kv", "eg_w")  # exit_engram: the exit layer's Engram kv rows and gate weight (VMEM)
 ENGRAM_MAX_ROWS = 12  # eg_kv's VMEM (16 rows x 50 KiB) fits the 12 MiB headroom there; 18 / 24 rows (32) do not
-MAX_ROWS = 32  # base-program regime: residual, pads and expert outputs live in VMEM
+MAX_ROWS = 48  # base-program regime: residual, pads and expert outputs live in VMEM
 ROWS_PER_REQUEST = 6  # DSpark verify: 5 drafts + 1; one CSA2 tile per request
 MAX_SELECTED = 512
 SWA_PAGE = 64
@@ -183,7 +183,7 @@ REPLICA_TABLES = ("rw1", "rw2", "rs1", "rs2")
 # [L * CHIPS * R] i32 SMEM: EP rank h's k-th flexible local slot of call layer l at (l * CHIPS + h) * R + k.
 REP_FLEX = "rflex"
 SHARED_SLOT = 2  # ring slot whose A / B parts hold the shared w13 / w2 at the MoE start (mk_shared_after_dedup)
-DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 3 * 6 + 6)
+DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 6 * 6 + 6)
 WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) takes the next layer's wo_b at the MoE AR
 # mk_k9_derep 1: wqkv_a column chunk c (QA_CHUNK lanes, c < N_QA = 7) is streamed and multiplied by rank c only, into
 # lanes 0..QA_CHUNK of ring slots 0 / 1 (its two K halves, QA_PIECES row pieces each); rank 7 owns no chunk
@@ -261,7 +261,7 @@ class SegmentOut(NamedTuple):
 
 
 def rows_supported(rows: int) -> bool:
-    """Verify buckets of whole 6-row requests up to the base-program row cap: 6 / 12 / 18 / 24 / 30."""
+    """Verify buckets of whole 6-row requests up to the base-program row cap: 6 / 12 / .. / 48."""
     return 0 < rows <= MAX_ROWS and rows % ROWS_PER_REQUEST == 0
 
 
@@ -604,7 +604,7 @@ def dedup_vectors(local, ok, wsel, own_v, rc, *, compact=False):
     rc: rows per y block. The scan visits blocks in close order, rows, then picks, and numbers each local expert at its
     first pick. Returns (w [tp, 128] f32: row r's weight of local expert e on lane e, 0 + the pick's weight as the scan's
     wmat; meta [8, 128] i32: row 0 lane n = the n-th expert numbered (lid), row 1 lane j = experts numbered after block
-    j (blk_end), row 2 = how many (n_u)). Integer-valued f32 throughout (positions < 8 * 3 * 6 + 6): exact."""
+    j (blk_end), row 2 = how many (n_u)). Integer-valued f32 throughout (positions < 8 * 6 * 6 + 6): exact."""
     f32, i32 = jnp.float32, jnp.int32
     tp = local.shape[0]
     # a pick's position in the scan: (close position j of its row's y block, row in the block, k)
@@ -3289,7 +3289,7 @@ def segment_call(
     """Run L = len(layers) consecutive plain DSv4.1 layers as ONE pallas_call on this device.
 
     Call it per device inside a shard_map over the TP8 ("model",) mesh (check_vma=False), as spec.build / the decoder
-    hook do. T = verify rows of the step: whole 6-row requests (DSpark verify, 5 drafts + 1), T in {6, 12, 18, 24, 30};
+    hook do. T = verify rows of the step: whole 6-row requests (DSpark verify, 5 drafts + 1), T in {6, 12, .., 48};
     request b owns rows [6b, 6b + 6) and padding requests (starts[b] == starts[b + 1]) only come after the real ones
     (their rows return zero attention, as csa2's padding rows).
 

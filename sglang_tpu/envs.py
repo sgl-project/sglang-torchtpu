@@ -2112,6 +2112,11 @@ class TpuEnvs:
     # DP 1, the local EP4 expert loop and verify rows 6/12/18/24; logs
     # site=l2_verify_mk used=... at boot. "off" registers no hook.
     SGLANG_TPU_DSV41_L2_VERIFY_MK = EnvStr("off")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the most verify rows a call takes. 48 adds
+    # the buckets of 6 and 8 requests (36 / 48 rows), whose calls keep 3 record
+    # buffers and declare 52 to 55 of the 62 MiB VMEM limit (expert_loop_depth 4 does
+    # not fit); layers 0 + 1 stay at 24.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS = EnvInt(24)
     # With SGLANG_TPU_DSV41_L2_VERIFY_MK: only these segments, by first-last layer
     # ("3-7,21-23"); empty = every segment the kernel accepts.
     SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS = EnvStr("")
@@ -2293,7 +2298,8 @@ class TpuEnvs:
     # FP8 wo_b + 1a RS+AG, K-10, 128-expert top-3 router + EP4xTP2 local expert loop
     # + 1b mk_combine1), final mHC exit + norm, FP8 LM head GEMM, and 5-step greedy
     # Markov walk into one remote-DMA Pallas call + local SWA pool writer for
-    # bs in {1, 2, 3, 4} (T=5, 10, 15, 20). Default off (registers no hook).
+    # bs in {1, 2, 3, 4, 6, 8} (T=5, 10, 15, 20, 30, 40). Default off (registers no
+    # hook).
     SGLANG_TPU_DSV41_L2_DRAFT_MK = EnvBool(False)
     # With SGLANG_TPU_DSV41_L2_DRAFT_MK: local writer for the 3 stages' new SWA rows
     # after the remote-DMA call (F-0134): "pallas_rmw" (default), "xla", or "sparsecore".

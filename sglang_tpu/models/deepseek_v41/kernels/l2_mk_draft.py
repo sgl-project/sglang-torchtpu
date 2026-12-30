@@ -3,7 +3,7 @@
 and 5-step greedy Markov walk in ONE ``pallas_call`` (``grid=()``) per device.
 
 Architecture (tpu7x 2x2x1, TP8 attention / EP4xTP2 MoE, DSpark gamma=5, block_width=5,
-bs in {1, 2, 3, 4} -> T = 5 * bs in {5, 10, 15, 20}):
+bs in {1, 2, 3, 4, 6, 8} -> T = 5 * bs in {5, 10, 15, 20, 30, 40}):
 
   Entry   Expand [T, 5120] BF16 token embeddings into the 4-stream mHC residual
           [T, 4, 5120]; Stage 0 attn_hc collapses stream 0 with input_layernorm
@@ -93,8 +93,8 @@ MIX_CHUNKS = 16  # [20480, 128] bf16 = [10240, 128] u32 -> 16 x [640, 128]
 N_STAGES = 3
 GAMMA = 5
 ROWS_PER_REQUEST = 5
-MAX_BS = 4
-MAX_ROWS = MAX_BS * ROWS_PER_REQUEST  # 20
+MAX_BS = 8
+MAX_ROWS = MAX_BS * ROWS_PER_REQUEST  # 40
 SWA_PAGE = 64
 SWA_PAGES = 4
 SWA_KEYS = SWA_PAGE * SWA_PAGES  # 256
@@ -111,7 +111,7 @@ LM_CHUNK_BF16 = 512  # vocab rows per BF16 LM head tile (256 u32 bf16 rows = 5.0
 HEAD_DTYPES = ("fp8", "bf16")
 MAX_SHARD = 16 * LM_CHUNK  # 16384 (DSv4.1-Flash shard = 129280 / 8 = 16160 <= 16384)
 W2_IN_W1R2 = 10  # w1r[2] holds 10 x 256 = 2560 lanes -> 10 chunks of w2_v
-ROWS_MK = 8  # sublane-aligned batch rows for Markov walk (bs <= 4 <= 8)
+ROWS_MK = 8  # sublane-aligned batch rows for Markov walk (bs <= MAX_BS)
 W1_ALIGN = 2  # BF16 HBM tile alignment for w1_full row fetches (as embed_rows / markov_walk)
 _BIG_I32 = 2**31 - 1
 

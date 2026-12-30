@@ -6,7 +6,7 @@
 Layout 2 (TP8 attention / attn_dp 1 / EP4 local MoE), max_running_requests 8, decode buckets
 [1, 2, 4, 8] (no bs=3), extend bucket [2048], mem_fraction_static 0.905,
 prefill_decode_interval 96 (alt 64), prefill_max_requests 4, HiCache off.
-Buckets above 4 requests (bs=8, 48 rows) run unfused by design (EXPECT_NONE_ENV).
+The bs=8 bucket (48 rows) runs both megakernels too; only layers 0 + 1 stay unfused there.
 
 Draft precision: strict BF16 draft head (MARKOV_FP8_HEAD=0, VOCAB_PARALLEL_FP8_DROP_BF16=0).
 R4 expert replicas (dsv41_flash_ep4_c4_replicas_r4.json) are opt-in via ``build_v3(...,

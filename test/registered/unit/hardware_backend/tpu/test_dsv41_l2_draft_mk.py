@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLANG_TPU_DSV41_L2_DRAFT_MK (l2_draft_mk, l2_draft_mk_program, kernels/l2_mk_draft):
 - off by default with zero hooks registered and compile-cache keyed when on (F-0086);
-- pure-Python VMEM/SMEM budgets comfortably <= 48 MiB at bs=1,2,4 (T=5,10,20);
-- clean tpu7x AOT export at bs=1,2,4 with full DSv4.1-Flash shapes (vocab=129280,
+- pure-Python VMEM/SMEM budgets <= 48 MiB up to bs=6 (T=30), <= 52 MiB at bs=8 (T=40);
+- clean tpu7x AOT export at bs=1,2,4,6,8 with full DSv4.1-Flash shapes (vocab=129280,
   shard=16160, BF16 wo_a, 3 stages, pallas_rmw local writer), zero misaligned lane
   slices, zero partition_id, COLLECTIVE_ID=25, 3 donated SWA pools;
 - 8-device CPU interpret numerics vs independent unfused DSpark oracle across
-  bs=1,2,4, skewed routing + empty EP ranks (F-0236), padding requests, full
+  bs=1,2,4,6,8, skewed routing + empty EP ranks (F-0236), padding requests, full
   16-chunk vocab=129280 overlay, and race detection (detect_races=True);
 - serving hook load order, buffer prepare/refresh, engagement logging, and fail-fast
   warmup gate."""
@@ -31,7 +31,7 @@ from sglang_tpu.models.deepseek_v41 import l2_draft_mk as dmk
 from sglang_tpu.models.deepseek_v41 import l2_draft_mk_program as prog
 from sglang_tpu.models.deepseek_v41.kernels import l2_mk_draft as mk
 
-register_cpu_ci(est_time=300, suite="base-a-test-cpu")
+register_cpu_ci(est_time=380, suite="base-a-test-cpu")
 
 _GOOD_BOOT = dict(
     enabled=True,
@@ -72,9 +72,9 @@ class _Isolated(CustomTestCase):
 # 1. VMEM / SMEM budgets & Collective ID hygiene.
 # --------------------------------------------------------------------------- #
 class TestDraftMkBudgets(CustomTestCase):
-    def test_vmem_and_smem_budgets_at_bs_1_2_4(self):
+    def test_vmem_and_smem_budgets(self):
         for head_dtype in mk.HEAD_DTYPES:
-            for bs in (1, 2, 3, 4):
+            for bs in prog.DRAFT_BATCH_SIZES:
                 for sh13 in mk.SH13_FORMS:
                     b = mk.vmem_budget(
                         bs, swa_cols=4, sh13_cols=sh13, shard=16160, head_dtype=head_dtype
@@ -82,8 +82,8 @@ class TestDraftMkBudgets(CustomTestCase):
                     self.assertEqual(b["rows"], bs * 5)
                     self.assertLessEqual(
                         b["declared"],
-                        48 << 20,
-                        f"head={head_dtype} bs={bs} sh13={sh13}: declared {b['declared'] / 2**20:.2f} MiB > 48 MiB",
+                        (48 if bs <= 6 else 52) << 20,
+                        f"head={head_dtype} bs={bs} sh13={sh13}: declared {b['declared'] / 2**20:.2f} MiB",
                     )
                     self.assertLessEqual(b["limit"], mk.VMEM_CAP)
                     self.assertLessEqual(b["smem"], 512 << 10)
@@ -187,9 +187,9 @@ class TestDraftMkFlagsAndHooks(_Isolated):
             (dict(device_kind="TPU v6 lite"), "device=TPU v6 lite"),
         ):
             self.assertEqual(prog.boot_reason(**{**_GOOD_BOOT, **change}), why)
-        for bs in (1, 2, 3, 4):
+        for bs in prog.DRAFT_BATCH_SIZES:
             self.assertIsNone(prog.bs_reason(bs, 5))
-        self.assertEqual(prog.bs_reason(8, 5), "bs=8")
+        self.assertEqual(prog.bs_reason(16, 5), "bs=16")
         self.assertEqual(prog.bs_reason(1, 6), "width=6")
 
     def test_fail_loud_when_flag_on_and_unengaged_after_warmup(self):
@@ -446,12 +446,12 @@ class TestDraftMkFlagsAndHooks(_Isolated):
                     orig, model, torch.tensor([7, 0, 0, 0, 0], dtype=torch.int32),
                     torch.arange(5, dtype=torch.int32), fb,
                 )
-                # bs=8 (c8/c16 bucket) cleanly falls back without crashing.
-                fallback_bs8 = dmk.try_draft_forward(
-                    model, torch.zeros((40,), dtype=torch.int32),
-                    torch.arange(40, dtype=torch.int32), fb,
+                # bs=16 (c16 bucket) cleanly falls back without crashing.
+                fallback_bs16 = dmk.try_draft_forward(
+                    model, torch.zeros((80,), dtype=torch.int32),
+                    torch.arange(80, dtype=torch.int32), fb,
                 )
-                self.assertIsNone(fallback_bs8)
+                self.assertIsNone(fallback_bs16)
                 # Dropped BF16 slice is cleanly refused.
                 lm_head.head_op = None
                 self.assertEqual(
@@ -953,7 +953,8 @@ _NUMERICS_SCRIPT = textwrap.dedent(
         for b in range(bs):
             starts[b] = cur
             if b < live_reqs:
-                base_pos = 140 + b * 25  # exercises multi-page history + new block overlay
+                # Multi-page history + new block overlay; 8 requests stay inside the 256-row RoPE table.
+                base_pos = 140 + b * 13
                 positions[cur : cur + 5] = np.arange(base_pos, base_pos + 5, dtype=np.int32)
                 left = max(base_pos - 128, 0)
                 right = base_pos + 5
@@ -1233,14 +1234,18 @@ def _run_subprocess(script: str, payload) -> list:
 
 
 class TestDraftMkTpuExport(CustomTestCase):
-    def test_tpu7x_aot_export_bs_1_2_4(self):
+    def test_tpu7x_aot_export(self):
         cases = [
             [1, "pallas_rmw", "bf16"],
             [2, "pallas_rmw", "bf16"],
             [4, "pallas_rmw", "bf16"],
+            [6, "pallas_rmw", "bf16"],
+            [8, "pallas_rmw", "bf16"],
             [1, "pallas_rmw", "fp8"],
             [2, "pallas_rmw", "fp8"],
             [4, "pallas_rmw", "fp8"],
+            [6, "pallas_rmw", "fp8"],
+            [8, "pallas_rmw", "fp8"],
             [1, "xla", "bf16"],
         ]
         results = _run_subprocess(_EXPORT_SCRIPT, cases)
@@ -1257,7 +1262,7 @@ class TestDraftMkTpuExport(CustomTestCase):
             if writer == "pallas_rmw":
                 self.assertEqual(len(res["mosaic"]), 2, res["mosaic"])
                 self.assertIn(None, cids, f"head={hd} bs={bs} local writer must not carry collective_id")
-            self.assertLessEqual(res["declared_mib"], 48.0)
+            self.assertLessEqual(res["declared_mib"], 48.0 if bs <= 6 else 52.0)
             self.assertLessEqual(res["limit_mib"], 62.0)
 
 
@@ -1274,6 +1279,10 @@ class TestDraftMkCpuNumerics(CustomTestCase):
             # Case 3: bs=4 (T=20), 4-request SWA double-buffer, skewed last stage
             dict(name="bf16_bs4_multi_req_skew", bs=4, shard=2048, e_local=3, seed=313,
                  head_dtype="bf16", route="skew_last"),
+            # bs=6 / bs=8 (T=30 / 40): the widest draft buckets, all requests live and with padding
+            dict(name="bf16_bs6_empty_ranks_pad", bs=6, shard=2048, e_local=3, seed=626,
+                 head_dtype="bf16", route="empty_ranks", pad_reqs=1, oob_prev=True),
+            dict(name="bf16_bs8", bs=8, shard=2048, e_local=3, seed=818, head_dtype="bf16"),
             # Case 4: bs=1 (T=5), FULL production vocab=129280 (shard=16160 -> 32 BF16 LM chunks)!
             dict(name="bf16_bs1_full_vocab_129280", bs=1, shard=16160, e_local=3, seed=414,
                  head_dtype="bf16"),

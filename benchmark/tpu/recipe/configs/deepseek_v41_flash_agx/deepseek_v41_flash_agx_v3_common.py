@@ -63,6 +63,8 @@ _R11X_PRODUCTION_ENV: dict[str, str] = {
 # 2. Layout-2 verify & whole-draft megakernels + verified bitwise kernels + FP8-word Engram.
 V15_VERIFY_DRAFT_MK_ENV: dict[str, str] = {
     **_R11X_PRODUCTION_ENV,
+    # The buckets of 6 and 8 requests (36 / 48 verify rows) too.
+    "SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS": "48",
     # L2 verify megakernel: L0+L1 fusion, L14 fused Engram exit, T-row operands, topk fill.
     "SGLANG_TPU_DSV41_L2_VERIFY_MK_L01": "1",
     "SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT": "0",
