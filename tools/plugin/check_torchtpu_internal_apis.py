@@ -286,8 +286,10 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
             ):
                 found.add(f"torch.tpu.{node.args[1].value}")
 
-    # Scan non-docstring string literals so patch targets and env-var names are
-    # caught while `#` comments and docstrings in `.py` files are ignored.
+    # Scan non-docstring string literals against a fixed snapshot of the AST
+    # symbols so sibling string literals with nested prefixes do not suppress
+    # each other depending on AST walk order.
+    ast_symbols = set(found)
     docstrings = _docstring_node_ids(tree)
     for node in ast.walk(tree):
         if (
@@ -295,7 +297,7 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
             and isinstance(node.value, str)
             and id(node) not in docstrings
         ):
-            found.update(_scan_text(node.value, found))
+            found.update(_scan_text(node.value, ast_symbols))
 
     return found
 
