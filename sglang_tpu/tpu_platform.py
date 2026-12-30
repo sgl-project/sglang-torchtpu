@@ -245,23 +245,24 @@ def _resolve_tpu_hicache_io_backend_hook(server_args, previous):
 def _validate_startup_cleanup_control(server_args, previous):
     previous(server_args)
     cfg = _resolving_view(server_args)
-    if (
-        cfg.device == "tpu"
-        and cfg.dwdp_size <= 1
-        and (
-            cfg.ep_join_mode == "scale"
-            or (
-                cfg.attn_dp_size > 1 and cfg.enable_dp_attention_local_control_broadcast
-            )
-        )
-    ):
-        # Independent control polling can put one DP group in the cleanup
-        # barrier while another enters an MLP scheduling collective. DWDP skips
-        # those shared scheduling collectives.
+    if cfg.device != "tpu" or cfg.dwdp_size > 1:
+        return
+    local_control = (
+        cfg.attn_dp_size > 1 and cfg.enable_dp_attention_local_control_broadcast
+    )
+    if cfg.ep_join_mode == "scale" or (cfg.ep_join_mode is not None and local_control):
         raise ValueError(
-            "TPU startup cleanup requires global control broadcasts with attention DP. "
-            "Disable --enable-dp-attention-local-control-broadcast and elastic EP "
-            "scaling, which can enable local control automatically."
+            "TPU startup cleanup does not support elastic EP joiners "
+            "(--elastic-ep-join-mode scale, or recover with attention DP and "
+            "local control broadcast): their world group includes ranks that "
+            "are already serving."
+        )
+    # Only Rust has a listener per group. Python Engine.collective_rpc sends
+    # to one leader, but handle_rpc_request waits at a full TP barrier.
+    if local_control and not envs.SGLANG_RUST_SERVER.get():
+        raise ValueError(
+            "TPU Python frontend requires global control broadcasts with attention DP. "
+            "Disable --enable-dp-attention-local-control-broadcast."
         )
 
 

@@ -210,14 +210,20 @@ HTTP startup waits for this second pass before reporting readiness. Direct
 `Engine` callers can also call `freeze_gc()` after their own warmup. Keeping cleanup
 in this lifecycle ensures temporary objects are collected before `gc.freeze()`
 retains the remaining objects. Explicit `/freeze_gc` calls also run the cleanup
-hooks. Under PP the stages dispatch the freeze in different loop iterations, so
-each rank cleans up without a world barrier: only the lock-guarded native compiler
-cache is removed, and the reply does not wait for the other stages.
+hooks. Under PP the stages dispatch the freeze in different loop iterations.
+With attention DP and `--enable-dp-attention-local-control-broadcast` (which the
+Rust frontend turns on, since it has one listener per DP group), each DP group
+receives its own freeze while the others may be in an MLP-sync collective.
+In both cases each rank cleans up without a world barrier: only the lock-guarded
+native compiler cache is removed, and the reply does not wait for the other ranks.
+DWDP keeps the barrier: its groups share no scheduling collectives.
+For shared-MLP attention DP, Python still requires global control: offline
+`Engine.collective_rpc` sends to one group leader but waits for all TP ranks.
 
-Attention DP with shared MLP scheduling requires global control broadcasts:
-`--enable-dp-attention-local-control-broadcast` and elastic EP scaling are rejected
-because independently received freeze requests can deadlock with scheduling
-collectives. DWDP's independent scheduling is exempt from this check.
+Elastic EP joiners are rejected (`--elastic-ep-join-mode scale`, or `recover` with
+attention DP and local control broadcast): a joiner's world group includes ranks
+that are already serving, which never enter the joiner's startup cleanup barriers.
+DWDP is exempt from this check.
 
 `SGLANG_TPU_RELEASE_CHECKPOINT_PAGE_CACHE=0` keeps target and draft checkpoint
 shards cached. `SGLANG_TPU_RELEASE_COMPILE_ARTIFACTS=0` keeps the native compiler

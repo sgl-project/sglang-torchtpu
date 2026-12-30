@@ -89,15 +89,17 @@ class TestTpuStartupCleanupValidation(CustomTestCase):
             ({}, False),
             ({"attn_dp_size": 2}, False),
             ({"enable_dp_attention_local_control_broadcast": True}, False),
+            ({"attn_dp_size": 2, "ep_join_mode": "scale"}, True),
+            ({"attn_dp_size": 1, "ep_join_mode": "scale"}, True),
             (
                 {
                     "attn_dp_size": 2,
+                    "ep_join_mode": "recover",
                     "enable_dp_attention_local_control_broadcast": True,
                 },
                 True,
             ),
-            ({"attn_dp_size": 2, "ep_join_mode": "scale"}, True),
-            ({"attn_dp_size": 1, "ep_join_mode": "scale"}, True),
+            ({"attn_dp_size": 1, "ep_join_mode": "recover"}, False),
             (
                 {
                     "attn_dp_size": 2,
@@ -118,9 +120,7 @@ class TestTpuStartupCleanupValidation(CustomTestCase):
             with self.subTest(fields=fields):
                 args = ServerArgs(model_path="dummy", **{"device": "tpu", **fields})
                 if rejected:
-                    with self.assertRaisesRegex(
-                        ValueError, "global control broadcasts"
-                    ):
+                    with self.assertRaisesRegex(ValueError, "--elastic-ep-join-mode"):
                         run_hook(handle_other_validations, args)
                 else:
                     run_hook(handle_other_validations, args)
@@ -129,7 +129,24 @@ class TestTpuStartupCleanupValidation(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "must decode to a JSON object"):
             run_hook(handle_other_validations, args)
 
-    def test_rejects_automatically_enabled_local_control(self):
+    def test_only_rust_accepts_attention_dp_local_control(self):
+        for rust in (False, True):
+            with self.subTest(rust=rust), envs.SGLANG_RUST_SERVER.override(rust):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    attn_dp_size=2,
+                    enable_dp_attention_local_control_broadcast=True,
+                )
+                if rust:
+                    run_hook(handle_other_validations, args)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "global control broadcasts"
+                    ):
+                        run_hook(handle_other_validations, args)
+
+    def test_python_rejects_automatically_enabled_local_control(self):
         args = ServerArgs(
             model_path="dummy",
             device="tpu",
@@ -155,7 +172,10 @@ class TestTpuStartupCleanupValidation(CustomTestCase):
         self.assertTrue(
             resolving_view(args).enable_dp_attention_local_control_broadcast
         )
-        with self.assertRaisesRegex(ValueError, "elastic EP"):
+        with (
+            envs.SGLANG_RUST_SERVER.override(False),
+            self.assertRaisesRegex(ValueError, "global control broadcasts"),
+        ):
             run_hook(handle_other_validations, args)
 
 
