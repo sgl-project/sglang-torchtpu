@@ -17,6 +17,7 @@
 """SparseCore Pallas scatter of MLA latents into the paged KV cache."""
 
 import jax
+import jax.numpy as jnp
 
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils, scatter_utils
 
@@ -63,13 +64,21 @@ def scatter(
             query_start_loc=query_start_loc,
             page_size=spec.page_size,
         )
-    if spec.layout is kv_cache_utils.KVCacheLayout.TENSORCORE:
+    name = f"scatter_{spec.cache_type.value}_{spec.layout.value}_cache"
+    tc_tiled = spec.layout is kv_cache_utils.KVCacheLayout.TENSORCORE
+    if tc_tiled and spec.tokens_per_row == 1 and _word_rows():
+        words = kv_cache_utils.pack_tokens(values, spec.token_bytes)
+        return scatter_utils.scatter_word_rows(
+            cache, jax.lax.bitcast_convert_type(words, jnp.int32), dst_rows, name=name
+        )
+    if tc_tiled:
         src = kv_cache_utils.as_token_bytes(values, spec.token_bytes)
     else:
         src = kv_cache_utils.pack_tokens(values, spec.token_bytes)
-    return scatter_utils.scatter_rows(
-        cache,
-        src,
-        dst_rows,
-        name=f"scatter_{spec.cache_type.value}_{spec.layout.value}_cache",
-    )
+    return scatter_utils.scatter_rows(cache, src, dst_rows, name=name)
+
+
+def _word_rows() -> bool:
+    from sglang_tpu.envs import envs
+
+    return envs.SGLANG_TPU_DSA_STORE_WORD_ROWS.get()
