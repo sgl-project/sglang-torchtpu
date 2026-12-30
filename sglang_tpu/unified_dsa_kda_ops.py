@@ -36,12 +36,19 @@ def _ops():
                 src.at[pl.ds(i, 1)], dst.at[pl.ds(page, 1)], sem
             )
 
+        # Negative pages are holes: no copy, the dense row stays undefined.
         def start(i, carry):
-            copy(i).start()
+            @pl.when(pages_ref[i] >= 0)
+            def _():
+                copy(i).start()
+
             return carry
 
         def wait(i, carry):
-            copy(i).wait()
+            @pl.when(pages_ref[i] >= 0)
+            def _():
+                copy(i).wait()
+
             return carry
 
         jax.lax.fori_loop(0, n, start, 0)
@@ -206,9 +213,10 @@ def _rows_from_words(words: torch.Tensor) -> torch.Tensor:
 
 def gather_page_words(buf: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
     """Rows ``buf[pages]`` of a uint8 [P, A, 4, C] page buffer as int32 words
-    [n, A, C]; byte j of word (a, c) is row element (a, j, c)."""
+    [n, A, C]; byte j of word (a, c) is row element (a, j, c). Rows of
+    negative pages are undefined."""
     if buf.device.type == "cpu":
-        return _words_from_rows(buf.index_select(0, pages.long()))
+        return _words_from_rows(buf.index_select(0, pages.clamp(min=0).long()))
     _, _, word_gather, _ = _ops()
     return word_gather(buf, pages.to(torch.int32))
 
@@ -217,9 +225,10 @@ def scatter_page_words(
     buf: torch.Tensor, pages: torch.Tensor, words: torch.Tensor
 ) -> None:
     """``buf[pages] = words`` (int32 [n, A, C]) in place; inverse of
-    :func:`gather_page_words`."""
+    :func:`gather_page_words`. Rows of negative pages are dropped."""
     if buf.device.type == "cpu":
-        buf.index_copy_(0, pages.long(), _rows_from_words(words))
+        keep = pages >= 0
+        buf.index_copy_(0, pages[keep].long(), _rows_from_words(words[keep]))
         return
     _, _, _, word_scatter = _ops()
     out, _ = word_scatter(buf, pages.to(torch.int32), words)

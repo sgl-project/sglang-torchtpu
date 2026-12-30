@@ -94,6 +94,21 @@ class TestUnifiedDsaKdaLayout(unittest.TestCase):
             torch.testing.assert_close(got_conv, conv, rtol=0, atol=0)
             torch.testing.assert_close(got_rec, rec, rtol=0, atol=0)
 
+    def test_hole_rows_are_skipped(self):
+        layout = _layout()
+        num_pages = 1 + 2 * layout.units_per_slot
+        pool = _pool(layout, num_pages)
+        units = torch.arange(1, num_pages).reshape(2, -1)
+        conv = torch.randn(2, KM1, 1, CONV_DIM)
+        rec = torch.randn(2, HEADS, D, D)
+        pool.scatter_layer_state(0, units, conv, rec)
+        holes = torch.cat((torch.full_like(units[:1], -1), units[1:]))
+        pool.scatter_layer_state(0, holes, conv.neg(), rec.neg())
+        got_conv, got_rec = pool.gather_layer_state(0, units)
+        torch.testing.assert_close(got_conv[0], conv[0], rtol=0, atol=0)
+        torch.testing.assert_close(got_rec[0], rec[0], rtol=0, atol=0)
+        torch.testing.assert_close(got_rec[1], rec[1].neg(), rtol=0, atol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

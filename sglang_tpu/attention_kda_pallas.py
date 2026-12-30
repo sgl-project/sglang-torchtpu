@@ -46,29 +46,23 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
         """Run on a dense copy of the batch's states held in shared DSA pages.
 
         Rows of the copy: 0 null, 1..B the requests' slots, B+1..2B their
-        tracking slots (disabled tracks point at slot 0, the sink pages).
+        tracking slots. Rows without a slot (row 0, padding, idle tracks) list
+        page -1: the copies skip them, and the kernel neither reads nor writes
+        them.
         """
         if self._read_offsets is not None:
             raise NotImplementedError("unified DSA/KDA pool: no verify checkpoints")
         state_slots = self._state_indices
         batch = state_slots.shape[0]
         rows = torch.arange(1, batch + 1, dtype=torch.int32, device=state_slots.device)
-        units = state_pool.slot_units.index_select(0, state_slots.clamp(min=0).long())
-        layer_idx = self.req_to_token_pool.mamba_map[layer.layer_id]
-        conv, rec = state_pool.gather_layer_state(layer_idx, units)
-        # The kernel only writes tracking rows, so they start as zeros.
+        slots = [state_slots.new_full((1,), -1), state_slots]
         track_rows = None
         if self._track_indices is not None:
-            track_slots = torch.where(self._track_end >= 0, self._track_indices, 0)
-            units = torch.cat(
-                (units, state_pool.slot_units.index_select(0, track_slots.long()))
-            )
+            slots.append(torch.where(self._track_end >= 0, self._track_indices, -1))
             track_rows = rows + batch
-        conv = torch.cat((conv.new_zeros((1, *conv.shape[1:])), conv))
-        rec = torch.cat((rec.new_zeros((1, *rec.shape[1:])), rec))
-        if track_rows is not None:
-            conv = torch.cat((conv, conv.new_zeros((batch, *conv.shape[1:]))))
-            rec = torch.cat((rec, rec.new_zeros((batch, *rec.shape[1:]))))
+        units = state_pool.page_units(torch.cat(slots))
+        layer_idx = self.req_to_token_pool.mamba_map[layer.layer_id]
+        conv, rec = state_pool.gather_layer_state(layer_idx, units)
         out = self._run_on(
             layer,
             mixed_qkv,
@@ -82,7 +76,7 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
             ),
             track_indices=track_rows,
         )
-        state_pool.scatter_layer_state(layer_idx, units, conv[1:], rec[1:])
+        state_pool.scatter_layer_state(layer_idx, units, conv, rec)
         return out
 
     def _run_on(

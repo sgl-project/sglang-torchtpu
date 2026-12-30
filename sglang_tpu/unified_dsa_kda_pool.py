@@ -375,11 +375,17 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
     # Only slices and int indexing below: a Python list used as an index becomes
     # a host tensor the compiled forward cannot take as a constant.
 
+    def page_units(self, slots: torch.Tensor) -> torch.Tensor:
+        """Page lists [n, U] of ``slots`` (device ids); slot -1 lists page -1,
+        which the page copies skip."""
+        units = self.slot_units.index_select(0, slots.clamp(min=0).long())
+        return torch.where(slots.unsqueeze(1) >= 0, units, -1)
+
     def gather_layer_state(
         self, layer_idx: int, units: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """(conv [B, K-1, 1, C], recurrent [B, n_v, d_k, d_v]) of the slots whose
-        page lists are ``units`` ([B, U] int)."""
+        page lists are ``units`` ([B, U] int); rows of -1 lists are undefined."""
         lay = self.layout
         b = units.shape[0]
         n_v, d_k, d_v = self._rec_shape
@@ -418,7 +424,8 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         conv: torch.Tensor,
         rec: torch.Tensor,
     ) -> None:
-        """Write rows of ``conv`` / ``rec`` back to the pages ``units`` names."""
+        """Write rows of ``conv`` / ``rec`` back to the pages ``units`` names;
+        rows of -1 lists are dropped."""
         lay = self.layout
         b = units.shape[0]
         n_v, d_k, d_v = self._rec_shape
