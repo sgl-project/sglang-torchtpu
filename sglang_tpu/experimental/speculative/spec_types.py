@@ -181,8 +181,8 @@ class DraftBlockInputs(NamedTuple):
       input_ids: [pbs * width] tokens of the block.
       positions: [pbs * width] int64.
       cache_locs: [pbs * width] int64 KV slots.
-      seq_lens: [pbs] length handed to the forward, 0 on padded rows: post-block
-        for the block drafter, pre-row for the chain drafter (RPA adds the width).
+      seq_lens: [pbs] pre-row length handed to the forward, 0 on padded rows (RPA
+        adds the width).
       extend_prefix_lens: [pbs] int32 pre-block lengths, 0 on padded rows.
       extend_seq_lens: [pbs] int32, width on live rows and 0 on padded rows.
     """
