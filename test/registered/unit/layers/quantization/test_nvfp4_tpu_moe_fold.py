@@ -560,9 +560,7 @@ class TestNvfp4Block512Contract(CustomTestCase):
             (2, 1, True, 4, 2),
         ]
         for ep_size, ep_rank, no_combine, exp_global, exp_offset in cases:
-            with self.subTest(
-                ep_size=ep_size, ep_rank=ep_rank, no_combine=no_combine
-            ):
+            with self.subTest(ep_size=ep_size, ep_rank=ep_rank, no_combine=no_combine):
                 ret = (
                     torch.ones(2, 2, HIDDEN_SIZE, dtype=torch.bfloat16)
                     if no_combine
@@ -586,17 +584,11 @@ class TestNvfp4Block512Contract(CustomTestCase):
                 self.assertEqual(call["global_num_experts"], exp_global)
                 self.assertEqual(call["expert_group_offset"], exp_offset)
                 torch.testing.assert_close(call["topk_weights"], topk_weights)
-                torch.testing.assert_close(
-                    call["topk_ids"], topk_ids.to(torch.int32)
-                )
+                torch.testing.assert_close(call["topk_ids"], topk_ids.to(torch.int32))
                 self.assertEqual(tuple(result.hidden_states.shape), tuple(ret.shape))
                 if no_combine and ep_size > 1:
-                    self.assertEqual(
-                        result.hidden_states[0, 1].abs().max().item(), 0.0
-                    )
-                    self.assertEqual(
-                        result.hidden_states[0, 0].abs().min().item(), 1.0
-                    )
+                    self.assertEqual(result.hidden_states[0, 1].abs().max().item(), 0.0)
+                    self.assertEqual(result.hidden_states[0, 0].abs().min().item(), 1.0)
 
     def test_fused_backend_prepares_layer_eagerly(self):
         from sglang_tpu import fp4_moe
