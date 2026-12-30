@@ -407,6 +407,33 @@ class TpuEnvs:
     # Pooled DSA indexer: keep each request's raw key|gate rows in a ring of pages per
     # request slot instead of one row per pool token; only the open pool is read back.
     SGLANG_TPU_DSA_KPOOL_RAW_RING = EnvBool(False)
+    # DSA indexer layers, prefill: the q_b projection and the head-major sparse-MLA
+    # query with its roped key (SGLANG_TPU_DSA_HEAD_MAJOR_ATTN, ..._QUERY_PREP_KEY_ROPE,
+    # fp8_linear's Pallas q_b) run inside the top-k op, under its last top-k's
+    # SparseCore wait (hooks/dsa_tail_query.py). Same kernels. Off by default.
+    SGLANG_TPU_DSA_INDEX_TAIL_QUERY = EnvBool(False)
+    # DSA indexer: rope the query and key and FP8-quantize the query in one Pallas
+    # kernel (attention/pallas/dsa_index_query.py) instead of the torch rope and the
+    # top-k op's XLA quantize. Same bits.
+    SGLANG_TPU_DSA_INDEX_QUERY_PREP = EnvBool(False)
+    # DSA indexer, prefill: store the index keys as 4-token word rows on the
+    # SparseCore (XLA only for a request's partial first/last row), not the XLA
+    # gather / merge / whole-row scatter. Same bits.
+    SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE = EnvBool(False)
+    # DSA indexer: KV pages per block of the StreamIndex mixed (extend) pass. The
+    # kernel's per-block cost (page DMAs, strided score-row writes) dominates at the
+    # default 2; 16 measured 4.20 -> 2.11 ms per layer at 2,048 tokens on 90K. Same
+    # scores. 0 = default.
+    SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES = EnvInt(0)
+    # DSA indexer: queries per block of the StreamIndex mixed (extend) pass; each
+    # (query block, KV block) step pays its page DMAs and matmul fill and drain
+    # once, so 256 halves those for 256-token chunks. Same scores. 0 = default (128).
+    SGLANG_TPU_DSA_INDEX_MIXED_QUERIES = EnvInt(0)
+    # DSA indexer, EXTEND batches with rows past one SparseCore slice (32K keys),
+    # with SGLANG_TPU_SCTOPK_FLAT_SCORES: score the rows in chunks of this many
+    # tokens and run each chunk's SparseCore top-k under the next chunk's scoring.
+    # Same rows in the same order. 0 = off.
+    SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS = EnvInt(0)
     # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
     # LSE all-gather and weighting always stay in fp32.
     SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
@@ -972,34 +999,6 @@ class TpuEnvs:
     # kernel also writes lane-wise maxima of every 16 score rows, so the top-k's
     # candidate bound skips its own max pass over the scores. Same rows.
     SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA = EnvBool(False)
-
-    # DSA indexer layers, prefill: the q_b projection and the head-major sparse-MLA
-    # query with its roped key (SGLANG_TPU_DSA_HEAD_MAJOR_ATTN, ..._QUERY_PREP_KEY_ROPE,
-    # fp8_linear's Pallas q_b) run inside the top-k op, under its last top-k's
-    # SparseCore wait (hooks/dsa_tail_query.py). Same kernels. Off by default.
-    SGLANG_TPU_DSA_INDEX_TAIL_QUERY = EnvBool(False)
-    # DSA indexer: rope the query and key and FP8-quantize the query in one Pallas
-    # kernel (attention/pallas/dsa_index_query.py) instead of the torch rope and the
-    # top-k op's XLA quantize. Same bits.
-    SGLANG_TPU_DSA_INDEX_QUERY_PREP = EnvBool(False)
-    # DSA indexer, prefill: store the index keys as 4-token word rows on the
-    # SparseCore (XLA only for a request's partial first/last row), not the XLA
-    # gather / merge / whole-row scatter. Same bits.
-    SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE = EnvBool(False)
-    # DSA indexer: KV pages per block of the StreamIndex mixed (extend) pass. The
-    # kernel's per-block cost (page DMAs, strided score-row writes) dominates at the
-    # default 2; 16 measured 4.20 -> 2.11 ms per layer at 2,048 tokens on 90K. Same
-    # scores. 0 = default.
-    SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES = EnvInt(0)
-    # DSA indexer: queries per block of the StreamIndex mixed (extend) pass; each
-    # (query block, KV block) step pays its page DMAs and matmul fill and drain
-    # once, so 256 halves those for 256-token chunks. Same scores. 0 = default (128).
-    SGLANG_TPU_DSA_INDEX_MIXED_QUERIES = EnvInt(0)
-    # DSA indexer, EXTEND batches with rows past one SparseCore slice (32K keys),
-    # with SGLANG_TPU_SCTOPK_FLAT_SCORES: score the rows in chunks of this many
-    # tokens and run each chunk's SparseCore top-k under the next chunk's scoring.
-    # Same rows in the same order. 0 = off.
-    SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS = EnvInt(0)
 
 
 envs = TpuEnvs()
