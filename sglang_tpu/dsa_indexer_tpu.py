@@ -616,17 +616,20 @@ def _fused_query_prep(
 ) -> bool:
     """SGLANG_TPU_DSA_INDEX_QUERY_PREP for this layer and batch: a roped indexer with
     the TPU rope tables, a token count the kernel blocks, and the unsplit top-k op."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSA_INDEX_QUERY_PREP.get():
+        return False
+
     from sglang.srt.layers.rotary_embedding.rope_variant import (
         DeepseekScalingRotaryEmbedding,
     )
     from sglang_tpu.attention.pallas.dsa_index_query import query_prep_block
-    from sglang_tpu.envs import envs as tpu_envs
 
     rotary_emb = indexer.rotary_emb
     num_tokens, heads, dim = query.shape
     return (
-        tpu_envs.SGLANG_TPU_DSA_INDEX_QUERY_PREP.get()
-        and isinstance(rotary_emb, DeepseekScalingRotaryEmbedding)
+        isinstance(rotary_emb, DeepseekScalingRotaryEmbedding)
         and rotary_emb.rotary_dim == rotary_emb.head_size == indexer.rope_head_dim
         and query.dtype == torch.bfloat16
         and heads <= dim

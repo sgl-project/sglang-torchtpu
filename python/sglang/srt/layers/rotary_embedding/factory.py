@@ -361,6 +361,9 @@ def get_rope(
                     "mscale_all_dim",
                 )
             }
+            if rope_scaling.get("mrope_interleaved_glm", False):
+                # GLM MLA keeps DeepSeek YaRN and ropes 3-D positions per axis.
+                extra_kwargs["mrope_section"] = list(rope_scaling["mrope_section"])
             rotary_emb = DeepseekScalingRotaryEmbedding(
                 head_size,
                 rotary_dim,

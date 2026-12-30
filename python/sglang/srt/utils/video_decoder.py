@@ -40,6 +40,20 @@ def _is_cpu_engine() -> bool:
     return is_cpu()
 
 
+def _pins_frames() -> bool:
+    """Whether decoded host frames go to pinned memory for the async H2D copy.
+
+    The platform answers: CUDA, ROCm, NPU and XPU pin; the CPU engine does not;
+    on TPU pinned memory needs the device, which the front-end process that
+    decodes video must not open (the scheduler holds it).
+    """
+    if _is_cpu_engine():
+        return False
+    from sglang.srt.platforms import current_platform
+
+    return current_platform.is_pin_memory_available()
+
+
 class VideoDecoderWrapper:
     """Unified video decoder that uses torchcodec when available, decord as fallback.
 
@@ -147,13 +161,13 @@ class VideoDecoderWrapper:
 
         if _BACKEND == "torchcodec":
             batch = self._decoder.get_frames_at(indices)
-            if _is_cpu_engine():
+            if batch.data.is_cuda or not _pins_frames():
                 return batch.data
-            return batch.data if batch.data.is_cuda else batch.data.pin_memory()
+            return batch.data.pin_memory()
         else:
             arr = self._decoder.get_batch(indices).asnumpy()
             output = torch.from_numpy(arr)
-            return output if _is_cpu_engine() else output.pin_memory()
+            return output.pin_memory() if _pins_frames() else output
 
     def _parallel_decode(self, indices, num_threads):
         """Decode frames using multiple VideoDecoder instances in parallel threads."""
@@ -187,9 +201,9 @@ class VideoDecoderWrapper:
                 results[idx] = future.result()
 
         output = torch.cat(results, dim=0)
-        if _is_cpu_engine():
+        if output.is_cuda or not _pins_frames():
             return output
-        return output if output.is_cuda else output.pin_memory()
+        return output.pin_memory()
 
     @property
     def source_bytes(self) -> bytes | None:
