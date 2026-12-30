@@ -38,7 +38,10 @@ class TestMuseSparkWeights(unittest.TestCase):
         self.text = ("lm_head.weight", torch.ones(2, 2))
         self.vision = ("model.vision_tower.weight", torch.eye(2))
 
-    @patch("sglang_tpu.tpu_platform.get_shared_slice_bootstrap", return_value=SimpleNamespace(spec=lambda: object()))
+    @patch(
+        "sglang_tpu.tpu_platform.get_shared_slice_bootstrap",
+        return_value=SimpleNamespace(spec=lambda: object()),
+    )
     @patch.object(muse_spark, "get_parallel")
     def test_bf16_shared_experts_require_compatible_decoder(self, parallel, _bootstrap):
         pp = parallel.return_value.pp_group

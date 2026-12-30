@@ -23,10 +23,11 @@ from sglang.srt.managers.cache_controller import (
 from sglang_tpu.kv_free_fence import (
     assert_not_forward_write_target,
 )
+from sglang_tpu.shared_slice import SharedSliceStorageGuard
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
 
 
-class TpuDMAHiCacheController(HiCacheController):
+class TpuDMAHiCacheController(SharedSliceStorageGuard, HiCacheController):
     """HiCache controller whose transfers go through a TPU DMA backend."""
 
     def __init__(self, *args, **kwargs):

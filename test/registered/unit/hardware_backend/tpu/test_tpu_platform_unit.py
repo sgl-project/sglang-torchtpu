@@ -44,6 +44,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang_tpu import shared_slice
 from sglang_tpu.dp_replicas import ReplicaSession
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -664,10 +665,9 @@ class TestTpuPlatformInitialization(CustomTestCase):
 class TestTpuReplicaGroupSelection(CustomTestCase):
     def test_replica_coordinator_requires_active_session(self):
         platform = TpuSRTPlatform()
-        session = ReplicaSession(1, 2, 4, 2, device=6)
-        with patch("sglang_tpu.dp_replicas._active_session", None):
+        with patch.object(shared_slice, "_state", shared_slice._State()):
             self.assertIs(platform.get_group_coordinator_cls(), GroupCoordinator)
-        with patch("sglang_tpu.dp_replicas._active_session", session):
+            shared_slice.set_engine_session(shared_slice.EngineSession(4, 4, {}))
             self.assertIs(platform.get_group_coordinator_cls(), ReplicaGroupCoordinator)
 
     def test_default_platform_leaves_group_creation_to_sglang(self):

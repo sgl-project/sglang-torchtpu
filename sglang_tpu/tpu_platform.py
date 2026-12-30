@@ -23,7 +23,7 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
 # By module: importing dp_replicas first runs platform discovery from its own
 # sglang import, which loads this module before dp_replicas defines its names.
-from sglang_tpu import dp_replicas
+from sglang_tpu import dp_replicas, shared_slice
 from sglang_tpu._logging import get_logger
 from sglang_tpu.tpu_dma_hicache import (
     TPU_HICACHE_IO_BACKEND,
@@ -1676,6 +1676,7 @@ class TpuSRTPlatform(SRTPlatform):
                 "--enable-page-major-kv-layout is a CUDA-only layout flag and is "
                 "not supported on TPU."
             )
+        shared_slice.validate_multi_engine_launch(cfg)
         if cfg.pp_size > 1:
             _validate_pipeline_parallel_args(server_args)
         _resolve_tpu_disagg_transfer_backend(server_args)
@@ -2472,7 +2473,7 @@ class TpuSRTPlatform(SRTPlatform):
         os.environ.pop("TPU_VISIBLE_DEVICES", None)
 
     def get_group_coordinator_cls(self) -> Type[GroupCoordinator]:
-        if dp_replicas.get_replica_session() is not None:
+        if shared_slice.get_engine_session() is not None:
             return _ReplicaGroupCoordinator._load()
         return super().get_group_coordinator_cls()
 
@@ -2499,21 +2500,28 @@ class TpuSRTPlatform(SRTPlatform):
                     "TorchTPU backend initialization requires worker WORLD_SIZE. "
                     "Initialize it from the scheduler worker bootstrap."
                 )
-            bootstrap = get_shared_slice_bootstrap()
-            self._shared_slice_bootstrap = bootstrap
-            shared = bootstrap.spec() if bootstrap is not None else None
-            if bootstrap is None and os.environ.get("SGLANG_TPU_SHARED_SLICE"):
-                raise RuntimeError(
-                    "SGLANG_TPU_SHARED_SLICE is set, but no "
-                    "'sglang_tpu.shared_slice_bootstrap' plugin is installed."
-                )
+            from sglang_tpu.envs import envs as tpu_envs
+
+            multi_engine = tpu_envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get()
+            if multi_engine:
+                self._shared_slice_bootstrap = None
+                slice_owner = shared_slice
+            else:
+                slice_owner = get_shared_slice_bootstrap()
+                self._shared_slice_bootstrap = slice_owner
+                if slice_owner is None and os.environ.get("SGLANG_TPU_SHARED_SLICE"):
+                    raise RuntimeError(
+                        "SGLANG_TPU_SHARED_SLICE is set, but no "
+                        "'sglang_tpu.shared_slice_bootstrap' plugin is installed."
+                    )
+            shared = slice_owner.spec() if slice_owner is not None else None
             if shared is not None:
                 if session is not None:
                     raise ValueError(
                         "TPU engine DP cannot share a slice with a trainer"
                     )
                 # libtpu builds the whole slice, trainer included, from these
-                job = bootstrap.enter_slice_env(shared)
+                job = slice_owner.enter_slice_env(shared)
                 world_size = os.environ["WORLD_SIZE"]
 
             # Keep c10d_functional collectives inside the compiled graph. torch_tpu
@@ -2583,7 +2591,7 @@ class TpuSRTPlatform(SRTPlatform):
 
                 register_fp8_linear_small_m_op()
             if shared is not None:
-                bootstrap.join(shared, job)
+                slice_owner.join(shared, job)
             # Set before registering: importing the model registry imports model_runner,
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
@@ -2692,7 +2700,7 @@ class TpuSRTPlatform(SRTPlatform):
         # a worker on a shared slice sees only its own device, at index 0; joining
         # started PJRT, so torch_tpu checks the index against that one device
         bootstrap = getattr(self, "_shared_slice_bootstrap", None)
-        if bootstrap is not None and bootstrap.joined():
+        if (bootstrap is not None and bootstrap.joined()) or shared_slice.joined():
             return torch.device("tpu", 0)
         return torch.device("tpu", device_id)
 
