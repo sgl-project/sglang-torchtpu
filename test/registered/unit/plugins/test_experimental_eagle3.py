@@ -9,6 +9,7 @@ from typing import NamedTuple
 from unittest.mock import patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -18,6 +19,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -41,7 +43,10 @@ from sglang_tpu.experimental.speculative import (
     chain_spec_worker,
     spec_ops,
 )
-from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+from sglang_tpu.experimental.speculative.base_spec_worker import (
+    TpuSpecWorker,
+    _sampled_row_filters,
+)
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_draft_input import (
     chain_draft_forward_input,
@@ -57,6 +62,7 @@ from sglang_tpu.experimental.speculative.chain_spec_worker import (
     fold_prompt_tail_embeds,
     shift_prompt_tokens,
 )
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier
 from sglang_tpu.experimental.speculative.eagle3 import eagle3_draft_worker
 from sglang_tpu.experimental.speculative.eagle3.eagle3_draft_worker import (
     TpuEagle3DraftWorker,
@@ -74,6 +80,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     finalize_accept,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
+    BucketState,
     DraftResult,
     SpecState,
     TpuSpecVerifyInput,
@@ -106,15 +113,20 @@ def _chain_worker() -> TpuChainSpecWorker:
     return worker
 
 
-def _cpu_joint_filter(probs, top_ks, top_ps, min_ps, **need):
-    """CPU reference of tpu_filter_probs with every filter enabled (ties kept)."""
-    del need
+def _cpu_joint_filter(
+    probs, top_ks, top_ps, min_ps, *, need_top_k, need_top_p, need_min_p
+):
+    """CPU reference of tpu_filter_probs (ties kept)."""
+    assert need_top_p
     desc = probs.sort(dim=-1, descending=True).values
     rows = torch.arange(probs.shape[0])
-    k = top_ks.clamp(1, probs.shape[1]).long() - 1
     nucleus = (desc.cumsum(-1) < top_ps[:, None]).sum(-1).clamp_max(probs.shape[1] - 1)
-    cutoff = torch.maximum(desc[rows, k], desc[rows, nucleus])
-    cutoff = torch.maximum(cutoff, desc[:, 0] * min_ps)
+    cutoff = desc[rows, nucleus]
+    if need_top_k:
+        k = top_ks.clamp(1, probs.shape[1]).long() - 1
+        cutoff = torch.maximum(cutoff, desc[rows, k])
+    if need_min_p:
+        cutoff = torch.maximum(cutoff, desc[:, 0] * min_ps)
     return torch.where(probs >= cutoff[:, None], probs, 0.0)
 
 
@@ -741,9 +753,6 @@ class TestExperimentalEagle3(CustomTestCase):
     def test_greedy_rows_do_not_switch_the_batch_onto_the_filter(self):
         """Greedy rows set core's need_top_k_sampling (top_k = 1); only sampled
         rows' filters may route verify through the full-vocab target filter."""
-        from sglang_tpu.experimental.speculative.base_spec_worker import (
-            _sampled_row_filters,
-        )
 
         def filters(top_ks, top_ps=(1.0, 1.0), min_ps=(0.0, 0.0)):
             return _sampled_row_filters(
@@ -788,6 +797,107 @@ class TestExperimentalEagle3(CustomTestCase):
             [[0.40 / 0.65, 0.25 / 0.65, 0, 0], [0.50 / 0.80, 0.30 / 0.80, 0, 0]]
         ).repeat_interleave(2, dim=0)
         torch.testing.assert_close(filtered, expected)
+
+    @parameterized.expand([("sampled_draft", True), ("greedy_draft", False)])
+    def test_top_p_only_accept_matches_the_full_filter(self, _, sampled_draft):
+        """Skipping the top-k count and min-p changes no kept token, accepted draft
+        or bonus, on tied, unrestricted (top_p = 1) and greedy (top_k = 1) rows."""
+        torch.manual_seed(0)
+        bs, n, vocab = 256, 3, 64
+        logits = (torch.randn(bs * (n + 1), vocab) * 4).round() / 2
+        params = dict(
+            temperatures=torch.tensor([0.7, 1.0, 1.3, 1.0]).repeat(bs // 4),
+            top_ks=torch.tensor([TOP_K_ALL, TOP_K_ALL, 1, 1]).repeat(bs // 4),
+            top_ps=torch.tensor([0.9, 1.0, 0.5, 1.0]).repeat(bs // 4),
+            min_ps=torch.zeros(bs),
+        )
+        draft_logits = logits.view(bs, n + 1, vocab)[:, :n] + torch.randn(bs, n, vocab)
+        args = (logits, draft_logits.argmax(-1), torch.full((bs,), n))
+        rng_step = torch.zeros(1, dtype=torch.int64)
+
+        def accept(top_p_only):
+            if sampled_draft:
+                return accept_drafts_sampled_filtered(
+                    *args,
+                    draft_logits,
+                    **params,
+                    rng_step=rng_step,
+                    top_p_only=top_p_only,
+                )
+            return accept_drafts_target_only(
+                *args,
+                **params,
+                threshold_single=1.0,
+                threshold_acc=1.0,
+                rng_step=rng_step,
+                top_p_only=top_p_only,
+            )
+
+        with patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter):
+            probs, only_probs = (
+                _filtered_target_probs(
+                    logits, **params, num_verify_rows=n + 1, top_p_only=top_p_only
+                )
+                for top_p_only in (False, True)
+            )
+            (correct, bonus), (only_correct, only_bonus) = accept(False), accept(True)
+        self.assertTrue(torch.equal(only_probs, probs))
+        self.assertTrue(torch.equal(only_correct, correct))
+        self.assertTrue(torch.equal(only_bonus, bonus))
+
+    @parameterized.expand(
+        [
+            (f"{name}_{draft}_draft", draft == "sampled", *row)
+            for draft in ("sampled", "greedy")
+            for name, *row in (
+                ("top_p", TOP_K_ALL, 0.5, 0.0, True),
+                ("top_k", 8, 1.0, 0.0, False),
+                ("min_p", TOP_K_ALL, 1.0, 0.1, False),
+            )
+        ]
+    )
+    def test_verifier_filters_by_top_p_only_when_no_row_needs_more(
+        self, _, sampled_draft, top_k, top_p, min_p, top_p_only
+    ):
+        """One sampled row with top_k or min_p puts its whole batch, here with a
+        greedy and a top-p row, on the full filter."""
+        params = SimpleNamespace(
+            vocab_size=16,
+            top_ks=torch.tensor([1, TOP_K_ALL, top_k]),
+            top_ps=torch.tensor([1.0, 0.9, top_p]),
+            min_ps=torch.tensor([0.0, 0.0, min_p]),
+        )
+        bucket = BucketState(
+            torch.arange(3),
+            SpecState(torch.zeros(3).long(), torch.ones(3).long(), torch.ones(3)),
+            torch.ones(3, dtype=torch.bool),
+            torch.ones(3),
+            params.top_ks,
+            params.top_ps,
+            params.min_ps,
+            **_sampled_row_filters(params),
+        )
+        draft_logits = torch.zeros(3, 1, 16) if sampled_draft else None
+        with patch.object(
+            spec_ops, "tpu_filter_probs", side_effect=_cpu_joint_filter
+        ) as filter_probs:
+            ChainVerifier().accept(
+                logits_output=LogitsProcessorOutput(
+                    next_token_logits=torch.zeros(6, 16)
+                ),
+                draft_result=DraftResult(
+                    torch.zeros(3, 1).long(), draft_logits, torch.ones(3)
+                ),
+                bucket=bucket,
+                num_verify_rows=2,
+                rng_step=torch.zeros(1, dtype=torch.int64),
+                threshold_single=1.0,
+                threshold_acc=1.0,
+                block_verification=False,
+            )
+        need = filter_probs.call_args.kwargs
+        self.assertEqual(need["need_top_k"], not top_p_only)
+        self.assertEqual(need["need_min_p"], not top_p_only)
 
     def test_draft_extend_reads_valid_tokens_at_post_write_lengths(self):
         """Draft extend rewrites the whole verify window: rows past the accepted
@@ -863,6 +973,13 @@ class TestExperimentalEagle3(CustomTestCase):
             ),
         ):
             worker._warmup_target_only_accept()
+            # One program with the full target filter and one with top-p alone.
+            self.assertEqual([args[-1] for args in calls], [False, True])
+            worker._warmup_sampled_accept(
+                4, torch.zeros(4, 2, dtype=torch.int64), torch.zeros(4, 2, 8)
+            )
+        # The unfiltered accept, then the filtered one with the same two programs.
+        self.assertEqual([args[-1] for args in calls[3:]], [False, True])
         logits, _, _, temperatures, top_ks, top_ps, min_ps, *_ = calls[0]
         self.assertEqual((logits.shape, logits.dtype), ((12, 8), torch.float32))
         self.assertEqual(len({id(t) for t in (temperatures, top_ps, min_ps)}), 3)
