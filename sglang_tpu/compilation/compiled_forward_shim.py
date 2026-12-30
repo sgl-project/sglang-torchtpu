@@ -9,8 +9,10 @@ padded decoder outputs back to real request shapes.
 
 from __future__ import annotations
 
+import contextlib as _contextlib
 import functools
 import inspect
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
@@ -29,6 +31,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.triton_utils import next_power_of_2
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.bucketer import (
     Bucketer,
@@ -53,6 +56,7 @@ from sglang_tpu.cp_forward import (
 from sglang_tpu.envs import envs
 from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.host_upload import upload
+from sglang_tpu.pp_wave import pp_transfer_rows
 
 if TYPE_CHECKING:
     from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
@@ -95,6 +99,9 @@ _BS_FIELDS = (
     "encoder_lens",
     *_MAMBA_TRACK_FIELDS,
 )
+_NON_MAMBA_BS_FIELDS = tuple(
+    field for field in _BS_FIELDS if field not in _MAMBA_TRACK_FIELDS
+)
 
 # Python-list batch metadata can become Dynamo guards; pad to bucket length.
 _BS_CPU_LIST_FIELDS = (
@@ -106,6 +113,35 @@ _BS_CPU_LIST_FIELDS = (
 _REAL_Q_KEY = "_tpu_real_q"
 _REAL_B_KEY = "_tpu_real_b"
 _DEFAULT_KWARG_TYPES = (type(None), bool, int, float, str)
+
+
+# DP attention: set while a compiled model forward traces or runs. Under DP
+# attention a model forward also holds the MoE's world collectives, so
+# attention-group Pallas ops built inside it take a mesh over the whole TP
+# group; ops outside keep their attention group's own mesh.
+# The scheduler enters this synchronous scope outside the graph. Dynamo can
+# guard a thread-local bool, but cannot trace ContextVar.get(). A constant
+# would incorrectly reuse the forward mesh for a standalone sampler.
+class _ForwardState(threading.local):
+    def __init__(self):
+        self.active = False
+
+
+_FORWARD_STATE = _ForwardState()
+
+
+@_contextlib.contextmanager
+def in_model_forward():
+    previous = _FORWARD_STATE.active
+    _FORWARD_STATE.active = True
+    try:
+        yield
+    finally:
+        _FORWARD_STATE.active = previous
+
+
+def in_model_forward_active() -> bool:
+    return _FORWARD_STATE.active
 
 
 def _extend_batch_cap(
@@ -131,6 +167,51 @@ def _static_default_kwargs(fn: Callable[..., Any]) -> dict[str, Any]:
         if param.default is not inspect.Parameter.empty
         and isinstance(param.default, _DEFAULT_KWARG_TYPES)
     }
+
+
+def _static_default_positional_tail(
+    fn: Callable[..., Any],
+) -> tuple[tuple[bool, Any], ...]:
+    """Static defaults for positional parameters beyond ``(input_ids, positions, forward_batch)``."""
+    signature = getattr(fn, "__signature__", None)
+    if signature is None:
+        return ()
+    positional = [
+        param
+        for param in signature.parameters.values()
+        if param.kind
+        in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
+    if len(positional) <= 3:
+        return ()
+    return tuple(
+        (
+            param.default is not inspect.Parameter.empty
+            and isinstance(param.default, _DEFAULT_KWARG_TYPES),
+            param.default,
+        )
+        for param in positional[3:]
+    )
+
+
+def _trim_default_positional_args(
+    args: tuple[Any, ...],
+    default_tail: tuple[tuple[bool, Any], ...],
+) -> tuple[Any, ...]:
+    """Drop trailing positional args matching static parameter defaults."""
+    if not args or not default_tail or len(args) > len(default_tail):
+        return args
+    end = len(args)
+    while end > 0:
+        has_default, default_val = default_tail[end - 1]
+        if has_default and _matches_default(args[end - 1], default_val):
+            end -= 1
+        else:
+            break
+    return args[:end] if end != len(args) else args
 
 
 def _matches_default(value: Any, default: Any) -> bool:
@@ -178,12 +259,14 @@ def _localize_cp_inputs(
     # them local like every other token-indexed input; leaving them global is a
     # serve-time recompile, which `fail_on_recompile` turns into a crash on the
     # first request.
-    supplied_embeds = kwargs.get("input_embeds") is not None
-    if supplied_embeds:
+    kw_embeds = kwargs.get("input_embeds") is not None
+    pos_embeds = not kw_embeds and bool(args) and isinstance(args[0], torch.Tensor)
+    supplied_embeds = kw_embeds or pos_embeds
+    if kw_embeds:
         kwargs["input_embeds"] = cp_local_embeds(
             input_embeds=kwargs["input_embeds"], layout=cp_layout
         )
-    else:
+    elif pos_embeds:
         args = _cp_localize_embeds_in_args(args=args, cp_layout=cp_layout)
     if supplied_embeds or not embeds_tokens:
         # Later stages take their activations from the proxy, and a caller that
@@ -197,7 +280,12 @@ def _localize_cp_inputs(
     return input_ids, positions, args
 
 
-def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
+def _fit_pp_proxy_rows(
+    proxy: Any,
+    input_ids: Any,
+    forward_batch: Any,
+    transfer_rows: Callable[[int], int] = lambda rows: rows,
+) -> Any:
     """Bring a pipeline proxy to the padded batch's token axis.
 
     The ICI wave delivers the previous stage's activations at its fixed buffer
@@ -206,15 +294,30 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
     different buckets and is rejected. The buffered hand-off receives exactly
     the padded token count the scheduler derived from the batch, so any other
     row count there means that derivation and this padding disagree.
+    ``transfer_rows``: the rows a stage hands on for a padded token count
+    (``pp_wave.pp_transfer_rows``).
     """
     reference = input_ids if input_ids is not None else forward_batch.input_ids
     if reference is None:
         return proxy
-    expected = int(reference.shape[0])
+    expected = transfer_rows(int(reference.shape[0]))
     exact = envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+    residual = proxy.tensors.get("residual")
     tensors = {}
     trimmed = False
     for name, tensor in proxy.tensors.items():
+        if (
+            exact
+            and name == "hidden_states"
+            and isinstance(residual, torch.Tensor)
+            and int(residual.shape[0]) == expected
+            and pp_wire.is_wire_tiles(
+                tensor, rows=expected, width=int(residual.shape[1])
+            )
+        ):
+            # The tile-ordered activation; the model decodes it in-graph.
+            tensors[name] = tensor
+            continue
         if isinstance(tensor, torch.Tensor):
             rows = int(tensor.shape[0])
             if exact and rows != expected:
@@ -237,7 +340,10 @@ def _fit_pp_proxy_rows(proxy: Any, input_ids: Any, forward_batch: Any) -> Any:
 
 
 def _fit_pp_proxy_in_args(
-    args: tuple[Any, ...], input_ids: Any, forward_batch: Any
+    args: tuple[Any, ...],
+    input_ids: Any,
+    forward_batch: Any,
+    transfer_rows: Callable[[int], int] = lambda rows: rows,
 ) -> tuple[Any, ...]:
     """Trim a pipeline proxy that arrived as a positional argument.
 
@@ -249,7 +355,7 @@ def _fit_pp_proxy_in_args(
     """
     for index, value in enumerate(args):
         if isinstance(value, PPProxyTensors):
-            fitted = _fit_pp_proxy_rows(value, input_ids, forward_batch)
+            fitted = _fit_pp_proxy_rows(value, input_ids, forward_batch, transfer_rows)
             if fitted is not value:
                 return args[:index] + (fitted,) + args[index + 1 :]
             break
@@ -686,6 +792,26 @@ def _pad_forward_batch_inputs(
     return real_q_out, real_b_out
 
 
+def _needs_tensor_padding(forward_batch: Any, *, pad_t: int | None, pad_b: int) -> bool:
+    """Whether any token-indexed, spec hidden-state, or non-Mamba bs tensor is shorter than its bucket."""
+    if pad_t is not None:
+        for field in _TOKEN_FIELDS:
+            val = getattr(forward_batch, field, None)
+            dim = _TOKEN_FIELD_DIM.get(field, 0)
+            if isinstance(val, torch.Tensor) and val.shape[dim] < pad_t:
+                return True
+        spec_info = forward_batch.spec_info
+        if spec_info is not None:
+            hs = getattr(spec_info, "hidden_states", None)
+            if isinstance(hs, torch.Tensor) and hs.ndim >= 1 and hs.shape[0] < pad_t:
+                return True
+    for field in _NON_MAMBA_BS_FIELDS:
+        val = getattr(forward_batch, field, None)
+        if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
+            return True
+    return False
+
+
 def _pad_batch_fields(
     forward_batch: Any,
     *,
@@ -702,11 +828,6 @@ def _pad_batch_fields(
     """
     # Uploads first: they stay out of the deferred padding program below.
     _pad_mamba_tracking(forward_batch, pad_b)
-    # The pads of the device fields run as one program, not one per field
-    # (fused_eager.py: a decode step's eager ops between two graphs must stay
-    # under PJRT's 32 executions in flight). Only modes with a fixed token count
-    # per request fuse: a fused program is keyed by every field's live shape, and
-    # prompt lengths would make one per combination, which warm-up cannot cover.
     mode = forward_batch.forward_mode
     fuse = (
         mode.is_decode()
@@ -714,23 +835,40 @@ def _pad_batch_fields(
         or mode.is_target_verify()
         or mode.is_draft_extend_v2()
     )
-    with fused_eager_ops(fuse) as fused:
-        if pad_t is not None:
-            _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
-        for field in _BS_FIELDS:
-            if field in _MAMBA_TRACK_FIELDS:
-                continue
-            val = getattr(forward_batch, field, None)
-            if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
-                setattr(forward_batch, field, _zero_pad_dim0(val, pad_b))
-    if fused:
-        spec_info = forward_batch.spec_info
-        submit(
-            (
-                *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
-                *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
-                getattr(spec_info, "hidden_states", None),
+    if _needs_tensor_padding(forward_batch, pad_t=pad_t, pad_b=pad_b):
+        # The pads of the device fields run as one program, not one per field
+        # (fused_eager.py: a decode step's eager ops between two graphs must stay
+        # under PJRT's 32 executions in flight). Only modes with a fixed token count
+        # per request fuse: a fused program is keyed by every field's live shape, and
+        # prompt lengths would make one per combination, which warm-up cannot cover.
+        with fused_eager_ops(fuse) as fused:
+            if pad_t is not None:
+                _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
+            for field in _NON_MAMBA_BS_FIELDS:
+                val = getattr(forward_batch, field, None)
+                if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
+                    setattr(forward_batch, field, _zero_pad_dim0(val, pad_b))
+        if fused:
+            spec_info = forward_batch.spec_info
+            submit(
+                (
+                    *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
+                    *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
+                    getattr(spec_info, "hidden_states", None),
+                )
             )
+    elif fuse and forward_batch.mrope_positions is not None:
+        # repeat(3, 1) leaves mrope_positions unmaterialized even in DEFER_NEVER;
+        # flush it before execute sees it aliased on positions and mrope_positions.
+        submit((forward_batch.mrope_positions,))
+    elif (
+        pad_t is not None
+        and mode == ForwardMode.EXTEND
+        and forward_batch.input_ids.device.type != "cpu"
+    ):
+        print_warning_once(
+            "Prefill tokens reached padding on the device instead of the host, "
+            "which may compile a program per prompt length."
         )
 
     # Normalize tensor/None values to padded lists so every extend batch
@@ -919,7 +1057,7 @@ def precompile_kv_offload(host_pool: TpuFusedMHATokenToKVPoolHost) -> None:
 
 
 class _SkipGuardStance:
-    """Run a serving-time decode with Dynamo's skip_guard_eval_unsafe stance.
+    """Run a serving-time decode or target-verify forward with Dynamo's skip_guard_eval_unsafe stance.
 
     Armed only once warmup froze torch.compile with fail_on_recompile: every
     decode graph is then precompiled, and Dynamo's differentiating guards
@@ -957,6 +1095,11 @@ class _SkipGuardStance:
     def __exit__(self, *exc: Any) -> None:
         self._eval_frame._set_stance(self._prior)
         self._prior = None
+
+
+def _skips_guard_eval(stance: _SkipGuardStance, mode: ForwardMode) -> bool:
+    """Decode and spec-verify forwards run every serving step; extend keeps all guards."""
+    return (mode.is_decode() or mode.is_target_verify()) and stance.armed()
 
 
 class CompiledForwardShim:
@@ -998,6 +1141,7 @@ class CompiledForwardShim:
         if signature is not None:
             self.__signature__ = signature
         self._default_kwargs = _static_default_kwargs(compiled_fn)
+        self._default_positional_tail = _static_default_positional_tail(compiled_fn)
         from sglang_tpu.envs import envs as tpu_envs
 
         self._skip_guard_stance = (
@@ -1048,6 +1192,9 @@ class CompiledForwardShim:
         self._recompilation_checker = checker
         self._model_label = model_label
 
+    def _pp_transfer_rows(self, rows: int) -> int:
+        return pp_transfer_rows(self.policy.model_runner.model, rows)
+
     def _is_first_pp_stage(self) -> bool:
         pp_group = self.policy.model_runner.pp_group
         return pp_group is not None and bool(pp_group.is_first_rank)
@@ -1094,6 +1241,12 @@ class CompiledForwardShim:
         if not torch.compiler.is_compiling():
             self.wait_for_hicache_reload()
 
+        if self._default_positional_tail and args:
+            # Outer CausalLM wrappers often pass trailing default None args
+            # positionally (e.g. ``self.model(ids, pos, fb, input_embeds)``)
+            # while precompile invokes ``self.model(ids, pos, fb)``. Trim
+            # trailing static defaults so both share one Dynamo arity guard.
+            args = _trim_default_positional_args(args, self._default_positional_tail)
         if self._default_kwargs and kwargs:
             # Dynamo treats omitted kwargs and explicit defaults as different
             # call shapes; drop explicit default values.
@@ -1168,7 +1321,10 @@ class CompiledForwardShim:
                 embed_tokens=self.policy.model_runner.model.get_input_embeddings(),
             )
         if forward_batch.input_embeds is not None:
-            kwargs["input_embeds"] = forward_batch.input_embeds
+            if args and isinstance(args[0], torch.Tensor):
+                args = (forward_batch.input_embeds,) + args[1:]
+            else:
+                kwargs["input_embeds"] = forward_batch.input_embeds
         # Pin is_prefill_only for the compiled forward. An idle batch computes
         # it as True (all() over zero requests) while real batches are False;
         # the compiled forward reads the value, so it must be identical across
@@ -1281,22 +1437,29 @@ class CompiledForwardShim:
                         proxy=pp_proxy_tensors,
                         input_ids=input_ids,
                         forward_batch=forward_batch,
+                        transfer_rows=self._pp_transfer_rows,
                     )
             elif any(isinstance(value, PPProxyTensors) for value in args):
                 if not self._is_first_pp_stage():
                     args = _fit_pp_proxy_in_args(
-                        args=args, input_ids=input_ids, forward_batch=forward_batch
+                        args=args,
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        transfer_rows=self._pp_transfer_rows,
                     )
             skip_guards = self._skip_guard_stance
-            if (
-                skip_guards is not None
-                and forward_batch.forward_mode.is_decode()
-                and skip_guards.armed()
+            if skip_guards is not None and _skips_guard_eval(
+                skip_guards, forward_batch.forward_mode
             ):
-                with skip_guards:
+                with skip_guards, in_model_forward():
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
-            else:
+            elif torch.compiler.is_compiling():
+                # Fused draft loops enter the context outside the graph. Mutating
+                # the forward scope here would repeat it at every draft step.
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
+            else:
+                with in_model_forward():
+                    out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             if isinstance(out, PendingCall) and "logit_rows" in saved:
                 # A deferred call (direct_compile.warmup_async) reads its tensor
                 # inputs from forward_batch only when it runs, after the finally

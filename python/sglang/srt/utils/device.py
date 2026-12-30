@@ -623,11 +623,20 @@ def is_pin_memory_available(device=None) -> bool:
     return current_platform.is_pin_memory_available(device)
 
 
+def _h2d_non_blocking(pin: bool) -> bool:
+    """A pinned copy is always enqueued; a pageable one only where the platform
+    says it is (see ``supports_async_h2d_without_pinned_memory``)."""
+    return pin or current_platform.supports_async_h2d_without_pinned_memory()
+
+
 def async_h2d(args: List, *, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """A host list on ``device``; staged in pinned memory so the copy is enqueued
-    on the current stream instead of synchronizing like a pageable copy."""
+    on the current stream instead of synchronizing like a pageable copy, or
+    pageable where the platform enqueues pageable copies."""
     pin = is_pin_memory_available(device)
-    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(device, non_blocking=pin)
+    return torch.tensor(args, dtype=dtype, pin_memory=pin).to(
+        device, non_blocking=_h2d_non_blocking(pin)
+    )
 
 
 def async_h2d_stack(
@@ -641,7 +650,7 @@ def async_h2d_stack(
     out = torch.empty(
         (len(tensors), *tensors[0].shape), dtype=tensors[0].dtype, pin_memory=pin
     )
-    return torch.stack(tensors, out=out).to(device, non_blocking=pin)
+    return torch.stack(tensors, out=out).to(device, non_blocking=_h2d_non_blocking(pin))
 
 
 def async_h2d_tensor(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:

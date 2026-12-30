@@ -10,6 +10,7 @@ All patches are idempotent.
 from __future__ import annotations
 
 import importlib
+import math
 import os
 from collections.abc import Sequence
 
@@ -99,10 +100,12 @@ def _register_tpu_sampler_backend() -> None:
     if _tpu_sampler_backend_registered:
         return
 
+    from sglang.srt.layers.logits_processor import register_distributed_top_k_backend
     from sglang.srt.layers.sampler import register_sampler_backend
-    from sglang_tpu.sampler import TpuSampler
+    from sglang_tpu.sampler import TpuDistributedTopK, TpuSampler
 
     register_sampler_backend("tpu", TpuSampler)
+    register_distributed_top_k_backend("tpu", TpuDistributedTopK())
     output_topk = _output_topk._load()
     output_topk.register_oot_forward(
         type(output_topk), _output_logprob_topk._load(), "tpu"
@@ -156,6 +159,32 @@ def build_slicebuilder_addresses(
     return ",".join(
         f"{host}:{base_port + i}" for host in hosts for i in range(devices_per_host)
     )
+
+
+def validate_shared_slice_topology(num_devices: int) -> None:
+    """Accept a full device topology or a chip grid we can expand for the slice."""
+
+    def dimensions(name: str, separator: str) -> tuple[int, ...]:
+        value = os.environ.get(name)
+        if not value:
+            return ()
+        parts = value.split(separator)
+        if not all(p.isdecimal() and int(p) > 0 for p in parts):
+            raise ValueError(f"Invalid {name} dimensions: {value!r}")
+        return tuple(map(int, parts))
+
+    devices = dimensions("TORCH_TPU_TOPOLOGY", ",")
+    chips = dimensions("TPU_TOPOLOGY", "x")
+    if not devices and not chips:
+        raise ValueError(
+            "Multi-host shared slices require TORCH_TPU_TOPOLOGY or TPU_TOPOLOGY"
+        )
+    if devices and (len(devices) not in (3, 4) or math.prod(devices) != num_devices):
+        raise ValueError(f"TORCH_TPU_TOPOLOGY must cover {num_devices} devices")
+    if chips and (len(chips) != 3 or num_devices % math.prod(chips)):
+        raise ValueError(f"TPU_TOPOLOGY cannot describe {num_devices} devices")
+    if devices and chips and chips != devices[:3]:
+        raise ValueError("TPU_TOPOLOGY disagrees with TORCH_TPU_TOPOLOGY")
 
 
 def _set_torch_tpu_topology_env_multihost(
@@ -316,17 +345,30 @@ def _prepare_tpu_env(
         # the whole slice on localhost -> PJRT device binding aborts. The helper
         # then recomputes from the real node IPs; recompute is idempotent.
         os.environ.pop("TORCH_TPU_SLICEBUILDER_ADDRESSES", None)
-        os.environ.pop("TORCH_TPU_TOPOLOGY", None)
+        devices_per_host = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
+        # Independent engines can inherit a full-slice device grid without
+        # TPU_TOPOLOGY. Keep it across both parent and worker setup.
+        multi_engine = envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get()
+        if multi_engine:
+            validate_shared_slice_topology(len(hosts) * devices_per_host)
+        if not multi_engine or not os.environ.get("TORCH_TPU_TOPOLOGY"):
+            os.environ.pop("TORCH_TPU_TOPOLOGY", None)
         _set_torch_tpu_topology_env_multihost(
             hosts,
             base_port=int(os.environ.get("TORCH_TPU_BASE_PORT", 8070)),
-            devices_per_host=int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8)),
+            devices_per_host=devices_per_host,
             tpu_topology=os.environ.get("TPU_TOPOLOGY", ""),
         )
     elif "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ:
         # Single-host picks random free ports, so it must be computed once and
         # inherited by child ranks -- don't clobber an already-set value.
         _set_torch_tpu_topology_env_single(world_size)
+
+    if resolve_single_host_topology and envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+        # Only in workers, after placement and endpoint construction but before
+        # even topology discovery can import TorchTPU. Separate parents cannot
+        # share its PID-keyed local store; let each rank use the world store.
+        os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
 
     if (
         len(hosts) <= 1
@@ -725,79 +767,6 @@ def _patch_tpu_torch_pallas_register_positional() -> None:
     tpu_torch_pallas.call_custom_kernel = call_custom_kernel
 
 
-_future_map_direct_handoff_patched = False
-
-
-def _patch_future_map_direct_handoff() -> None:
-    """Route FutureMap.stash/publish through the TPU direct handoff, so an
-    unchanged EAGLE3 top-k-1 or chain decode batch skips the store/gather round
-    trip (the chain also defers its seq_lens store).
-    The resolve side is already hooked via resolve_device_accept_seq_lens_tpu.
-    stash also keeps the chain drafter's DSA top-k seeds out of FutureMap."""
-    global _future_map_direct_handoff_patched
-    if _future_map_direct_handoff_patched:
-        return
-    _future_map_direct_handoff_patched = True
-
-    from sglang.srt.managers.overlap_utils import FutureMap
-    from sglang_tpu.experimental import is_experimental_chain
-    from sglang_tpu.overlap_utils_tpu import (
-        defers_publish_tpu,
-        flush_direct_handoff_tpu,
-        publish_tpu,
-        stash_tpu,
-    )
-
-    orig_stash = FutureMap.stash
-    orig_publish = FutureMap.publish
-    orig_store = FutureMap._store
-    orig_stash_bonus_tokens = FutureMap.stash_bonus_tokens
-    orig_resolve_mixed_spec_tails = FutureMap.resolve_mixed_spec_tails
-    FutureMap.tpu_direct_handoff = None
-    FutureMap.tpu_published_seq_lens = None
-    FutureMap.tpu_handed_off_draft = None
-    FutureMap.tpu_defer_seq_lens_store = False
-
-    def stash(self, future_indices, payload):
-        if is_experimental_chain(self.spec_algo):
-            # The chain drafter keeps its DSA seeds in a req-pool-indexed table. A PD
-            # prefill's draft input holds them at the extend cap only for core to ship.
-            payload.dsa_topk_indices = None
-        if not stash_tpu(self, future_indices, payload):
-            orig_stash(self, future_indices, payload)
-
-    def publish(self, future_indices, new_seq_lens, confidence=None):
-        deferred = defers_publish_tpu(self, future_indices)
-        self.tpu_defer_seq_lens_store = deferred
-        try:
-            orig_publish(self, future_indices, new_seq_lens, confidence)
-        finally:
-            self.tpu_defer_seq_lens_store = False
-        publish_tpu(self, future_indices, new_seq_lens, stored=not deferred)
-
-    # A deferred publish stores its lengths at the stash or flush instead.
-    def _store(self, buf, indices, values):
-        if self.tpu_defer_seq_lens_store and buf is self.new_seq_lens_buf:
-            return
-        orig_store(self, buf, indices, values)
-
-    # Every other buffer reader or writer must see the pending rows stored first.
-    def stash_bonus_tokens(self, indices, bonus_tokens):
-        flush_direct_handoff_tpu(self)
-        orig_stash_bonus_tokens(self, indices, bonus_tokens)
-
-    def resolve_mixed_spec_tails(self, batch):
-        # The mixed input resolve reads output_tokens_buf right after this.
-        flush_direct_handoff_tpu(self)
-        orig_resolve_mixed_spec_tails(self, batch)
-
-    FutureMap.stash = stash
-    FutureMap.publish = publish
-    FutureMap._store = _store
-    FutureMap.stash_bonus_tokens = stash_bonus_tokens
-    FutureMap.resolve_mixed_spec_tails = resolve_mixed_spec_tails
-
-
 _raiden_is_load_back_event_done_patched = False
 
 
@@ -1077,7 +1046,6 @@ def apply_tpu_patches() -> None:
     _patch_torch_native_attn_backend()
     _register_aten_fallbacks()
     _patch_tpu_torch_pallas_register_positional()
-    _patch_future_map_direct_handoff()
     _patch_raiden_is_load_back_event_done()
     _patch_prefill_transfer_finish_from_raiden()
     _patch_pd_decode_swa_hicache()

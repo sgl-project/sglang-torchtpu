@@ -21,9 +21,10 @@ row bucket that kernel admits (64 tokens); see `sglang_tpu.moe.pallas.moe_tp_dec
 
 Because the kernel returns an already all-reduced output, the decoder layer
 must tell its FFN boundary not to sum it again (`summed_by_compute`). Only MoE
-blocks whose decoder layer does that set `allow_tpu_fused_moe_decode = True`
+blocks whose decoder layer does that set `allow_summed_by_compute = True`
 (`DeepseekV2DecoderLayer` and `Glm5NextDecoderLayer`); others are never
-prepared.
+prepared. The model reaches the kernel through `FUSED_MOE_DECODE`, the
+`SummedMoEForward` the platform registers from `init_backend()`.
 """
 
 import functools
@@ -34,8 +35,12 @@ from typing import Callable, Optional
 import torch
 
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
+from sglang.srt.layers.moe.summed_forward import (
+    SummedMoEForward,
+    register_summed_moe_forward,
+)
 from sglang.srt.runtime_context import get_parallel
-from sglang_tpu.rank_local import traced_rank
+from sglang_tpu.tpu_platform import traced_rank
 
 logger = logging.getLogger(__name__)
 
@@ -372,7 +377,7 @@ def _static_ineligibility_reason(moe_layer: torch.nn.Module) -> Optional[str]:
     These are per-layer properties fixed at construction, so they are checked
     once here instead of at every forward.
     """
-    if not getattr(moe_layer, "allow_tpu_fused_moe_decode", False):
+    if not getattr(moe_layer, "allow_summed_by_compute", False):
         return "decoder layer does not pass summed_by_compute to its FFN boundary"
     if getattr(moe_layer, "is_hash", False):
         return "hash-routed MoE layer"
@@ -529,7 +534,7 @@ def prepare_model_for_fused_moe_decode(model: torch.nn.Module) -> int:
 
     prepared = []
     for module in model.modules():
-        if getattr(module, "allow_tpu_fused_moe_decode", False):
+        if getattr(module, "allow_summed_by_compute", False):
             if prepare_moe_layer_for_fused_decode(module):
                 prepared.append(module)
 
@@ -552,7 +557,7 @@ def should_use_fused_moe_decode(
     """Return True when `moe_layer` should execute `fused_moe_decode` for this batch.
 
     Callers must use the same answer both to dispatch the MoE forward and as the
-    FFN boundary's `summed_by_compute`; see `DeepseekV2MoE.use_tpu_fused_moe_decode`.
+    FFN boundary's `summed_by_compute`; see `DeepseekV2MoE.output_summed_by_compute`.
     """
     if not getattr(moe_layer, "_tpu_fused_moe_decode_ready", False):
         if not getattr(moe_layer, "_tpu_fused_moe_decode_checked", False):
@@ -627,3 +632,13 @@ def apply_fused_moe_decode(
         experts._fmd_w2_scale,
         rank,
     )
+
+
+FUSED_MOE_DECODE = SummedMoEForward(
+    applies=should_use_fused_moe_decode, forward=apply_fused_moe_decode
+)
+
+
+def register_fused_moe_decode() -> None:
+    """Serve eligible MoE decode batches with this kernel (from init_backend)."""
+    register_summed_moe_forward(FUSED_MOE_DECODE)

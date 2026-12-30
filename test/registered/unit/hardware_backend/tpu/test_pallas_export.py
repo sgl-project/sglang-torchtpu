@@ -31,8 +31,8 @@ class TestPallasExportEnvironment(CustomTestCase):
         import torch
         from jax.sharding import PartitionSpec as P
 
-        from sglang.test.cpu_test_utils import get_cpu_export_mesh
         from sglang_tpu import pp_wave
+        from sglang_tpu.testing.cpu_export import get_cpu_export_mesh
 
         mesh = get_cpu_export_mesh(("pp",), (4,), (3, 1, 0, 2))
         group = SimpleNamespace(
@@ -79,8 +79,8 @@ class TestPallasExportEnvironment(CustomTestCase):
         import torch
         from jax.sharding import PartitionSpec as P
 
-        from sglang.test.cpu_test_utils import get_cpu_export_mesh
         from sglang_tpu import pp_wave
+        from sglang_tpu.testing.cpu_export import get_cpu_export_mesh
 
         mesh = get_cpu_export_mesh(("pp",), (4,), (3, 1, 0, 2))
         group = SimpleNamespace(
@@ -265,8 +265,8 @@ class TestPallasExportEnvironment(CustomTestCase):
         from jax.experimental import pallas as pl
         from jax.sharding import PartitionSpec as P
 
-        from sglang.test.cpu_test_utils import get_cpu_export_mesh
         from sglang_tpu import pallas_jax_op
+        from sglang_tpu.testing.cpu_export import get_cpu_export_mesh
 
         device_ids = (3, 1, 0, 2)
         mesh = get_cpu_export_mesh(("model",), (4,), device_ids)
@@ -469,8 +469,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             from unittest.mock import patch
 
             from sglang_tpu import pallas_export
-
-            from sglang.test.cpu_test_utils import get_cpu_export_mesh
+            from sglang_tpu.testing.cpu_export import get_cpu_export_mesh
 
             import jax
             import jax.numpy as jnp
@@ -860,9 +859,9 @@ class TestPcpRingOpExport(CustomTestCase):
         import jax
         import torch
 
-        from sglang.test.cpu_test_utils import get_cpu_export_mesh
         from sglang_tpu import attention_pallas_rpa_pcp as pcp
         from sglang_tpu.pallas_jax_op import _jax_placeholders
+        from sglang_tpu.testing.cpu_export import get_cpu_export_mesh
 
         tokens, q_heads, kv_heads, dim, page, pad_b, pages_per_seq = (
             64, 8, 2, 128, 16, 2, 3

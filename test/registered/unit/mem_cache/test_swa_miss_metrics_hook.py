@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import prometheus_client
+from parameterized import parameterized
 
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -42,7 +43,9 @@ class _Stats:
     """Weak-referenceable like PrefillStats, which the hook snapshots by id."""
 
 
-class TestSwaMissMatch(CustomTestCase):
+class _SwaMissMatchSuite:
+    tree_core_backend: str
+
     def setUp(self):
         cfg = CacheConfig(
             components=(ComponentType.FULL, ComponentType.SWA),
@@ -51,8 +54,10 @@ class TestSwaMissMatch(CustomTestCase):
         # The fixture asks for an accelerator; the CPU CI runner has none.
         with mock.patch.object(radix_fixture, "get_device", return_value="cpu"):
             self.cache, self.allocator, _ = build_fixture(
-                cfg, tree_core_backend="python"
+                cfg, tree_core_backend=self.tree_core_backend
             )
+        # The registry falls back to Python silently; the suite must run on its core.
+        self.assertEqual(self.cache._tree_core_backend, self.tree_core_backend)
 
     def _insert(self, tokens, swa_evicted=0):
         value = self.allocator.alloc(len(tokens))
@@ -82,14 +87,37 @@ class TestSwaMissMatch(CustomTestCase):
         self.assertEqual((match.full_kv_hit_length, max(0, end - start)), (16, 16))
 
     def test_reusable_prefix_is_the_best_match_depth_across_a_split(self):
-        """The hook derives the validators' best match from best_match_node's depth;
-        it must equal the tokens matched, including at a node a split created."""
+        """The reusable prefix must equal the tokens matched, including at a node
+        a split created."""
         self._insert(list(range(1, 17)))
         self._insert(list(range(1, 9)) + list(range(50, 58)))
         match = self._recorded(list(range(1, 9)) + [99])
         self.assertEqual(match, SwaPrefixMatch(full_kv_hit_length=8, reusable_length=8))
         match = self._recorded(list(range(1, 17)) + [99])
         self.assertEqual(match.reusable_length, 16)
+
+    @parameterized.expand([("one_level", 8), ("two_levels", 12)])
+    def test_prefix_depth_reads_a_split_node_from_the_tree_core(self, _, matched):
+        """prefix_depth reads a node's depth from the tree core: the tokens from
+        the root to the node, summed over every node on its path."""
+        self._insert(list(range(1, 17)))
+        self._insert(list(range(1, 9)) + list(range(50, 58)))
+        self._insert(list(range(1, 13)) + list(range(70, 74)))
+        result = self.cache.match_prefix(
+            MatchPrefixParams(
+                key=RadixKey(array("q", list(range(1, matched + 1)) + [99]))
+            )
+        )
+        self.assertEqual(
+            swa_miss_metrics.prefix_depth(self.cache.tree_core, result.best_match_node),
+            matched,
+        )
+
+    def test_prefix_depth_of_the_root_is_zero(self):
+        tree_core = self.cache.tree_core
+        self.assertEqual(
+            swa_miss_metrics.prefix_depth(tree_core, tree_core.root_node_handle()), 0
+        )
 
     def test_streaming_session_match_is_not_resolved_as_a_tree_node(self):
         """A streaming session's next turn returns a sentinel best_match_node; the
@@ -102,6 +130,14 @@ class TestSwaMissMatch(CustomTestCase):
         )
         swa_miss_metrics.record_match(session_result, self.cache, params)
         self.assertNotIn(req, swa_miss_metrics._matches)
+
+
+class TestSwaMissMatchPythonCore(_SwaMissMatchSuite, CustomTestCase):
+    tree_core_backend = "python"
+
+
+class TestSwaMissMatchRustCore(_SwaMissMatchSuite, CustomTestCase):
+    tree_core_backend = "rust"
 
 
 class TestSwaMissCharging(CustomTestCase):

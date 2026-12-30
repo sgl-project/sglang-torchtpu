@@ -88,9 +88,16 @@ def _qk_norm_rope_jax(
 ) -> "tuple[jax.Array, jax.Array]":
     import jax
     from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
 
     m = qkv.shape[0]
     q_size, kv_size = num_q * hd, num_kv * hd
+
+    # Keep the row-blocked operands in HBM so XLA does not copy the whole QKV
+    # tensor (including v) into VMEM or point the last block of an unaligned
+    # token count past the end of a VMEM-placed operand.
+    qkv = pltpu.with_memory_space_constraint(qkv, pltpu.HBM)
+    cos_sin = pltpu.with_memory_space_constraint(cos_sin, pltpu.HBM)
 
     bm = min(m, _MAX_BLOCK_TOKENS)
     grid = (pl.cdiv(m, bm),)

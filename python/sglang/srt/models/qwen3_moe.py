@@ -79,7 +79,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_flashinfer_available,
     is_npu,
-    is_tpu,
     is_xpu,
 )
 
@@ -110,7 +109,6 @@ _is_flashinfer_available = is_flashinfer_available()
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
@@ -569,9 +567,8 @@ class Qwen3MoeAttention(nn.Module):
             self.rotary_emb, MRotaryEmbedding
         ) and self.head_dim in (64, 128, 256)
         _yarn_factor, _, _, _ = compute_yarn_parameters(config)
-        enable_fused_qk_norm_rope = get_exec().kernel.enable_fused_qk_norm_rope
         self.use_fused_qk_norm_rope = (
-            enable_fused_qk_norm_rope
+            get_exec().kernel.enable_fused_qk_norm_rope
             and self.compatible_with_fused_qk_norm_rope
             and (
                 _is_xpu
@@ -586,25 +583,6 @@ class Qwen3MoeAttention(nn.Module):
                 )
             )
         )
-        self.use_tpu_fused_qk_norm_rope = False
-        if (
-            enable_fused_qk_norm_rope
-            and _is_tpu
-            and self.compatible_with_fused_qk_norm_rope
-        ):
-            from sglang_tpu.qk_norm_rope import (
-                can_use_tpu_fused_qk_norm_rope,
-                register_tpu_qk_norm_rope_op,
-            )
-
-            self.use_tpu_fused_qk_norm_rope = can_use_tpu_fused_qk_norm_rope(
-                rotary_emb=self.rotary_emb,
-                dtype=torch.bfloat16,
-                head_dim=self.head_dim,
-            )
-            if self.use_tpu_fused_qk_norm_rope:
-                register_tpu_qk_norm_rope_op()
-
         self.use_fused_qk_norm_rope_cpu = (
             _is_cpu
             and not isinstance(self.rotary_emb, MRotaryEmbedding)
@@ -746,23 +724,6 @@ class Qwen3MoeAttention(nn.Module):
                     self.rotary_emb.cos_sin_cache,
                     self.rotary_emb.rotary_dim,
                 )
-            self._used_fused_qk_norm_rope_last_call = True
-        elif self.use_tpu_fused_qk_norm_rope and qkv.dtype == torch.bfloat16:
-            from sglang_tpu.qk_norm_rope import (
-                tpu_fused_qk_norm_rope,
-            )
-
-            q, k, v = tpu_fused_qk_norm_rope(
-                qkv,
-                positions,
-                self.rotary_emb.cos_sin_cache,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                self.q_norm.variance_epsilon,
-                self.num_heads,
-                self.num_kv_heads,
-                self.head_dim,
-            )
             self._used_fused_qk_norm_rope_last_call = True
         else:
             # Fallback to non-fused QK Norm & RoPE implementation

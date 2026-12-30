@@ -17,7 +17,7 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 
-from sglang_tpu.kernels.index_selection import streaming_topk
+from sglang_tpu.kernels.index_selection import sparsecore_topk
 
 
 @functools.partial(jax.jit, static_argnames=("block_size",))
@@ -57,13 +57,12 @@ def publish_candidate_blocks(
     block_scores = candidate_block_scores(scores, lengths, block_size=block_size)
     blocks = block_scores.shape[1]
     cand_k = min(count, blocks)
-    if unordered and blocks >= 2048 and streaming_topk.is_supported(blocks, cand_k):
-        published = streaming_topk.streaming_topk(
+    if unordered and blocks >= 2048 and sparsecore_topk.is_supported(blocks, cand_k):
+        published = sparsecore_topk.sparsecore_topk(
             block_scores,
-            valid_lengths=jnp.minimum(pl.cdiv(lengths, block_size), blocks),
             k=cand_k,
+            valid_lengths=jnp.minimum(pl.cdiv(lengths, block_size), blocks),
             exclude_neg_inf=True,
-            unordered=False,
             scheduling_group_id=scheduling_group_id,
         )
     else:

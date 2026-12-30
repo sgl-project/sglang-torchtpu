@@ -57,6 +57,8 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
         rust_server_tokenizer_path=lambda: "tokenizer",
         tokenizer=None,
         max_total_num_tokens=1024,
+        max_req_len=1024,
+        max_req_input_len=1018,
         load_snapshot_writer=load_snapshot_writer,
         rust_server_endpoints=[{"dp_rank": 0, "endpoint": "http://127.0.0.1:30000"}],
     )
@@ -337,7 +339,9 @@ def test_dp_leaders_reuse_node_local_ports(
         for dp_rank, tp_rank in enumerate(ranks):
             scheduler = SimpleNamespace(
                 server_args=SimpleNamespace(),
-                model_config=SimpleNamespace(is_multimodal=False, is_generation=True),
+                model_config=SimpleNamespace(
+                    is_multimodal=False, is_generation=True, context_len=4096
+                ),
             )
             with parallel.override(
                 tp_rank=tp_rank,
@@ -368,7 +372,9 @@ def test_plain_dp_replicas_bind_their_own_ports():
     ):
         scheduler = SimpleNamespace(
             server_args=SimpleNamespace(),
-            model_config=SimpleNamespace(is_multimodal=False, is_generation=True),
+            model_config=SimpleNamespace(
+                is_multimodal=False, is_generation=True, context_len=4096
+            ),
         )
         ports = []
         for dp_rank in range(2):
@@ -447,7 +453,7 @@ def test_node_listeners_name_every_listener_on_the_node(server_args, leaders):
                     SimpleNamespace(
                         server_args=SimpleNamespace(),
                         model_config=SimpleNamespace(
-                            is_multimodal=False, is_generation=True
+                            is_multimodal=False, is_generation=True, context_len=4096
                         ),
                     )
                 )
@@ -502,7 +508,7 @@ def test_node_listener_ports_match_what_each_listener_binds(
                     scheduler = SimpleNamespace(
                         server_args=SimpleNamespace(),
                         model_config=SimpleNamespace(
-                            is_multimodal=False, is_generation=True
+                            is_multimodal=False, is_generation=True, context_len=4096
                         ),
                     )
                     with parallel.override(

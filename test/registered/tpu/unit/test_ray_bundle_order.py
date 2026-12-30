@@ -15,7 +15,8 @@ CPU-side logic that the Ray engine relies on for correct TPU launch:
   mutations to actors.
 * ``_actor_options`` -- shared actor options; GPU must stay byte-identical to
   the pre-refactor dict and never touch the TPU package.
-* ``detect_tpu_nnodes`` -- auto-detect node count from the live Ray cluster.
+* ``detect_tpu_nnodes`` / ``prepare_tpu_ray_launch`` -- auto-detect node count
+  from the live Ray cluster and stash the per-actor TPU env on the record.
 
 Usage:
     python -m pytest test/registered/tpu/unit/test_ray_bundle_order.py -v
@@ -38,6 +39,7 @@ pytest.importorskip("ray")
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu import ray_utils
 from sglang_tpu.patches import compute_single_host_tpu_env
 from sglang_tpu.ray_utils import (
     _forwarded_driver_env,
@@ -45,6 +47,7 @@ from sglang_tpu.ray_utils import (
     redact_env_for_log,
     tpu_actor_runtime_env,
 )
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_tpu_ci(
     est_time=30,
@@ -352,10 +355,10 @@ class TestComputeSingleHostTpuEnv(CustomTestCase):
 
 
 class TestActorOptions(CustomTestCase):
-    """_actor_options composes num_cpus + accelerator reservation, adding the TPU
-    runtime_env only on device=="tpu". The GPU path must stay byte-identical to the
-    pre-refactor {"num_cpus": 0, "num_gpus": 1} and must never import the TPU
-    package (import is lazy + gated on device).
+    """_actor_options composes num_cpus + accelerator reservation with the
+    platform's options; TpuSRTPlatform adds the TPU resource and runtime_env only
+    on device=="tpu". The GPU path must stay byte-identical to the pre-refactor
+    {"num_cpus": 0, "num_gpus": 1}.
 
     The injected runtime_env only *delivers* the launcher-computed TPU env vars
     into the actor's os.environ. Worker bootstrap then reads them while setting
@@ -371,9 +374,14 @@ class TestActorOptions(CustomTestCase):
     """
 
     def _publish_device(self, device):
+        from sglang.srt.ray import engine as ray_engine
+
         override = get_context().override_server_args(device=device)
         override.install()
         self.addCleanup(override.restore)
+        platform = mock.patch.object(ray_engine, "current_platform", TpuSRTPlatform())
+        platform.start()
+        self.addCleanup(platform.stop)
 
     def test_gpu_options_byte_identical(self):
         from sglang.srt.ray.engine import _actor_options
@@ -410,6 +418,65 @@ class TestActorOptions(CustomTestCase):
             opts["runtime_env"]["env_vars"],
             {"TPU_WORKER_HOSTNAMES": "ipA,ipB"},
         )
+
+
+class TestPrepareTpuRayLaunch(CustomTestCase):
+    """The driver-side plan behind TpuSRTPlatform.prepare_ray_launch: nnodes=0
+    resolves from the live cluster before the placement group is sized, and the
+    actors' record carries the env Ray would otherwise drop."""
+
+    def setUp(self):
+        override = get_context().override_server_args(
+            device="tpu", use_ray=True, tp_size=8, nnodes=0
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        for name, value in (("is_initialized", True), ("init", None)):
+            patcher = mock.patch.object(ray_utils.ray, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _server_args(self):
+        args = mock.Mock()
+        args.replace_resolved.side_effect = lambda source, **fields: mock.Mock(
+            replace_resolved=args.replace_resolved, source=source, fields=fields
+        )
+        return args
+
+    def test_autodetected_multihost_stashes_the_ordered_hosts(self):
+        args = self._server_args()
+        with (
+            mock.patch.object(ray_utils, "detect_tpu_nnodes", return_value=2),
+            mock.patch.object(
+                ray_utils, "discover_tpu_worker_hostnames", return_value="ipA,ipB"
+            ),
+        ):
+            actor_args, nnodes = TpuSRTPlatform().prepare_ray_launch(args, nnodes=0)
+        self.assertEqual(nnodes, 2)
+        self.assertEqual(
+            [call.args[0] for call in args.replace_resolved.call_args_list],
+            ["ray.tpu_nnodes_autodetect", "ray.tpu_worker_hostnames"],
+        )
+        self.assertEqual(actor_args.fields, {"tpu_worker_hostnames": "ipA,ipB"})
+
+    def test_autodetected_count_must_divide_the_ranks(self):
+        with (
+            mock.patch.object(ray_utils, "detect_tpu_nnodes", return_value=3),
+            self.assertRaisesRegex(ValueError, "not divisible by 3"),
+        ):
+            TpuSRTPlatform().prepare_ray_launch(self._server_args(), nnodes=0)
+
+    def test_non_tpu_device_keeps_the_input(self):
+        override = get_context().override_server_args(device="cuda", use_ray=True)
+        override.install()
+        self.addCleanup(override.restore)
+        args = self._server_args()
+        with mock.patch.object(ray_utils, "detect_tpu_nnodes") as detect:
+            self.assertEqual(
+                TpuSRTPlatform().prepare_ray_launch(args, nnodes=0), (args, 0)
+            )
+        detect.assert_not_called()
+        self.assertIsNone(TpuSRTPlatform().get_ray_bundle_order(object(), 2))
 
 
 class TestDetectTpuNnodes(CustomTestCase):

@@ -10,6 +10,7 @@ import tempfile
 import traceback
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -19,7 +20,7 @@ from torch_tpu._internal.distributed import tpu_distributed  # noqa: F401
 
 from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import spmd_compiler
@@ -317,8 +318,18 @@ def _run_subgroup_checks(group, device_group) -> None:
         lift_rank=True,
     )
     factors = (2, 3, 4)
-    with get_context().override_server_args(use_spmd_compile=True):
-        with collect_warmups(group=group) as queue:
+    # Let warmup select the sharing group, as it does for DP attention at startup.
+    with (
+        get_context().override_server_args(
+            use_spmd_compile=True, tp_size=dist.get_world_size(), attn_dp_size=2
+        ),
+        get_parallel().override(
+            tp_group=SimpleNamespace(cpu_group=dist.new_group(backend="gloo")),
+            attn_tp_group=SimpleNamespace(cpu_group=group),
+        ),
+    ):
+        with collect_warmups() as queue:
+            checks.assertIs(queue.spmd_compiler.group, group)
             for factor in factors:
                 queue.calls.append(compiled.warmup_async(value, factor))
         checks.assertEqual(

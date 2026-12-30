@@ -1,8 +1,10 @@
 # Raiden TPU disaggregation backend
 
-`--disaggregation-transfer-backend raiden` moves KV pages between TPU prefill
-and decode hosts with the [tpu-sync](https://github.com/google/tpu-sync) DMA engine —
-the TPU analogue of the CUDA mooncake/nixl backends.
+`--disaggregation-transfer-backend tpu-sync` (the default on TPU; `raiden` is a
+deprecated alias that resolves to `tpu-sync` with a warning) moves KV pages
+between TPU prefill and decode hosts with the
+[tpu-sync](https://github.com/google/tpu-sync) DMA engine — the TPU analogue of
+the CUDA mooncake/nixl backends.
 
 ## How it works
 
@@ -115,13 +117,15 @@ Symmetric attn TP uses the pull path; `dst_tp < src_tp` uses the
 push-resharding path above. Needs `tpu_sync` built against the same `torch_tpu`
 as this fork (tpu-sync `build.sh`). Not covered: MLA under push-resharding,
 NSA, Mamba/GDN/KDA under push-resharding or between pipeline stages, speculative
-draft KV, decode prefix-cache reuse, `dst_tp > src_tp`.
+draft KV, decode prefix-cache reuse, `dst_tp > src_tp` (the pipeline transfer
+serves it from a tensor-parallel prefill; see "Tensor-parallel prefill of
+per-head KV").
 
 ## Tunables (env)
 
 | Env | Default | Meaning |
 |-----|---------|---------|
-| `SGLANG_RAIDEN_PIPELINE_TRANSFER` | `0` | named layer pools for a PP producer and a DP, TP, or matching-PP consumer; set to `1` on a decode that is not itself a pipeline. Set to `1` on both a tensor-parallel prefill and its attention-DP decode to move a split sparse-MLA pool and KDA state between them |
+| `SGLANG_RAIDEN_PIPELINE_TRANSFER` | `0` | named layer pools for a PP producer and a DP, TP, or matching-PP consumer; set to `1` on a decode that is not itself a pipeline. Set to `1` on both a tensor-parallel prefill and its attention-DP decode to move a split sparse-MLA pool and KDA state between them, or on both a tensor-parallel or attention-DP prefill of per-head KV and its decode of any attention TP |
 | `SGLANG_RAIDEN_KV_PORT` | `31000` | base control port, kept clear of the default serving ports; local rank uses `base + 6*node_worker_rank` over every PP/CP/DP replica's TP ranks (data = `+1`, SWA engine control/data = `+2`/`+3`, GDN state engine control/data = `+4`/`+5`) |
 | `SGLANG_RAIDEN_HOST_POOL_GB` | `64` | host staging budget in GiB per node, split across local ranks. Each rank sizes all of its engines together (see below). Each engine gets at least one slot; when one max-length transfer does not fit, it still gets one slot, over the budget, and logs a warning with both sizes |
 | `SGLANG_TPU_RAIDEN_STAGING_LAYERS` | `8` | host layer buffers across the full-attention and SWA engines, split by their layer counts with at least one each (`8` gives Muse Spark 2 + 6). `0` keeps full mirrors, which asymmetric TP needs on prefill and decode |
@@ -168,12 +172,12 @@ The decode's `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` restarts at each chunk or c
 # prefill
 python -m sglang.launch_server --model-path <model> \
   --attention-backend pallas_tpu_rpa_v3 --page-size 64 \
-  --disaggregation-mode prefill --disaggregation-transfer-backend raiden \
+  --disaggregation-mode prefill --disaggregation-transfer-backend tpu-sync \
   --host 0.0.0.0 --port 30001 --disaggregation-bootstrap-port 8998
 # decode (points at prefill's bootstrap via the PD router)
 python -m sglang.launch_server --model-path <model> \
   --attention-backend pallas_tpu_rpa_v3 --page-size 64 \
-  --disaggregation-mode decode --disaggregation-transfer-backend raiden \
+  --disaggregation-mode decode --disaggregation-transfer-backend tpu-sync \
   --host 0.0.0.0 --port 30002
 ```
 
@@ -255,10 +259,54 @@ the variable a tensor-parallel prefill keeps the pull and push paths above.
   `compute_mamba_state_slice_blocks` puts it. The bytes move by offset between
   tensors of different widths, so a worker refuses at startup a state tensor
   whose device layout does not keep a row's bytes in row-major order.
-- A tensor-parallel decode, per-head KV on a tensor-parallel prefill, and the
-  three overlap modes below are refused at startup. A decode that already
+- A tensor-parallel decode and the three overlap modes below are refused at
+  startup. A decode that already
   holds every page of a request (a prefix cache) fails the request, since the
   state does not move without the pages.
+
+### Tensor-parallel prefill of per-head KV
+
+A tensor-parallel prefill of an MHA/GQA model (per-head `fa` pools, and their
+`draft.`/`pdhid.` pools) feeds a decode of any attention TP: fan-in
+(`--tp-size 8` into TP4 or attention DP), equal, or fan-out (TP4 into TP8).
+Set `SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on both engines. Every decode rank
+bootstraps every prefill rank, and decode rank 0 coordinates one transfer from
+all of them into every decode rank.
+
+- Each prefill rank holds its heads' share of every page and sends its heads
+  of every page to the decode ranks that hold them: one strided span per page
+  and run of consecutive heads, in the request-global destination bytes.
+- With fewer kv-heads than prefill ranks a head lives on several ranks. The
+  k-th decode rank holding a head takes it from the (k mod replicas)-th
+  prefill rank holding it, so every decode byte has one writer, as the
+  controller requires, and the copies spread over the replicas. A prefill rank
+  dealt no head (TP8 with two kv-heads into TP2) registers nothing.
+- fp8 pages pack two heads into each 32-bit word, whose bytes interleave, so
+  every rank's heads must be whole packs; a prefill rank holding half a pack
+  (two kv-heads at TP8) is refused at startup, so serve such a model with a
+  bf16 KV cache. A prefill whose pools mix per-head pages with pages every
+  rank holds whole, per-head KV on pipeline stages of several ranks, a second
+  engine for sliding-window layers, block-major bundles and the overlap modes
+  are refused at startup.
+
+### Attention-DP prefill
+
+An attention-DP prefill (`--tp-size 8 --dp-size 8 --enable-dp-attention`,
+`--dp-size 2` for attention TP 4, or a prefill of attention TP 1) feeds a
+decode of any attention TP: TP8, TP4, or attention DP. Set
+`SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on both engines.
+
+- Each DP rank serves its own requests and is a producer of its own, with its
+  own controller (hosted by its attention-TP rank 0). A DP rank of attention
+  TP 1 holds its requests' KV whole: it sends every head of every page to the
+  decode ranks that hold them, its window pages on the second engine with
+  hybrid SWA memory, and its full-width state rows cut into the decode ranks'
+  shares. A DP rank of attention TP > 1 sends as a tensor-parallel prefill
+  does (above), with the same limits.
+- For each request a decode rank bootstraps only the DP rank that served it
+  (by the request's prefill DP rank, as on the pull path), and decode rank 0
+  coordinates the transfer at that rank's controller.
+- A pipeline-parallel prefill with attention DP is refused at startup.
 
 With `SGLANG_TPU_USE_BLOCK_MAJOR_KV=1` a worker holds one bundle per attention
 group, every layer of a page in one row, and registers it as a single pool

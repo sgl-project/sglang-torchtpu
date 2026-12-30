@@ -30,7 +30,13 @@ import time
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from sglang_tpu.disaggregation.raiden.common import RING_PORT_OFFSET
+from sglang_tpu.disaggregation.raiden.common import (
+    _NULL_CONTEXT,
+    RING_PORT_OFFSET,
+    is_profiler_enabled,
+    strip_transfer_req_id_prefix,
+    trace_transfer_span,
+)
 from sglang_tpu.disaggregation.raiden.pool_side_engine import (
     _key_req_id,
     _twin_key,
@@ -226,14 +232,33 @@ def register(
         if not empty:
             return
         spans = []
-    try:
-        transfer.client.register_request_blocks(
-            req_id=ring_req_id(req_id),
-            uuid=ring_uuid(req_id),
-            unit=transfer.unit,
-            block_ids=list(spans[0].block_ids) if sends else [],
-            pool_spans=spans,
+    ring_blocks = list(spans[0].block_ids) if sends else []
+    r_req_id = ring_req_id(req_id)
+    r_uuid = ring_uuid(req_id)
+    span = _NULL_CONTEXT
+    if is_profiler_enabled():
+        try:
+            room: Optional[int] = parse_req_id(strip_transfer_req_id_prefix(req_id))[0]
+        except ValueError:
+            room = None
+        span = trace_transfer_span(
+            transfer.manager,
+            "KV_Cache_Prefill_Register_Blocks",
+            room=room,
+            req_id=r_req_id,
+            uuid=r_uuid,
+            num_blocks=len(ring_blocks),
+            emit_room_if_derived=True,
         )
+    try:
+        with span:
+            transfer.client.register_request_blocks(
+                req_id=r_req_id,
+                uuid=r_uuid,
+                unit=transfer.unit,
+                block_ids=ring_blocks,
+                pool_spans=spans,
+            )
     except Exception:
         try:
             cancel_unclaimed(transfer, req_id, uuid, registered=True)

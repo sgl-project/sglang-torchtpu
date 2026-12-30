@@ -247,6 +247,9 @@ class _MockTokenizerManager:
         self.create_abort_task = Mock()
         self.request_logger = Mock(log_requests=False, log_requests_level=0)
 
+    def serves_media(self) -> bool:
+        return self.model_config.is_multimodal
+
     def config_value(self, name: str):
         """The value in effect for one config field."""
         if name in self._config_overrides:
@@ -954,6 +957,50 @@ class ServingChatTestCase(CustomTestCase):
             ],
         )
         self.assertIsNone(self.chat._validate_request(multimodal_request))
+
+    def test_text_only_model_serves_media_its_manager_serves(self):
+        """A text-only model whose tokenizer manager serves media (it gets the
+        media's token ids elsewhere) takes media parts, such as an image tool
+        result, and renders them as a multimodal model would."""
+        self.tm.serves_media = Mock(return_value=True)
+        self.assertFalse(self.chat._renders_as_multimodal(self.basic_req))
+        self.tm.serves_media.assert_not_called()
+
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                {"role": "user", "content": "Take a screenshot."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call-a",
+                            "type": "function",
+                            "function": {"name": "screenshot", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-a",
+                    "content": [{"type": "image_url", "image_url": {"url": "image-a"}}],
+                },
+            ],
+        )
+        self.assertIsNone(self.chat._validate_request(request))
+        self.assertTrue(self.chat._renders_as_multimodal(request))
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "openai"
+        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
+        with patch.object(
+            self.chat,
+            "_process_messages",
+            wraps=self.chat._process_messages,
+        ) as process_messages:
+            adapted, _ = self.chat._convert_to_internal_request(request)
+        process_messages.assert_called_once_with(request, True)
+        self.assertEqual([item.url for item in adapted.image_data], ["image-a"])
 
     def test_output_limit_precedence_preserves_zero_during_validation(self):
         """A zero completion limit must not fall back during context validation."""

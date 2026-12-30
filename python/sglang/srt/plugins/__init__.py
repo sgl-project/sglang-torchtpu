@@ -89,15 +89,24 @@ def load_plugins_by_group(
 def _get_excluded_dists() -> set[str]:
     """Compute dist names to skip when ``SGLANG_PLATFORM`` is set.
 
-    Returns dist names that provide a platform plugin but are NOT the one
+    Returns dist names that provide a platform plugin but not the one
     selected by ``SGLANG_PLATFORM``.  This prevents unselected platform
     packages from registering hooks that pull their hardware dependencies.
+    A dist that provides several platforms is kept when one of them is
+    selected: its general plugins belong to the selected platform.
     """
     selected = envs.SGLANG_PLATFORM.get()
     if not selected:
         return set()
-    platform_eps = entry_points(group=PLATFORM_PLUGINS_GROUP)
-    return {ep.dist.name for ep in platform_eps if ep.dist and ep.name != selected}
+    platform_dists: set[str] = set()
+    selected_dists: set[str] = set()
+    for ep in entry_points(group=PLATFORM_PLUGINS_GROUP):
+        if not ep.dist:
+            continue
+        platform_dists.add(ep.dist.name)
+        if ep.name == selected:
+            selected_dists.add(ep.dist.name)
+    return platform_dists - selected_dists
 
 
 def load_plugins():

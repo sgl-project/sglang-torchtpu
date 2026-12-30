@@ -34,6 +34,19 @@ sglang_tpu_e2e_test(
 )
 
 sglang_tpu_e2e_test(
+    name = "test_tpu_qwen3_30b_a3b_singlehost_compile_tracer_tp2",
+    srcs = ["test_tpu_qwen3_30b_a3b_singlehost_compile_tracer_tp2.py"],
+    data = ["//benchmark/tpu:runtime"],
+    main = "test_tpu_qwen3_30b_a3b_singlehost_compile_tracer_tp2.py",
+    tags = ["requires-tpu-v7x"],
+    deps = [
+        "//benchmark/tpu:python_configs",
+        "//python:sglang",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
+    ],
+)
+
+sglang_tpu_e2e_test(
     name = "test_tpu_qwen3_0_6b_singlehost_prompt_logprob",
     srcs = ["test_tpu_qwen3_0_6b_singlehost_prompt_logprob.py"],
     data = ["//benchmark/tpu:runtime"],

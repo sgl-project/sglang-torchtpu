@@ -91,6 +91,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     SpawnRanks,
     get_device,
@@ -110,7 +111,6 @@ from sglang.srt.utils import (
     set_gpu_proc_affinity,
     suppress_other_loggers,
 )
-from sglang.srt.utils.patch_torch import initialize_torch_tpu_worker
 
 
 def _init_process_global_configs() -> None:
@@ -322,7 +322,7 @@ class BenchArgs:
 
 
 def load_model(server_args, port_args, gpu_id, tp_rank):
-    initialize_torch_tpu_worker(server_args, tp_rank)
+    current_platform.prepare_worker(server_args, tp_rank, 0, None)
     cfg = resolving_view(server_args)
     suppress_other_loggers()
     rank_print = print if tp_rank == 0 else lambda *args, **kwargs: None

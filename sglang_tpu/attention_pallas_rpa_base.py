@@ -1482,6 +1482,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             needed_pages = (max_kv_len + page_size - 1) // page_size + 4
             if needed_pages < pages_per_seq:
                 active_pages = max(1, needed_pages)
+        # A backend may have a tighter bound that also covers hybrid SWA.
+        active_pages = min(
+            active_pages, self._host_used_pages(forward_batch, pages_per_seq)
+        )
         page_indices, page_indices_dev = self._get_page_indices_metadata(
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
@@ -1502,17 +1506,38 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 "has not been registered yet — did the allocator finish init?"
             )
             # The mapping uses token slots, so look up each page's first token.
-            full_token_starts = page_indices.to(torch.int64) * self._page_stride
-            swa_pages = full_to_swa[full_token_starts] // self._page_stride
+            if active_pages < pages_per_seq:
+                # Translate the pages below the bound only; the rest stay page 0.
+                live = page_indices.view(bs, pages_per_seq)[:, :active_pages]
+                swa_table = torch.zeros((bs, pages_per_seq), dtype=full_to_swa.dtype)
+                swa_table[:, :active_pages] = (
+                    full_to_swa[live.to(torch.int64) * self._page_stride]
+                    // self._page_stride
+                )
+                swa_pages = swa_table.reshape(bs * pages_per_seq)
+            else:
+                full_token_starts = page_indices.to(torch.int64) * self._page_stride
+                swa_pages = full_to_swa[full_token_starts] // self._page_stride
             swa_page_indices = self._value_metadata(
                 name="swa_page_indices",
                 value=swa_pages.to(torch.int32),
                 device=device,
             )
             if self._swa_group_pages is not None:
+                if active_pages < pages_per_seq:
+                    groups = self._swa_group_pages.shape[0]
+                    group_table = torch.zeros(
+                        (groups, bs, pages_per_seq), dtype=self._swa_group_pages.dtype
+                    )
+                    group_table[:, :, :active_pages] = self._swa_group_pages[
+                        :, swa_table[:, :active_pages]
+                    ]
+                    group_pages = group_table.reshape(groups, bs * pages_per_seq)
+                else:
+                    group_pages = self._swa_group_pages[:, swa_pages]
                 swa_group_page_indices = self._value_metadata(
                     name="swa_group_page_indices",
-                    value=self._swa_group_pages[:, swa_pages],
+                    value=group_pages,
                     device=device,
                 )
 
@@ -1638,6 +1663,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             h2d_cache,
         )
         return page_indices, page_indices_dev
+
+    def _host_used_pages(self, forward_batch, pages_per_seq: int) -> int:
+        """Return the number of leading pages per row to gather and translate.
+
+        A subclass may narrow this only if every page-table consumer stays
+        within the prefix. A wider cached gather can retain pages beyond it.
+        """
+        del forward_batch
+        return pages_per_seq
 
     def _host_page_columns(self, pages_per_seq: int, page_size: int) -> torch.Tensor:
         """Cached ``[pages_per_seq]`` req_to_token columns, one per page."""
@@ -2219,8 +2253,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         unprocessed (LSE -inf), so the merge takes the prefix result alone.
 
         Both passes run on the group's gathered query heads against the full
-        replicated KV block: the chunk pass has to see every KV head to write
-        them all back, and each rank keeps its own head block of its result.
+        replicated KV block when each rank holds multiple KV heads (so every
+        KV head is written back and each query head aligns with its own KV
+        head), and each rank keeps its own head block of its result. When each
+        rank holds a single KV head (``k.shape[1] == 1``), every query head in
+        the group attends that same KV head, so the chunk pass
+        (``NEW_TOKENS_ONLY``) runs on this rank's own ``layer_q_heads``
+        queries directly and skips post-kernel ``own_heads`` slicing.
         The heads are gathered here unless the layer already projected the
         whole group's (``--dcp-replicate-q-proj``; ``q`` then has
         ``cp * layer_q_heads`` heads and no exchange is needed).
@@ -2232,16 +2271,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         cp = self._dcp
         group = self._dcp_group
 
-        # The kernels run on every query head the group holds; each rank then
-        # keeps its own ``layer_q_heads`` of the result.
+        # The STRIPED pass runs on every query head the group holds; each rank
+        # then keeps its own ``layer_q_heads`` of the result.
         scatter_heads = self._dcp_head_blocks > 1
         group_q_heads = layer_q_heads * self._dcp_head_blocks
+        q_contig = q.contiguous()
         if q.shape[1] == group_q_heads:
             # Every rank holds the same heads, or the layer already projected
             # the whole group's (--dcp-replicate-q-proj).
-            q_all = q.contiguous()
+            q_all = q_contig
         else:
-            q_all = gather_heads(q.contiguous(), group, cp, md.dcp_rank)
+            q_all = gather_heads(q_contig, group, cp, md.dcp_rank)
         if forward_batch.forward_mode.is_decode():
             # ``md.kv_lens`` is this rank's page-striped share of seq_len (the
             # new token included iff this rank owns its page); the page table
@@ -2290,8 +2330,22 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # fetches none of the cached prefix, and writes the owned pages of
         # every multi-token row into this rank's stripe. Only the chunk rows
         # (the MIXED range) run.
+        # When each rank holds a single KV head, every query head in the DCP
+        # group attends that same KV head, so running NEW_TOKENS_ONLY on this
+        # rank's own query heads produces the exact local chunk output while
+        # writing the single KV head identically and avoiding (cp - 1) / cp
+        # redundant query work and post-kernel own_heads slicing.
+        use_local_chunk_q = scatter_heads and k is not None and k.shape[1] == 1
+        if use_local_chunk_q:
+            q_chunk = (
+                q_contig
+                if q.shape[1] == layer_q_heads
+                else own_heads(q_all, cp, md.dcp_rank)
+            )
+        else:
+            q_chunk = q_all
         out_chunk, lse_chunk = self._dcp_op(
-            q_all,
+            q_chunk,
             k,
             v,
             kv_cache,
@@ -2350,7 +2404,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         )
         out_prefix = out_prefix.float()
 
-        if scatter_heads:
+        if scatter_heads and not use_local_chunk_q:
             out_chunk = own_heads(out_chunk, cp, md.dcp_rank).float()
             lse_chunk = own_heads(lse_chunk, cp, md.dcp_rank)
         else:

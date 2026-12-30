@@ -224,6 +224,93 @@ class TestLogitsGathererCapabilities(CustomTestCase):
                     self.assertIs(gatherer.call_args.kwargs["enabled"], supports_triton)
 
 
+class TestCollectiveOverrides(CustomTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(parallel_state, "_ALL_GATHER_OVERRIDE", None))
+        self.enterContext(patch.object(parallel_state, "_ALL_REDUCE_OVERRIDE", None))
+        self.enterContext(patch.object(parallel_state, "_is_cpu", False))
+        platform = _platform(all_reduce_via_registered_op=True)
+        self.enterContext(patch.object(platforms, "_current_platform", platform))
+        self.group = parallel_state.GroupCoordinator.__new__(
+            parallel_state.GroupCoordinator
+        )
+        self.group.world_size = 2
+        self.group.unique_name = "test-group"
+
+    def test_gather_handles_declines_and_unregisters(self):
+        value = torch.tensor([3, 4])
+        output = torch.empty(4, dtype=value.dtype)
+
+        def gather(group, dst, src):
+            self.assertIs(group, self.group)
+            dst.copy_(torch.cat((src, src + 2)))
+            return True
+
+        with patch.object(parallel_state, "reg_all_gather_into_tensor") as fallback:
+            parallel_state.set_all_gather_override(gather)
+            self.group.all_gather_into_tensor(output, value)
+            torch.testing.assert_close(output, torch.tensor([3, 4, 5, 6]))
+            fallback.assert_not_called()
+            decline = Mock(return_value=False)
+            parallel_state.set_all_gather_override(decline)
+            self.group.all_gather_into_tensor(output, value)
+            decline.assert_called_once_with(self.group, output, value)
+            fallback.assert_called_once_with(output, value, group_name="test-group")
+            fallback.reset_mock()
+            parallel_state.set_all_gather_override(None)
+            self.group.all_gather_into_tensor(output, value)
+            decline.assert_called_once()
+            fallback.assert_called_once_with(output, value, group_name="test-group")
+
+    def test_reduce_accepts_a_tensor_or_falls_back_in_place(self):
+        value = torch.empty(2, device="meta")
+        result = torch.empty_like(value)
+        override = Mock(side_effect=[result, None])
+        with patch.object(parallel_state, "inplace_all_reduce") as fallback:
+            parallel_state.set_all_reduce_override(override)
+            self.assertIs(self.group.all_reduce(value), result)
+            override.assert_called_once_with(self.group, value)
+            fallback.assert_not_called()
+            self.assertIs(self.group.all_reduce(value), value)
+            fallback.assert_called_once_with(value, group_name="test-group")
+            fallback.reset_mock()
+            parallel_state.set_all_reduce_override(None)
+            self.assertIs(self.group.all_reduce(value), value)
+            self.assertEqual(override.call_count, 2)
+            fallback.assert_called_once_with(value, group_name="test-group")
+
+    def test_cpu_and_single_rank_fast_paths_bypass_overrides(self):
+        override = Mock(side_effect=AssertionError("unexpected override"))
+        parallel_state.set_all_gather_override(override)
+        parallel_state.set_all_reduce_override(override)
+        value, output = torch.ones(2), torch.empty(4)
+        self.group.local_size = 2
+        self.group.device_group = object()
+        with (
+            patch.object(parallel_state, "_is_cpu", True),
+            patch.object(self.group, "_all_gather_into_tensor") as gather,
+            patch.object(parallel_state, "is_shm_available", return_value=False),
+            patch.object(torch.distributed, "all_reduce") as reduce,
+        ):
+            self.group.all_gather_into_tensor(output, value)
+            gather.assert_called_once_with(output, value)
+            self.assertIs(self.group.all_reduce(value), value)
+            reduce.assert_called_once_with(value, group=self.group.device_group)
+        self.group.world_size = 1
+        single = torch.empty(2, device="meta")
+        self.assertIs(self.group.all_reduce(single), single)
+        self.assertIs(self.group.all_gather(single), single)
+
+    def test_device_communicator_bypasses_reduce_override(self):
+        override = Mock(side_effect=AssertionError("unexpected override"))
+        parallel_state.set_all_reduce_override(override)
+        self.group.hpu_communicator = Mock(disabled=False)
+        value = torch.empty(2, device="meta")
+        with patch.object(platforms, "_current_platform", _platform()):
+            self.group.all_reduce(value)
+        self.group.hpu_communicator.all_reduce.assert_called_once_with(value)
+
+
 class TestCollectiveCapabilities(CustomTestCase):
     def test_uniform_padding_does_not_consult_variable_length_policy(self):
         platform = _platform(uniform_dp_padding=True)

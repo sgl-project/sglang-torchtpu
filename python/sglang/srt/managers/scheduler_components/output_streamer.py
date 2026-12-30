@@ -15,6 +15,7 @@ from typing import (
     Optional,
 )
 
+import numpy as np
 import torch
 import zmq
 
@@ -63,6 +64,24 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
+_USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
+
+
+def _pack_top_logprob_rows(rows: list, as_array: bool):
+    """Send a chunk of numpy decode rows as one [rows, k] array, or as lists.
+
+    One array pickles as a single buffer instead of rows * k Python numbers; list
+    rows (prefill) are packed with them, and ragged chunks fall back to lists.
+    """
+    if not any(isinstance(row, np.ndarray) for row in rows):
+        return rows
+    if as_array:
+        try:
+            dtype = next(row.dtype for row in rows if isinstance(row, np.ndarray))
+            return np.array(rows, dtype=dtype)
+        except ValueError:
+            pass
+    return [row.tolist() if isinstance(row, np.ndarray) else row for row in rows]
 
 
 class OutputSink(Enum):
@@ -72,13 +91,10 @@ class OutputSink(Enum):
 
 
 def _scheduler_decode_latency(time_stats: SchedulerReqTimeStats) -> Optional[float]:
-    """A finished non-streaming request's decode latency as Python's
-    TokenizerManager measures it: from the scheduler's prefill-finished stamp
-    (`_get_scheduler_first_token_time`, which has the stamp only when metrics
-    are on) to now, its terminal output (`get_decode_latency`). None where it
-    falls back to its own first-output time, which the Rust frontend
-    measures the same way."""
-    stamp = time_stats.prefill_finished_time
+    """Rust-frontend copy of TokenizerManager's non-streaming decode latency
+    (`_get_scheduler_first_token_time`). None with metrics off or no valid
+    first-token stamp."""
+    stamp = time_stats.prefill_finished_time or time_stats.decode_prebuilt_finish_time
     now = time.perf_counter()
     if time_stats.enable_metrics and 0.0 < stamp <= now:
         return now - stamp
@@ -781,15 +797,23 @@ class _GenerationStreamAccumulator:
                         send_output_token_logprobs_offset:logprob_end
                     ]
                 )
+                # The typed msgpack IPC and the Rust frontend take nested lists only.
+                as_array = _USE_PICKLE_IPC and self.output_sink is not OutputSink.RUST
                 self.output_top_logprobs_val.append(
-                    req.logprob.output_top_logprobs_val[
-                        send_output_token_logprobs_offset:logprob_end
-                    ]
+                    _pack_top_logprob_rows(
+                        req.logprob.output_top_logprobs_val[
+                            send_output_token_logprobs_offset:logprob_end
+                        ],
+                        as_array,
+                    )
                 )
                 self.output_top_logprobs_idx.append(
-                    req.logprob.output_top_logprobs_idx[
-                        send_output_token_logprobs_offset:logprob_end
-                    ]
+                    _pack_top_logprob_rows(
+                        req.logprob.output_top_logprobs_idx[
+                            send_output_token_logprobs_offset:logprob_end
+                        ],
+                        as_array,
+                    )
                 )
                 self.output_token_ids_logprobs_val.append(
                     req.logprob.output_token_ids_logprobs_val[

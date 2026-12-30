@@ -150,8 +150,6 @@ DISAGG_TRANSFER_BACKEND_CHOICES = [
     "mooncake",
     "nixl",
     "ascend",
-    "tpu",
-    "raiden",
     "fake",
     "mori",
     "mooncake_tcp",
@@ -162,7 +160,8 @@ HICACHE_IO_BACKEND_CHOICES = [
     "kernel",
     "kernel_ascend",
     "torch_tpu",
-    "raiden",
+    "tpu-sync",
+    "raiden",  # Deprecated alias for "tpu-sync"
 ]
 
 DISAGG_DCP_TRANSFER_BACKEND_CHOICES = [
@@ -170,7 +169,6 @@ DISAGG_DCP_TRANSFER_BACKEND_CHOICES = [
     "nixl",
     "mori",
     "ascend",
-    "raiden",
     "fake",
 ]
 

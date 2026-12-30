@@ -43,7 +43,8 @@ def _lp_kernel(
 
     @pl.when(j == nc - 1)
     def _():
-        o_ref[...] = pick_ref[...] - (m_ref[...] + jnp.log(s_ref[...]))
+        # pick - m first: this keeps the bits of log(s) that m's ulp would absorb.
+        o_ref[...] = (pick_ref[...] - m_ref[...]) - jnp.log(s_ref[...])
 
 
 def _jax_logprob(

@@ -232,14 +232,15 @@ class TestTpuMoeMethods(CustomTestCase):
         layer.num_local_experts = 2
         layer.hidden_size = 128
         layer.intermediate_size_per_partition = 720
+        layer.moe_runner_config = MoeRunnerConfig(activation="silu")
         loader = object()
         method.create_weights(layer, 2, 128, 720, torch.bfloat16, weight_loader=loader)
-        # The shared dequant branch pads to 64, which also holds gpt_oss.py's
-        # whole-block shard (736 for 720).
-        self.assertEqual(method.intermediate_size_per_partition, 768)
+        # TpuMxfp4MoEMethod aligns to mxfp4_block (32), matching gpt_oss.py's
+        # whole-block shard (736 for 720) without wasting extra rows.
+        self.assertEqual(method.intermediate_size_per_partition, 736)
         self.assertEqual(layer.intermediate_size_per_partition, 720)
-        self.assertEqual(layer.w13_weight.shape, (2, 1536, 64))
-        self.assertEqual(layer.w2_weight.shape, (2, 128, 384))
+        self.assertEqual(layer.w13_weight.shape, (2, 1472, 64))
+        self.assertEqual(layer.w2_weight.shape, (2, 128, 368))
         self.assertIs(layer.w13_weight.weight_loader, loader)
         self.assertTrue(torch.all(layer.w2_weight_scale == 127))
 

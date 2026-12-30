@@ -82,7 +82,6 @@ _BASE["runtime_env"].update(
         "SGLANG_TPU_KV_PACK_HEADS": "1",
         # Decode megakernel (whole decoder in one Pallas kernel) and its attention tuning.
         "SGLANG_TPU_MUSE_MEGAKERNEL": "1",
-        "SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE": "1",
         "SGLANG_TPU_MUSE_MK_ATTN_COL_MASK": "1",
         "SGLANG_TPU_MK_FOLD_ATTN_SCALE": "1",
         # DFlash2 draft: TP-sharded context projection, matmul conv, fp8 weight-only linears.

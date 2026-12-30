@@ -19,7 +19,11 @@ classifiers = [
 # Not published to PyPI while the plugin still needs the fork tree.
 dependencies = ["sglang"]
 
+# tpu_oot (mode B) answers auto-discovery whenever torch_tpu is installed; tpu
+# (mode A) answers only when SGLANG_PLATFORM names it. One dist provides both,
+# so tpu_oot_hooks loads under either selection.
 [project.entry-points."sglang.srt.platforms"]
+tpu = "sglang_tpu:activate_intree"
 tpu_oot = "sglang_tpu:activate"
 
 [project.entry-points."sglang.srt.plugins"]

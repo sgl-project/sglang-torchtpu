@@ -890,6 +890,16 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                     kv_cache_quant_algo = "NVFP4"
                 else:
                     kv_cache_quant_algo = "auto"
+            elif isinstance(kv_cache_scheme, str):
+                scheme_name = kv_cache_scheme.strip().upper()
+                if scheme_name in ("FP8", "FLOAT8"):
+                    kv_cache_quant_algo = "FP8"
+                elif scheme_name in ("FP4", "FLOAT4", "NVFP4"):
+                    kv_cache_quant_algo = "NVFP4"
+                elif scheme_name in ("", "NONE", "AUTO"):
+                    kv_cache_quant_algo = None
+                else:
+                    kv_cache_quant_algo = scheme_name
             else:
                 kv_cache_quant_algo = config.get("kv_cache_quant_algo")
             exclude_modules = config.get("ignore", config.get("exclude_modules"))
@@ -2554,6 +2564,9 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # nvfp4_online overrides this for serialized FP8 source weights.
         return False
 
+    def _uses_global_input_scales(self) -> bool:
+        return True
+
     def _align_fp4_moe_weights_for_flashinfer_trtllm(self, layer) -> None:
         """Align TRT-LLM weights, allowing model-specific storage layouts."""
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -2740,20 +2753,26 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # nvfp4_online installs per-token activation scales after loading;
         # per-tensor paths default to 1.0 here.
         input_scale_fill = 1.0 if not is_nvfp4_online else None
+        use_global_input_scales = self._uses_global_input_scales()
+        input_scale_experts = (
+            layer.num_experts if use_global_input_scales else layer.num_local_experts
+        )
         w13_input_scale = _make_per_tensor_scale_parameter(
-            (layer.num_experts, num_shards),
+            (input_scale_experts, num_shards),
             weight_loader=weight_loader,
             fill_value=input_scale_fill,
         )
-        w13_input_scale._sglang_require_global_experts = True
+        if use_global_input_scales:
+            w13_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w13_input_scale", w13_input_scale)
 
         w2_input_scale = _make_per_tensor_scale_parameter(
-            (layer.num_experts,),
+            (input_scale_experts,),
             weight_loader=weight_loader,
             fill_value=input_scale_fill,
         )
-        w2_input_scale._sglang_require_global_experts = True
+        if use_global_input_scales:
+            w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:

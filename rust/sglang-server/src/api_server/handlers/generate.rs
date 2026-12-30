@@ -25,9 +25,13 @@ use crate::api_server::core::{
 impl CoreHandle {
     pub(crate) async fn generate(
         &self,
-        request: GenerateRequest,
+        mut request: GenerateRequest,
         received: ReceivedAs,
     ) -> Result<CoreCall, CoreError> {
+        // Counted, with its input ids, from here until intake pushes it, so
+        // `/v1/loads` shows it through media prefetch, preprocessing and
+        // tokenization.
+        self.count_unpushed(&mut request);
         // Counted from admission, media prefetch included: the drain waits
         // for it.
         let in_flight = self.inner.drain.track();
@@ -42,7 +46,8 @@ impl CoreHandle {
     /// A native `/generate` body as the request log and the crash dump see
     /// it, captured before the adapter merges launch-time defaults into it;
     /// `None` when neither is on.
-    /// `raw` is the body as received, for a body that came over HTTP.
+    /// `raw` is the body as received, for a body that came over HTTP; without
+    /// it the crash dump serializes `body`.
     pub(crate) fn snapshot_body(
         &self,
         body: &serde_json::Value,
@@ -109,7 +114,7 @@ impl CoreHandle {
     /// selected the hold ends the call without starting the request.
     pub(crate) async fn generate_pending(
         &self,
-        request: GenerateRequest,
+        mut request: GenerateRequest,
         received: ReceivedAs,
         pending: PendingGeneration,
     ) -> Result<CoreCall, CoreError> {
@@ -117,6 +122,8 @@ impl CoreHandle {
             pending.generation.rid == request.rid,
             "the request claims its hold"
         );
+        // Counted as in `generate`.
+        self.count_unpushed(&mut request);
         self.generate_registered(request, received, pending.generation, pending.in_flight)
             .await
     }
@@ -170,6 +177,10 @@ impl CoreHandle {
         // for it. The health probe is not a client request; the drain never
         // waits for it.
         let in_flight = log_metrics.then(|| self.inner.drain.track());
+        // Counted like a client's generation: the scheduler counts the
+        // probe's as received too. Unlike Python's `/health_generate`, a
+        // pause does not hold the probe.
+        self.count_unpushed(&mut request);
         self.prepare_generations(std::slice::from_mut(&mut request))
             .await?;
         let metrics = log_metrics
@@ -207,6 +218,10 @@ impl CoreHandle {
         let created_at = Instant::now();
         if requests.is_empty() {
             return Ok(Vec::new());
+        }
+        // Each counted until intake pushes it (see `generate`).
+        for request in &mut requests {
+            self.count_unpushed(request);
         }
         for request in &mut requests {
             self.set_default_priority(request);
@@ -333,7 +348,7 @@ impl CoreHandle {
     /// Each of a client's requests, before any media prefetch: the DP rank it
     /// names ([`Self::check_routed_dp_rank`]), then the launch's
     /// [`crate::GenerateValidator`]; the first refusal is the error.
-    fn validate(&self, requests: &[GenerateRequest]) -> Result<(), CoreError> {
+    pub(super) fn validate(&self, requests: &[GenerateRequest]) -> Result<(), CoreError> {
         requests.iter().try_for_each(|request| {
             self.check_routed_dp_rank(request.routed_dp_rank)
                 .inspect_err(|error| {
@@ -382,15 +397,18 @@ impl CoreHandle {
         Ok(())
     }
 
-    async fn prepare_generations(&self, requests: &mut [GenerateRequest]) -> Result<(), CoreError> {
+    pub(super) async fn prepare_generations(
+        &self,
+        requests: &mut [GenerateRequest],
+    ) -> Result<(), CoreError> {
         // A multimodal model's requests wait here until the MM pool starts, so
         // none is admitted without the processor's media hooks. The wait has
         // no deadline: the pool starts during launch, and runtime shutdown
         // cancels a waiting handler with the api runtime.
         let processor = if self.inner.multimodal {
-            Some(self.inner.mm_processor.wait().await)
+            Some(self.wait_mm_processor().await)
         } else {
-            self.inner.mm_processor.get()
+            self.mm_processor()
         };
         prefetch::prefetch_all(requests, &self.inner.mm_limits, processor)
             .await
@@ -472,6 +490,7 @@ impl CoreCall {
                 generation: None,
                 last_output: LastOutput::default(),
                 abort_deadline: None,
+                request_end: None,
             },
             None,
             None,
@@ -547,6 +566,7 @@ impl CoreCall {
                 generation: None,
                 last_output: LastOutput::default(),
                 abort_deadline: None,
+                request_end: None,
             },
             None,
             None,
@@ -616,11 +636,12 @@ fn generation_event(item: ResponseItem) -> CoreEvent {
             }
         }
         ResponseItem::Error(error) => CoreEvent::Failed(translate_runtime_error(error)),
-        ResponseItem::Control(_) | ResponseItem::Data(_) | ResponseItem::TokenIds(_) => {
-            CoreEvent::Failed(CoreError::InvalidResponse(
-                "unexpected non-generation response".into(),
-            ))
-        }
+        ResponseItem::Control(_)
+        | ResponseItem::Data(_)
+        | ResponseItem::TokenIds(_)
+        | ResponseItem::Processed { .. } => CoreEvent::Failed(CoreError::InvalidResponse(
+            "unexpected non-generation response".into(),
+        )),
     }
 }
 
@@ -910,6 +931,7 @@ mod tests {
     use crate::message::multimodal::MmItem;
     use crate::message::request::MmData;
     use crate::message::response::{CachedTokensDetails, ChunkEvent, ChunkExtras};
+    use crate::tokenizer_manager::channel::PushedCounters;
     use crate::tokenizer_manager::wiring::TmEvent;
     use bytes::Bytes;
     use std::time::Duration;
@@ -1291,16 +1313,23 @@ mod tests {
         }
     }
 
+    /// An explicit abort ends only the aborted item; while the media fetch
+    /// holds both items, `/v1/loads` counts both as accepted with their input
+    /// ids, and the aborted one leaves that count, requests and tokens.
     #[tokio::test]
     async fn explicit_abort_during_batch_preprocessing_preserves_other_items() {
         for aborted in ["A", "B"] {
             let harness = Harness::unbounded(8);
+            harness
+                .handle
+                .set_pushed_counters(Arc::new(PushedCounters::default()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let requests = ["A", "B"]
                 .into_iter()
                 .map(|rid| {
                     let mut request = public_request(rid);
+                    request.input_ids = Some(vec![7; if rid == "A" { 5 } else { 3 }]);
                     if rid == aborted {
                         request.mm = Some(Box::new(MmData {
                             image_data: vec![MmItem::Source(format!("http://{addr}/blocked.png"))],
@@ -1323,6 +1352,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(harness.intake_rx.try_recv().is_err());
+            assert_eq!(harness.handle.pushed(), (2, 8), "accepted with their ids");
             assert!(harness.handle.abort(Some(aborted), CancelledError));
             let mut calls = tokio::time::timeout(Duration::from_secs(5), batch)
                 .await
@@ -1337,6 +1367,9 @@ mod tests {
             let request = accept_intake(harness.intake_rx.try_recv().unwrap());
             assert_ne!(request.rid.client_facing(), aborted);
             assert!(harness.intake_rx.try_recv().is_err());
+            // The sibling stays counted until intake pushes it.
+            let sibling = if aborted == "A" { 3 } else { 5 };
+            assert_eq!(harness.handle.pushed(), (1, sibling));
             request
                 .sink
                 .try_send(ResponseItem::Done(ChunkEvent::default()))
@@ -1357,6 +1390,37 @@ mod tests {
             assert!(!harness.handle.abort(None, CancelledError));
             assert!(harness.abort_rx.try_recv().is_err());
         }
+    }
+
+    /// A multimodal processing counts as accepted and not pushed while its
+    /// media is fetched and processed, as a `/generate` does, so the backlog
+    /// the overload guard and `/v1/loads` read includes it; a processing that
+    /// ends (here, cancelled mid-fetch) takes its count back.
+    #[tokio::test]
+    async fn a_multimodal_processing_counts_as_accepted_until_it_ends() {
+        let harness = Harness::unbounded(8);
+        harness
+            .handle
+            .set_pushed_counters(Arc::new(PushedCounters::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut request = public_request("p");
+        request.input_ids = Some(vec![7; 5]);
+        request.mm = Some(Box::new(MmData {
+            image_data: vec![MmItem::Source(format!("http://{addr}/blocked.png"))],
+            ..Default::default()
+        }));
+        let mut processing = Box::pin(harness.handle.process_multimodal(request));
+        assert!(futures::poll!(processing.as_mut()).is_pending());
+        let (media, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(harness.handle.pushed(), (1, 5), "accepted with its ids");
+        drop(processing);
+        drop(media);
+        assert_eq!(harness.handle.pushed(), (0, 0));
+        assert!(harness.intake_rx.try_recv().is_err());
     }
 
     #[tokio::test]

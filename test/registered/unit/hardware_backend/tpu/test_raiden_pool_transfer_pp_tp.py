@@ -297,12 +297,15 @@ def make(
     tp=TP,
     dsa_layers=None,
     page_tokens=PAGE_TOKENS,
+    replica="",
 ):
     """A RaidenPoolTransfer with its state link: stage ``rank`` of the prefill,
     or attention-TP rank ``rank`` of the decode, with ``split`` on a split
     cache and ``ring`` with a raw ring, in a ring engine of its own. With
     ``stage_tp`` > 1 the prefill worker is attention-TP rank ``tp_rank`` of
-    stage ``rank``; ``tp`` is the decode's attention TP."""
+    stage ``rank``; ``tp`` is the decode's attention TP. A prefill
+    ``replica`` (an attention-DP rank) names its own controllers and holds
+    its own bytes."""
     producer = mode == PREFILL
     t = object.__new__(pl.RaidenPoolTransfer)
     if producer:
@@ -312,7 +315,7 @@ def make(
             stages[rank],
             1,
             draft=draft,
-            seed=100 + rank,
+            seed=100 + rank + (1000 * (1 + int(replica)) if replica else 0),
             dsa_layers=dsa_layers,
             page_tokens=page_tokens,
         )
@@ -363,7 +366,7 @@ def make(
     t.sent, t.replies, t.release_requests, t.receives = {}, {}, {}, {}
     t.cleared, t.done_send, t.done_recv, t.failed, t.retired = (set() for _ in range(5))
     role = "p" if producer else "d"
-    t.controller = f"{role}kv"
+    t.controller = f"{role}kv{replica}"
 
     def fields(replica, controller):
         return dict(
@@ -385,9 +388,11 @@ def make(
         family=ps.STATE,
         pools=state_pools,
         tensors=list(t.groups.state),
-        controller=f"{role}state",
-        unit_fields=fields(t.rank, f"{role}state"),
-        dst_units=[SimpleNamespace(**fields(r, f"{role}state")) for r in ranks],
+        controller=f"{role}state{replica}",
+        unit_fields=fields(t.rank, f"{role}state{replica}"),
+        dst_units=[
+            SimpleNamespace(**fields(r, f"{role}state{replica}")) for r in ranks
+        ],
         max_blocks=1,
         slots=4,
         hold_undeclared=not producer,
@@ -1013,6 +1018,54 @@ def test_state_shard_spans_rejects_non_divisible_width():
         ps.state_shard_spans(bad_pools, [0], rank=0, workers=1, dst_attn_tp=4)
 
 
+def test_state_shard_spans_replicated_head_granularity_groups():
+    from sglang_tpu.disaggregation.raiden.pool_spans import StateShard
+
+    # Replicated Q/K head-granularity conv groups: 2 Q/K heads (width 8, head_dim 4)
+    # and 8 V heads (width 32, head_dim 4) -> full_dim=48, TP=4 local_dim=4+4+8=16.
+    groups = [(8, 4), (8, 4), (32, 4)]
+    shard = StateShard(kind="conv", layer_id=0, axis=1, groups=groups)
+    src_pools = pl.state_pools(
+        SimpleNamespace(
+            state=[torch.zeros(2, 3, 48, dtype=torch.bfloat16)],
+            state_shards=[shard],
+        ),
+        attn_tp_size=1,
+    )
+    assert src_pools[0]["shard"]["groups"] == [[8, 4], [8, 4], [32, 4]]
+
+    # Scatter PP TP=1 -> TP=4: pairs of decode ranks (0,1) and (2,3) receive the
+    # same Q/K head slice while each rank receives its distinct V slice.
+    entries = ps.state_shard_spans(src_pools, [0], rank=0, workers=1, dst_attn_tp=4)
+    by_dst = {}
+    for sp in entries[0].spans:
+        by_dst.setdefault(sp.dst_unit_ordinal, []).append(
+            (sp.src_offset_bytes, sp.dst_offset_bytes, sp.size_bytes)
+        )
+    assert by_dst[0] == [(0, 0, 8), (16, 8, 8), (32, 16, 16)]
+    assert by_dst[1] == [(0, 0, 8), (16, 8, 8), (48, 16, 16)]
+    assert by_dst[2] == [(8, 0, 8), (24, 8, 8), (64, 16, 16)]
+    assert by_dst[3] == [(8, 0, 8), (24, 8, 8), (80, 16, 16)]
+
+    # Aggregation TP=4 -> TP=1: only one rank per replicated Q/K pair writes Q/K.
+    agg_pools = pl.state_pools(
+        SimpleNamespace(
+            state=[torch.zeros(2, 3, 16, dtype=torch.bfloat16)],
+            state_shards=[shard],
+        ),
+        attn_tp_size=4,
+    )
+    agg_even = ps.state_shard_spans(agg_pools, [0], rank=0, workers=4, dst_attn_tp=1)
+    agg_odd = ps.state_shard_spans(agg_pools, [0], rank=1, workers=4, dst_attn_tp=1)
+    assert [
+        (s.src_offset_bytes, s.dst_offset_bytes, s.size_bytes)
+        for s in agg_even[0].spans
+    ] == [(0, 0, 8), (8, 16, 8), (16, 32, 16)]
+    assert [
+        (s.src_offset_bytes, s.dst_offset_bytes, s.size_bytes) for s in agg_odd[0].spans
+    ] == [(16, 48, 16)]
+
+
 def test_decode_early_parts_rejected_with_decode_radix_cache():
     from unittest.mock import patch
 
@@ -1056,14 +1109,18 @@ def test_producer_notifies_peer_on_prefix_error():
     assert "prefix" in failed[0]["reason"]
 
 
-def test_pd_configs_reject_dp_prefill_to_tp_decode_and_scale_max_tokens(monkeypatch):
+def test_pd_configs_pair_dp_prefill_with_tp_decode_and_scale_max_tokens(monkeypatch):
     from pathlib import Path
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[5]))
     from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
 
-    with pytest.raises(ValueError, match="prefill_dp=True with decode_dp=False"):
-        pd.roles(prefill_dp=True, decode_dp=False)
+    # Attention TP differs, so both engines move the request as a pool transfer.
+    prefill, decode = pd.roles(prefill_dp=True, decode_dp=False)
+    assert prefill["server_args"]["enable_dp_attention"]
+    assert "enable_dp_attention" not in decode["server_args"]
+    for role in (prefill, decode):
+        assert role["runtime_env"]["SGLANG_RAIDEN_PIPELINE_TRANSFER"] == "1"
     for cfg in (pd_pp8_tp8.PREFILL_CONFIG, pd_pp8_tp8.DECODE_CONFIG):
         assert (
             cfg["server_args"]["max_total_tokens"]
@@ -1603,10 +1660,13 @@ def test_state_shares_reach_only_a_multiple_of_the_stage_width():
         )
 
 
-def _support_checked(mode, *, pp_size, attn_tp_size):
+def _support_checked(mode, *, pp_size, attn_tp_size, attn_dp_size=1):
     t = object.__new__(pl.RaidenPoolTransfer)
     t.manager = SimpleNamespace(
-        attn_cp_size=1, attn_tp_size=attn_tp_size, pp_size=pp_size
+        attn_cp_size=1,
+        attn_tp_size=attn_tp_size,
+        attn_dp_size=attn_dp_size,
+        pp_size=pp_size,
     )
     t.producer = mode == PREFILL
     fields = SimpleNamespace(fields_by_name={"wire_pool_indices": None})
@@ -1642,8 +1702,9 @@ def test_tensor_parallel_stages_refuse_overlapped_transfers_and_other_cargo():
 
 def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
     """The bootstrap mapping of a decode on the pipeline transfer: the common
-    mapping names one attention-TP rank of a narrower prefill; of a pipeline
-    of tensor-parallel stages the decode needs them all."""
+    mapping names the attention-TP ranks whose heads a decode rank holds; of a
+    tensor-parallel prefill or a pipeline of tensor-parallel stages the decode
+    needs them all."""
     from sglang.srt.disaggregation.common.conn import CommonKVManager
     from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 
@@ -1661,9 +1722,9 @@ def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
 
     assert mapped() == [0, 1]
     assert mapped(src_pp=2, src_tp=4) == [0, 1, 2, 3]
+    assert mapped(src_pp=1, src_tp=8) == list(range(8))
     # Everything else keeps the common mapping.
     assert mapped(pipeline=False) == [0]
-    assert mapped(src_pp=1, src_tp=8) == [0]
     assert mapped(src_pp=8, src_tp=1) == [0]
     assert mapped(pp_size=4) == [0]
     assert mapped(mode=PREFILL) == [0]

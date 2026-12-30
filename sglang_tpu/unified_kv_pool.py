@@ -43,8 +43,9 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kv_free_fence import HeldPages
+from sglang_tpu.kv_free_fence import HeldPages, get_kv_free_fence
 from sglang_tpu.kv_mxint8 import GROUP_SIZE as MXINT8_DEFAULT_GROUP_SIZE
 from sglang_tpu.kv_mxint8 import cache_bytes_per_token as mxint8_cache_bytes_per_token
 from sglang_tpu.kv_pool import (
@@ -450,9 +451,9 @@ def _unsupported_reason(kvc) -> Optional[str]:
             f"does not support disaggregation_mode={disagg_mode!r}.",
         ),
         (
-            disagg_mode != "null" and disagg_backend != "raiden",
-            "with PD disaggregation requires --disaggregation-transfer-backend raiden, "
-            f"got {disagg_backend!r}.",
+            disagg_mode != "null" and not is_tpu_sync_transfer_backend(disagg_backend),
+            "with PD disaggregation requires --disaggregation-transfer-backend "
+            f"tpu-sync, got {disagg_backend!r}.",
         ),
         (
             getattr(disagg, "enable_pd_role_switch", False),
@@ -482,7 +483,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
                 getattr(memory, "hicache_io_backend", None)
             ),
             "with --enable-hierarchical-cache requires a TPU DMA "
-            f"--hicache-io-backend (e.g. 'raiden'), got "
+            f"--hicache-io-backend (e.g. 'tpu-sync'), got "
             f"{getattr(memory, 'hicache_io_backend', None)!r}.",
         ),
         (
@@ -1037,6 +1038,8 @@ class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
 
     def clear(self) -> None:
         super().clear()
+        # _take_group_pages assumes front-slice allocation (primary = before[:num_taken]).
+        self._contiguous_alloc = False
         self.allocated_pages = 0
 
 
@@ -1495,8 +1498,9 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             )
             self._kvcache._draft_swa_sidecar = self._draft_swa_sidecar
             self.swa_attn_allocator._sidecar = self._draft_swa_sidecar
-            if self.kv_free_fence is not None:
-                self.kv_free_fence.attach(self._draft_swa_sidecar.allocator)
+            fence = get_kv_free_fence(self)
+            if fence is not None:
+                fence.attach(self._draft_swa_sidecar.allocator)
         draft_pool.register_mapping(self._draft_swa_sidecar.mapping)
 
     def set_full_to_swa_mapping(

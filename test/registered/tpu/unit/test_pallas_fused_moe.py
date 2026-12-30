@@ -54,13 +54,10 @@ def _call_production_kernel(
     topk_ids,
     *,
     activation: str,
+    w1_scale=None,
+    w2_scale=None,
 ):
-    """Invoke the production ``_fused_moe_jax`` for the unquant path.
-
-    ``w*_scale`` / ``w*_bias`` are ``None`` -- the kernel signature
-    accepts them positionally so a future quantised branch can plug in
-    without churning this test.
-    """
+    """Invoke the production ``_fused_moe_jax`` kernel body."""
     # Lazy import so the module loads on hosts without JAX (the
     # @skipUnless decorator below will skip the whole class there).
     from sglang_tpu.moe.pallas.fused_moe_op import _fused_moe_jax
@@ -72,13 +69,46 @@ def _call_production_kernel(
         w2,
         topk_weights,
         topk_ids,
-        None,  # w1_scale
-        None,  # w2_scale
+        w1_scale,
+        w2_scale,
         None,  # w1_bias
         None,  # w2_bias
         topk,
         activation,
     )
+
+
+def _dequant_packed_mxfp4_jax(w_u8, scale_f32):
+    """Dequantize packed uint8 MXFP4 weights ``(g, k // 2, n)`` with per-32
+    scales ``(g, k // 32, 1, n)`` into dense float32 ``(g, k, n)``."""
+    lut = jnp.array(
+        [
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+            -0.0,
+            -0.5,
+            -1.0,
+            -1.5,
+            -2.0,
+            -3.0,
+            -4.0,
+            -6.0,
+        ],
+        dtype=jnp.float32,
+    )
+    lo = w_u8 & jnp.uint8(0x0F)
+    hi = (w_u8 >> jnp.uint8(4)) & jnp.uint8(0x0F)
+    g, k_half, n = w_u8.shape
+    codes = jnp.stack([lo, hi], axis=2).reshape(g, k_half * 2, n)
+    vals = lut[codes]
+    k = k_half * 2
+    return (vals.reshape(g, k // 32, 32, n) * scale_f32).reshape(g, k, n)
 
 
 def _jax_reference_moe(
@@ -96,9 +126,8 @@ def _jax_reference_moe(
     only be the kernel's own arithmetic.
     """
     m, k = hidden_states.shape
-    g, _k, two_n = w1.shape
+    g, _k, w1_n = w1.shape
     assert _k == k
-    n = two_n // 2
 
     hs = hidden_states.astype(jnp.float32)
     w1f = w1.astype(jnp.float32)
@@ -109,22 +138,26 @@ def _jax_reference_moe(
     # (token, slot). Multiplying by it selects w1[e] / w2[e] per slot.
     onehot = jax.nn.one_hot(topk_ids, g, dtype=jnp.float32)  # [m, topk, g]
 
-    # gmm1[m,j,2n] = sum_{e} onehot[m,j,e] * (hs[m,:] @ w1[e])
+    # gmm1[m,j,w1_n] = sum_{e} onehot[m,j,e] * (hs[m,:] @ w1[e])
     gmm1 = jnp.einsum("mjg,mk,gkn->mjn", onehot, hs, w1f)
 
-    gate, up = gmm1[..., :n], gmm1[..., n:]
-    if activation == "silu":
-        act = jax.nn.silu(gate) * up
-    elif activation == "gelu":
-        act = jax.nn.gelu(gate) * up
+    if activation == "relu2":
+        act = jnp.square(jax.nn.relu(gmm1))
     else:
-        raise AssertionError(f"unsupported activation in reference: {activation}")
+        n = w1_n // 2
+        gate, up = gmm1[..., :n], gmm1[..., n:]
+        if activation == "silu":
+            act = jax.nn.silu(gate) * up
+        elif activation == "gelu":
+            act = jax.nn.gelu(gate) * up
+        else:
+            raise AssertionError(f"unsupported activation in reference: {activation}")
 
     gmm2 = jnp.einsum("mjg,mjn,gnk->mjk", onehot, act, w2f)  # [m, topk, k]
     return jnp.einsum("mj,mjk->mk", tw, gmm2)
 
 
-def _make_inputs(m, k, n, g, topk, seed, dtype=None):
+def _make_inputs(m, k, n, g, topk, seed, dtype=None, *, gated: bool = True):
     """JAX-on-TPU inputs with magnitudes chosen to stay inside bf16's
     accurate range (sub-saturated gates, sub-overflow accumulators).
     """
@@ -133,7 +166,8 @@ def _make_inputs(m, k, n, g, topk, seed, dtype=None):
     key = jax.random.PRNGKey(seed)
     kh, kw1, kw2, ktw, kids = jax.random.split(key, 5)
     hidden = (jax.random.normal(kh, (m, k), dtype=jnp.float32) * 0.5).astype(dtype)
-    w1 = (jax.random.normal(kw1, (g, k, 2 * n), dtype=jnp.float32) * 0.05).astype(dtype)
+    w1_n = 2 * n if gated else n
+    w1 = (jax.random.normal(kw1, (g, k, w1_n), dtype=jnp.float32) * 0.05).astype(dtype)
     w2 = (jax.random.normal(kw2, (g, n, k), dtype=jnp.float32) * 0.05).astype(dtype)
     topk_ids = jax.random.randint(kids, (m, topk), 0, g, dtype=jnp.int32)
     topk_weights = jax.nn.softmax(
@@ -173,7 +207,9 @@ class TestFusedMoEJaxKernelVsReference(unittest.TestCase):
         )
 
     def _run_and_diff(self, *, m, k, n, g, topk, activation, seed, tol, force_ids=None):
-        hidden, w1, w2, w_tk, ids = _make_inputs(m, k, n, g, topk, seed)
+        hidden, w1, w2, w_tk, ids = _make_inputs(
+            m, k, n, g, topk, seed, gated=(activation != "relu2")
+        )
         if force_ids is not None:
             ids = force_ids
 
@@ -327,6 +363,87 @@ class TestFusedMoEJaxKernelVsReference(unittest.TestCase):
         self.assertEqual(out32.shape, (m, k))
         self.assertTrue(bool(jnp.all(jnp.isfinite(out32))))
         self.assertLess(float(jnp.max(jnp.abs(out32 - ref32))), 5e-2)
+
+    def test_relu2_bf16_matches_reference(self):
+        """Non-gated ReLU^2 path in BF16 (w1 has N columns, not 2*N)."""
+        self._run_and_diff(
+            m=32,
+            k=128,
+            n=128,
+            g=4,
+            topk=2,
+            activation="relu2",
+            seed=7,
+            tol=5e-2,
+        )
+        # Also exercise the single-token decode bypass with non-gated relu2.
+        self._run_and_diff(
+            m=1,
+            k=128,
+            n=128,
+            g=4,
+            topk=2,
+            activation="relu2",
+            seed=8,
+            tol=5e-2,
+        )
+
+    def test_relu2_packed_mxfp4_matches_reference(self):
+        """Non-gated ReLU^2 path with packed uint8 MXFP4 weights and fp32
+        per-32 block scales, compared against dense dequantized JAX reference.
+        """
+        m, k, n, g, topk = 32, 128, 128, 4, 2
+        key = jax.random.PRNGKey(9)
+        kh, kw1, kw2, ks1, ks2, ktw, kids = jax.random.split(key, 7)
+        hidden = (jax.random.normal(kh, (m, k), dtype=jnp.float32) * 0.5).astype(
+            jnp.bfloat16
+        )
+        w1_u8 = jax.random.randint(kw1, (g, k // 2, n), 0, 256, dtype=jnp.uint8)
+        w2_u8 = jax.random.randint(kw2, (g, n // 2, k), 0, 256, dtype=jnp.uint8)
+        # Power-of-two UE8M0 scales in [2^-6, 2^-4] keep accumulations in bf16 range.
+        w1_scale = jnp.exp2(
+            jax.random.randint(ks1, (g, k // 32, 1, n), -6, -3, dtype=jnp.int32).astype(
+                jnp.float32
+            )
+        )
+        w2_scale = jnp.exp2(
+            jax.random.randint(ks2, (g, n // 32, 1, k), -6, -3, dtype=jnp.int32).astype(
+                jnp.float32
+            )
+        )
+        topk_ids = jax.random.randint(kids, (m, topk), 0, g, dtype=jnp.int32)
+        topk_weights = jax.nn.softmax(
+            jax.random.normal(ktw, (m, topk), dtype=jnp.float32), axis=-1
+        ).astype(jnp.bfloat16)
+
+        out = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                topk_weights,
+                topk_ids,
+                activation="relu2",
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+            )
+        )
+        w1_deq = _dequant_packed_mxfp4_jax(w1_u8, w1_scale)
+        w2_deq = _dequant_packed_mxfp4_jax(w2_u8, w2_scale)
+        ref = _jax_reference_moe(
+            hidden, w1_deq, w2_deq, topk_weights, topk_ids, "relu2"
+        )
+
+        out32 = jnp.asarray(out).astype(jnp.float32)
+        ref32 = ref.astype(jnp.float32)
+        self.assertEqual(out32.shape, ref32.shape)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(out32))))
+        max_diff = float(jnp.max(jnp.abs(out32 - ref32)))
+        self.assertLess(
+            max_diff,
+            5e-2,
+            f"Pallas MXFP4 relu2 vs dense JAX max diff = {max_diff}",
+        )
 
 
 @unittest.skipUnless(_has_tpu_via_jax(), _SKIP_REASON)

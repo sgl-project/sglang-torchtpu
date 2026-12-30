@@ -65,8 +65,10 @@ from sglang_tpu.disaggregation.raiden.common import (
     RaidenKVCacheGroups,
     _tcp_endpoint,
     get_raiden_kv_caches,
+    is_profiler_enabled,
     kv_layout_of,
     logger,
+    trace_transfer_span,
 )
 from sglang_tpu.disaggregation.raiden.dram_offload_channel import DramOffloadChannel
 from sglang_tpu.disaggregation.raiden.host_pool import (
@@ -166,13 +168,9 @@ class RaidenKVManager(
     RaidenReceiverMixin,
     CommonKVManager,
 ):
-    """KV manager for the raiden prefill/decode transport.
+    """KV manager for the raiden prefill/decode transport."""
 
-    FIXME: the ZMQ rendezvous scaffolding here (per-rank listener socket,
-    handshake message routing, poll draining) overlaps the tpu backend's
-    ``base.py`` control plane. Consolidate onto a shared base so raiden reuses it
-    instead of reimplementing the coordination.
-    """
+    releases_swa_beyond_window_on_pp_prefill: bool = True
 
     # The legacy transport unless set_kv_caches builds a pipeline transfer.
     _pipeline = None
@@ -197,6 +195,7 @@ class RaidenKVManager(
     # Shared-buffer Full+SWA pool when --enable-unified-memory is active.
     _unified_swa_pool: Optional[TpuUnifiedSWAKVPool] = None
     _seq_along_lane: bool = False
+    _swa_window_size: Optional[int] = None
     # Speculative draft engine when target uses TpuUnifiedSWAKVPool.
     _draft_engine: Optional[Any] = None
     _draft_kv_caches: Tuple[Any, ...] = ()
@@ -246,15 +245,12 @@ class RaidenKVManager(
         self.raiden_endpoint: Optional[str] = None
         self.swa_raiden_endpoint: Optional[str] = None
         self._pipeline = None
-        # Pipeline stages always transfer by named layer pools; a DP or TP
-        # decode opts in to consume from a pipeline prefill, and a
-        # tensor-parallel prefill with its decode to transfer that way too.
-        self._pipeline_enabled = self.pp_size > 1 or (
-            tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
-            and (
-                disaggregation_mode == DisaggregationMode.DECODE
-                or self.attn_tp_size > 1
-            )
+        # Pipeline stages always transfer by named layer pools; any other
+        # prefill or decode opts in with SGLANG_RAIDEN_PIPELINE_TRANSFER, which
+        # both engines set, so one side never asks for a transfer the other
+        # cannot serve.
+        self._pipeline_enabled = (
+            self.pp_size > 1 or tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
         )
         self._pipeline_init_lock = threading.Lock()
         self._pipeline_messages = []
@@ -311,6 +307,13 @@ class RaidenKVManager(
         self._send_done_at: Dict[str, float] = {}
         self._completed_recv: Set[str] = set()
         self._failed: Set[str] = set()
+        # Scheduler request IDs keyed by bootstrap room (bound by the
+        # raiden_trace_request_ids hook and cleared in _drop_room_state).
+        self._room_request_ids: Dict[int, str] = {}
+        # Per-transfer (uuid, num_tokens) captured while profiling is active so
+        # settled completion spans carry matching attributes; always accessed
+        # under _state_lock.
+        self._transfer_trace_meta: Dict[str, Tuple[int, int]] = {}
         # Transfer ids the engine reported failed. Only these mean raiden has
         # released the transfer's staging; a room failed for a logical reason
         # (abort, timeout, peer death) shares its id with its closing read, so
@@ -322,14 +325,15 @@ class RaidenKVManager(
         # is the room's claim on its pages: it starts before the (possibly
         # blocking) registration and settles when the engine reports the read
         # served or failed (raiden expires a read nobody pulls at its
-        # deadline). Exception: once the room's closing read has settled, its
+        # deadline). Exceptions: once the room's closing read has settled, its
         # unread chunk leases are dropped early -- see
-        # _settle_sender_reads_locked.
+        # _settle_sender_reads_locked; a decode ABORT drops all of the room's
+        # leases -- see _supersede_sender_reads_locked.
         self._send_reads: Dict[int, Set[str]] = {}
-        # Chunk read ids dropped early by that exception. Raiden cannot cancel
-        # a read, so each still expires natively at its deadline; when
-        # poll_stats reports that expiry, the id is removed from here instead
-        # of failing the room.
+        # Read ids dropped early by those exceptions. Raiden cannot cancel a
+        # read, so each still settles natively, at its deadline or when a pull
+        # already in flight ends; when poll_stats reports that, the id is
+        # removed from here instead of failing or finishing the room.
         self._superseded_sender_reads: Set[str] = set()
         # Reads issued and not yet settled, with the host staging pages each
         # holds. Raiden seats a read in pages of the pool it allocated at
@@ -462,24 +466,33 @@ class RaidenKVManager(
 
     def _resolve_rank_mapping(self, info) -> None:
         """The common mapping, except for a decode on the pipeline transfer
-        whose prefill is a pipeline of tensor-parallel stages: it hears every
+        whose prefill has attention-TP ranks (a tensor-parallel prefill or a
+        pipeline of tensor-parallel stages): every decode rank hears every
         attention-TP rank of every stage, as it hears every stage of a
-        pipeline and every rank of a tensor-parallel prefill. Each rank holds
-        its heads' share of the stage's linear-attention state, and decode
-        rank 0 coordinates one transfer from all of them
-        (RaidenPoolTransfer.register_decode)."""
+        pipeline. Each rank holds its heads' share of per-head KV or of the
+        linear-attention state, and decode rank 0 coordinates one transfer
+        from all of them (RaidenPoolTransfer.register_decode). The common
+        mapping pairs a decode rank with only the prefill ranks whose heads it
+        holds."""
         super()._resolve_rank_mapping(info)
         if (
             self._pipeline_enabled
             and self.disaggregation_mode == DisaggregationMode.DECODE
             and self.pp_size == 1
-            and info.pp_size > 1
             and info.attn_tp_size > 1
             and info.attn_cp_size == 1
         ):
             # Stage by stage within each rank (_setup_bootstrap_infos); the
             # transfer orders its sources by the rank they announce.
             info.target_tp_ranks = list(range(info.attn_tp_size))
+
+    def bind_kv_pools(
+        self,
+        kv_pool: Any,
+        *,
+        draft_kv_pool: Optional[Any] = None,
+    ) -> None:
+        self.set_kv_caches(get_raiden_kv_caches(kv_pool, draft_pool=draft_kv_pool))
 
     def set_kv_caches(self, kv_caches: RaidenKVCacheGroups) -> None:
         """Hand raiden the per-layer device KV tensors and build the engine.
@@ -519,6 +532,7 @@ class RaidenKVManager(
         self._committed_state_row = kv_caches.committed_state_row
         self._read_state_meta = kv_caches.read_state_meta
         self._write_state_meta = kv_caches.write_state_meta
+        self._swa_window_size = kv_caches.sliding_window_size
         if (
             self._state_kv_caches
             and self._state_type == StateType.MAMBA
@@ -866,7 +880,7 @@ class RaidenKVManager(
         override = tpu_envs.SGLANG_RAIDEN_SWA_MAX_BLOCKS.get()
         if override > 0:
             return override
-        window_size = self.kv_args.sliding_window_size
+        window_size = self.kv_args.sliding_window_size or self._swa_window_size
         if window_size is None or window_size <= 0:
             raise RuntimeError(
                 "Raiden SWA KV caches require a positive sliding-window size"
@@ -1045,11 +1059,20 @@ class RaidenKVManager(
         if self._pipeline is not None:
             sent, received, failed = self._pipeline.poll()
             with self._state_lock:
+                newly_sent = sent - self._completed_send
+                newly_received = received - self._completed_recv
+                newly_failed = failed - self._native_failed
                 self._completed_send.update(sent)
                 self._completed_recv.update(received)
                 self._native_failed.update(failed)
                 self._failed.update(failed)
+                trace_meta = self._pop_settled_trace_meta_locked(
+                    newly_sent, newly_received, newly_failed
+                )
             self._log_settled_transfers(sent=sent, received=received)
+            self._emit_settled_trace_spans(
+                sent=newly_sent, received=newly_received, trace_meta=trace_meta
+            )
             return
         engines = (
             ("full", self._engine),
@@ -1067,15 +1090,18 @@ class RaidenKVManager(
                 continue
             done_send, done_recv, failed = status
             if done_send or done_recv or failed:
+                sent_rids = [self._norm_req_id(t.req_id) for t in done_send]
+                recv_rids = [self._norm_req_id(t.req_id) for t in done_recv]
                 with self._state_lock:
-                    for t in done_send:
-                        rid = self._norm_req_id(t.req_id)
+                    for t, rid in zip(done_send, sent_rids):
+                        if rid in self._superseded_sender_reads:
+                            # Its room no longer waits on it and may be gone.
+                            self._superseded_sender_reads.discard(rid)
+                            continue
                         self._completed_send.add(rid)
                         if t.completed_ns is not None:
                             self._send_done_at[rid] = t.completed_ns / 1e9
-                    self._completed_recv.update(
-                        self._norm_req_id(t.req_id) for t in done_recv
-                    )
+                    self._completed_recv.update(recv_rids)
                     norm_failed = {self._norm_req_id(t.req_id) for t in failed}
                     superseded = self._superseded_sender_reads
                     real_failed = norm_failed - superseded
@@ -1088,11 +1114,19 @@ class RaidenKVManager(
                     self._release_pull_slots_locked()
                     self._settle_sender_reads_locked()
                     settled_plans = self._settled_cleared_plans_locked()
+                    trace_meta = self._pop_settled_trace_meta_locked(
+                        sent_rids, recv_rids, norm_failed
+                    )
                 for uuid in settled_plans:
                     self._unregister_plan(uuid)
                 self._log_settled_transfers(
-                    sent=[self._norm_req_id(t.req_id) for t in done_send],
-                    received=[self._norm_req_id(t.req_id) for t in done_recv],
+                    sent=sent_rids,
+                    received=recv_rids,
+                )
+                self._emit_settled_trace_spans(
+                    sent=sent_rids,
+                    received=recv_rids,
+                    trace_meta=trace_meta,
                 )
                 for failure in failures:
                     logger.error(
@@ -1138,6 +1172,33 @@ class RaidenKVManager(
                     self.failure_records.setdefault(room, failure)
         return list(earliest.values()), later
 
+    def register_trace_request_id(self, room: int, req_id: Any) -> None:
+        """Bind a scheduler request ID to ``room`` for KV-transfer trace spans.
+
+        Called from the scheduler thread (single writer per room); CPython dict
+        writes are atomic so readers on Raiden background threads do not need
+        ``_state_lock``.
+        """
+        self._room_request_ids[room] = str(req_id)
+
+    def _pop_settled_trace_meta_locked(
+        self,
+        sent: Iterable[str],
+        received: Iterable[str],
+        failed: Iterable[str] = (),
+    ) -> Dict[str, Tuple[int, int]]:
+        meta = getattr(self, "_transfer_trace_meta", None)
+        if not meta:
+            return {}
+        popped: Dict[str, Tuple[int, int]] = {}
+        for rid in (*sent, *received):
+            entry = meta.pop(rid, None)
+            if entry is not None:
+                popped[rid] = entry
+        for rid in failed:
+            meta.pop(rid, None)
+        return popped
+
     def _log_settled_transfers(
         self, *, sent: Iterable[str], received: Iterable[str]
     ) -> None:
@@ -1155,6 +1216,35 @@ class RaidenKVManager(
                 self.attn_tp_rank,
                 rid,
             )
+
+    def _emit_settled_trace_spans(
+        self,
+        *,
+        sent: Iterable[str],
+        received: Iterable[str],
+        trace_meta: Optional[Dict[str, Tuple[int, int]]] = None,
+    ) -> None:
+        if not is_profiler_enabled():
+            return
+        meta = trace_meta or {}
+        for rids, span_name in (
+            (sent, "KV_Cache_Prefill_Send_Complete"),
+            (received, "KV_Cache_Decode_Recv_Complete"),
+        ):
+            for rid in rids:
+                room = self._room_of(rid)
+                uuid, num_tokens = meta.get(
+                    rid, (room if room is not None else 0, None)
+                )
+                with trace_transfer_span(
+                    self,
+                    span_name,
+                    room=room,
+                    req_id=rid,
+                    uuid=uuid,
+                    num_tokens=num_tokens,
+                ):
+                    pass
 
     def _poll_engine_status(
         self, *, name: str, engine: Any
@@ -1494,8 +1584,7 @@ class RaidenKVManager(
             if not self._pipeline_enabled:
                 raise ValueError(
                     "Raiden pipeline transfer requires a pipeline-parallel prefill, "
-                    "or a tensor-parallel one with "
-                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}"
+                    f"or {tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} on the prefill"
                 )
             with self._pipeline_init_lock:
                 if self._pipeline is None:
@@ -1558,12 +1647,16 @@ class RaidenKVManager(
     ) -> List[int]:
         if not self._draft_is_swa or not self._draft_kv_caches:
             return []
-        try:
-            index = self.kv_args.state_types.index(StateType.SWA)
-        except ValueError as exc:
+        swa_positions = [
+            i for i, st in enumerate(self.kv_args.state_types) if st == StateType.SWA
+        ]
+        if not swa_positions:
             raise RuntimeError(
                 "Raiden has draft SWA KV tensors but StateType.SWA is not registered"
-            ) from exc
+            )
+        # When target and draft register separate StateType.SWA entries (e.g.
+        # DSV4.1 DSpark), use the draft entry (the last StateType.SWA).
+        index = swa_positions[-1]
         if (
             state_indices is None
             or index >= len(state_indices)
@@ -1733,6 +1826,13 @@ class RaidenKVManager(
             )
             for key in [k for k in self._send_done_at if belongs(k)]:
                 del self._send_done_at[key]
+            room_ids = getattr(self, "_room_request_ids", None)
+            if room_ids:
+                room_ids.pop(room, None)
+            trace_meta = getattr(self, "_transfer_trace_meta", None)
+            if trace_meta:
+                for key in [k for k in trace_meta if belongs(k) and k not in held]:
+                    del trace_meta[key]
             for ids in (self._completed_recv, self._failed, self._native_failed):
                 ids.difference_update([k for k in ids if belongs(k) and k not in held])
             announced = self._decode.announced_at if self._decode is not None else None

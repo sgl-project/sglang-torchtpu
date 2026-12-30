@@ -258,6 +258,34 @@ def reg_all_to_all_single(
     group._all_to_all_single(output, input)
 
 
+# Install before tracing. All ranks in a group must agree on which calls to
+# handle. A declined call must leave its buffers and collective order intact.
+_GatherOverride = Callable[["GroupCoordinator", torch.Tensor, torch.Tensor], bool]
+_ReduceOverride = Callable[["GroupCoordinator", torch.Tensor], Optional[torch.Tensor]]
+_ALL_GATHER_OVERRIDE: Optional[_GatherOverride] = None
+_ALL_REDUCE_OVERRIDE: Optional[_ReduceOverride] = None
+
+
+def set_all_gather_override(fn: Optional[_GatherOverride]) -> None:
+    """Set the process-wide accelerator gather callback, or clear it with None.
+
+    Return True after filling output in rank order in fn(group, output, input).
+    Return False to use the registered operation instead.
+    """
+    global _ALL_GATHER_OVERRIDE
+    _ALL_GATHER_OVERRIDE = fn
+
+
+def set_all_reduce_override(fn: Optional[_ReduceOverride]) -> None:
+    """Set the process-wide callback for registered-op reductions, or clear it.
+
+    Return the reduced tensor from fn(group, input), or None to use the
+    registered operation. Pass None to the setter to remove the callback.
+    """
+    global _ALL_REDUCE_OVERRIDE
+    _ALL_REDUCE_OVERRIDE = fn
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -735,6 +763,10 @@ class GroupCoordinator:
             return input_
 
         if platforms.current_platform.capabilities.all_reduce_via_registered_op:
+            if _ALL_REDUCE_OVERRIDE is not None:
+                out = _ALL_REDUCE_OVERRIDE(self, input_)
+                if out is not None:
+                    return out
             # On such a device (e.g. TPU) a raw torch.distributed.all_reduce
             # lowers to _c10d_functional.all_reduce, which Dynamo cannot trace
             # under torch.compile at tp>1; the registered custom op is traceable.
@@ -1411,6 +1443,10 @@ class GroupCoordinator:
             # TODO: add optimized all_gather_into_tensor kernel for cpu
             self._all_gather_into_tensor(output, input)
         else:
+            if _ALL_GATHER_OVERRIDE is not None and _ALL_GATHER_OVERRIDE(
+                self, output, input
+            ):
+                return
             # TPU routes through the custom op: the raw all_gather lowers to
             # _c10d_functional, untraceable by Dynamo under torch.compile at tp>1.
             # NPU, XPU, and CUDA all go through reg_all_gather_into_tensor (custom_op)

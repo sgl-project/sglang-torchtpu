@@ -1,6 +1,7 @@
 """SchedulerBatchResultProcessor._flush_prefill: a generation prefill's per-request
 KV calls are queued and run in order, before free_group_end and the send. A subclass
-that sends first gets the same KV calls, in the same order and one free group."""
+that sends first gets the same KV calls, in the same order and one free group. A PD
+decode admission sends the first token per --disaggregation-decode-first-token-stream."""
 
 import unittest
 from array import array
@@ -10,15 +11,21 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskStatus,
 )
+from sglang.srt.managers.detokenizer_manager import DetokenizerManager
+from sglang.srt.managers.incremental_detokenize import DetokenizeStateTable
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
+)
+from sglang.srt.managers.scheduler_components.output_streamer import (
+    SchedulerOutputStreamer,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
@@ -194,6 +201,107 @@ class TestFlushPrefill(CustomTestCase):
         self.assertEqual(
             _run(_StreamFirst, hisparse=True),
             ["free_group_begin", SEND, *kv_calls, "free_group_end"],
+        )
+
+
+class TestPrebuiltFirstToken(CustomTestCase):
+    def _processor(self, mode):
+        args = self.enterContext(
+            published_topology(
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_radix_cache=False,
+                disaggregation_decode_first_token_stream=mode,
+                stream_interval=1,
+            )
+        )
+        self.outputs = []
+        streamer = SchedulerOutputStreamer(
+            send_to_detokenizer=SimpleNamespace(send_output=self.outputs.append),
+            tree_cache=None,
+            server_args=args,
+            is_generation=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            disaggregation_mode=DisaggregationMode.DECODE,
+            skip_tokenizer_init=False,
+            enable_hicache_storage=lambda: False,
+        )
+        return SchedulerBatchResultProcessor(
+            **_processor_kwargs(
+                disaggregation_mode=DisaggregationMode.DECODE,
+                request_retirer=Mock(),
+                output_streamer=streamer,
+            )
+        )
+
+    @parameterized.expand([("admission", ["r0", "r1"]), ("first_decode", ["r0"])])
+    def test_requests_streamed_at_admission(self, mode, sent):
+        processor = self._processor(mode)
+        finished, running = _req("r0", 1), _req("r1")
+        running.stream = True
+        processor.commit_handoff_token(finished, 7)
+        processor.commit_handoff_token(running, 8)
+        batch = ScheduleBatch(
+            reqs=[finished, running], spec_algorithm=SpeculativeAlgorithm.NONE
+        )
+        processor.process_batch_result_prebuilt(batch)
+        self.assertEqual([out.rids for out in self.outputs], [sent])
+        self.assertEqual(self.outputs[0].finished_reasons[0]["type"], "length")
+
+    def test_restore_does_not_repeat_the_first_token(self):
+        processor = self._processor("admission")
+        req = _req("r")
+        req.stream = True
+        processor.commit_handoff_token(req, 7)
+        batch = ScheduleBatch(reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE)
+        processor.process_batch_result_prebuilt(batch)
+        req.kv.req_pool_idx = None
+        req.kv.mark_kv_released()
+        req.reset_for_retract()
+        req.is_retracted = False  # prepare_for_prebuilt clears this on restore.
+        processor.process_batch_result_prebuilt(batch)
+        self.assertEqual([list(out.output_ids_flat) for out in self.outputs], [[7]])
+
+    @parameterized.expand(
+        [
+            ("admission", False, [""]),
+            ("first_decode", False, [""]),
+            ("admission", True, ["BEGIN"]),
+            ("first_decode", True, ["BEGIN"]),
+        ]
+    )
+    def test_split_stop_regex(self, mode, no_stop_trim, expected):
+        processor = self._processor(mode)
+        tokenizer = SimpleNamespace(
+            eos_token_id=None,
+            additional_stop_token_ids=None,
+            # Keep the stop when requested, but never the suffix after it.
+            decode=lambda ids, **kwargs: "".join({7: "BE", 8: "GIN!"}[i] for i in ids),
+        )
+        params = SamplingParams(stop_regex=["BEGIN"], no_stop_trim=no_stop_trim)
+        params.normalize(tokenizer)
+        req = Req("r", "", array("q", [7]), params, stream=True)
+        req.tokenizer = tokenizer
+        processor.commit_handoff_token(req, 7)
+        batch = ScheduleBatch(reqs=[req], spec_algorithm=SpeculativeAlgorithm.NONE)
+        processor.process_batch_result_prebuilt(batch)
+        req.output_ids.append(8)
+        req.update_finish_state()
+        processor.output_streamer.stream_output([req], False)
+
+        detok = DetokenizerManager.__new__(DetokenizerManager)
+        detok.tokenizer = tokenizer
+        detok.vocab_size = None
+        detok.detokenize_state_table = DetokenizeStateTable(capacity=1)
+        detok.disable_tokenizer_batch_decode = True
+        # The Rust frontend trims only the final delta, so keep the match together.
+        self.assertEqual([list(out.output_ids_flat) for out in self.outputs], [[7, 8]])
+        self.assertEqual(self.outputs[-1].finished_reasons[0]["matched"], "BEGIN")
+        self.assertEqual(
+            [
+                detok.handle_batch_token_id_out(out).output_strs[0]
+                for out in self.outputs
+            ],
+            expected,
         )
 
 

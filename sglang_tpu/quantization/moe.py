@@ -33,6 +33,12 @@ from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.plugins.oot_classes import register_oot_replacement
 from sglang.srt.runtime_context import get_parallel
+from sglang_tpu.fp8_moe import _free_replaced_storage
+from sglang_tpu.rl.bf16_gmm_layout import (
+    prepare_bf16_gmm_experts,
+    restore_bf16_gmm_experts,
+    uses_bf16_gmm_layout,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe import MoeRunnerConfig
@@ -72,14 +78,16 @@ def _swap_expert_weight_layout(layer: torch.nn.Module) -> None:
     for name in ("w13_weight", "w2_weight"):
         old = getattr(layer, name).data
         copy_or_rebind_param(layer, name, old.transpose(1, 2).contiguous())
-        # copy_or_rebind_param copies in place when the shape is unchanged, so a
-        # shape-preserving (square) transpose leaves the param on `old`'s storage;
-        # freeing it then would zero the live weight (e.g. w2 when intermediate == hidden).
-        if (
-            getattr(layer, name).data.untyped_storage().data_ptr()
-            != old.untyped_storage().data_ptr()
-        ):
-            old.untyped_storage().resize_(0)
+        # A square transpose can reuse the original storage.
+        _free_replaced_storage(old, getattr(layer, name).data)
+
+
+def _drain_restored_experts(layer: torch.nn.Module) -> None:
+    # torch_tpu defers the restore's copies and frees, and the deferred transpose
+    # keeps the gmm_v2 copy alive. Undrained, every layer's old and new copies are
+    # live at once at the first device read (397B: ~45 GiB per rank, HBM OOM).
+    if layer.w13_weight.device.type != "cpu":
+        torch.accelerator.synchronize()
 
 
 class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
@@ -88,6 +96,7 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
         # The intermediate-dim padding while the experts are in gmm_v2's layout, None otherwise.
         layer.tpu_gmm_pad = None
+        layer.bf16_gmm_layout_applied = False
         super().create_weights(layer, *args, **kwargs)
 
     def create_moe_runner(self, layer, moe_runner_config):
@@ -95,17 +104,23 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         super().create_moe_runner(layer, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if uses_bf16_gmm_layout(layer):
+            return prepare_bf16_gmm_experts(layer)
         # gmm_v2 tiles the intermediate dim in 128 lanes: zero-pad gate, up and w2
         # (e.g. 704 -> 768). Exact without bias: act(0) * 0 = 0 and the w2 pad is 0.
         inter = layer.w2_weight.shape[-1]
         pad = (-inter) % 128
         if pad and getattr(layer, "w13_weight_bias", None) is None:
             from sglang_tpu.moe.mxfp4_tpu_util import (
+                _pad_axis1,
                 _pad_gate_up_halves_axis1,
                 _pad_last_axis,
             )
 
-            w13 = _pad_gate_up_halves_axis1(layer.w13_weight.data, inter, pad)
+            if layer.moe_runner_config.is_gated:
+                w13 = _pad_gate_up_halves_axis1(layer.w13_weight.data, inter, pad)
+            else:
+                w13 = _pad_axis1(layer.w13_weight.data, pad)
             copy_or_rebind_param(layer, "w13_weight", w13)
             w2 = _pad_last_axis(layer.w2_weight.data, pad)
             copy_or_rebind_param(layer, "w2_weight", w2)
@@ -118,6 +133,8 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         layer.tpu_gmm_pad = pad
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if uses_bf16_gmm_layout(layer):
+            return restore_bf16_gmm_experts(layer)
         # The FusedMoE weight loader writes SGLang's (num_experts, n, k) layout, so a
         # reload first undoes process_weights_after_loading's gmm_v2 layout and padding.
         pad = layer.tpu_gmm_pad
@@ -127,16 +144,17 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         _swap_expert_weight_layout(layer)
         if pad:
             inter = layer.w2_weight.shape[-1] - pad
-            gate, up = layer.w13_weight.data.split(inter + pad, dim=1)
-            copy_or_rebind_param(
-                layer,
-                "w13_weight",
-                torch.cat([gate[:, :inter], up[:, :inter]], dim=1),
-            )
+            if layer.moe_runner_config.is_gated:
+                gate, up = layer.w13_weight.data.split(inter + pad, dim=1)
+                w13 = torch.cat([gate[:, :inter], up[:, :inter]], dim=1)
+            else:
+                w13 = layer.w13_weight.data[:, :inter].contiguous()
+            copy_or_rebind_param(layer, "w13_weight", w13)
             copy_or_rebind_param(
                 layer, "w2_weight", layer.w2_weight.data[..., :inter].contiguous()
             )
         layer.tpu_gmm_pad = None
+        _drain_restored_experts(layer)
 
     def _torch_compile_forward(self, num_tokens):
         # forward_tpu must stay under torch.compile.
@@ -295,7 +313,11 @@ class TpuFp8MoEMethod(Fp8MoEMethod):
 
 
 class TpuMxfp4MoEMethod(Mxfp4MoEMethod):
-    """GPT-OSS MXFP4 experts, run through the unquantized TPU forward."""
+    """MXFP4 experts on TPU, run through the unquantized/native-FP4 TPU forward."""
+
+    # Align to mxfp4_block (32) rather than Triton's 64 so TPU MXFP4 intermediates
+    # with inter % 64 == 32 match the checkpoint shard width at load time.
+    _dequant_padding_alignment: int = 32
 
     def create_moe_runner(self, layer, moe_runner_config):
         _register_fused_moe_op()

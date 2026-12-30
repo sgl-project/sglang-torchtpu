@@ -53,6 +53,10 @@ _FAST_LLAMA_TOKENIZER = "hf-internal-testing/llama-tokenizer"
 _TOKENIZERS_BACKEND = "TokenizersBackend"
 
 
+class ErgoTokenizer(PreTrainedTokenizerFast):
+    """Fallback fast tokenizer for Ergo when transformers lacks ErgoTokenizer."""
+
+
 def _load_tokenizer_by_declared_class(tokenizer_name, *args, **kwargs):
     """Load tokenizer by the class declared in tokenizer_config.json.
 
@@ -87,6 +91,14 @@ def _load_tokenizer_by_declared_class(tokenizer_name, *args, **kwargs):
         return None
 
     tok_cls = getattr(transformers, tok_class_name, None)
+    if tok_cls is None and tok_class_name == "ErgoTokenizer":
+        from sglang.srt.configs.ergo import ErgoConfig
+
+        try:
+            AutoTokenizer.register(ErgoConfig, fast_tokenizer_class=ErgoTokenizer)
+        except ValueError:
+            pass
+        tok_cls = ErgoTokenizer
     if tok_cls is None and kwargs.get("trust_remote_code"):
         # Class not in transformers — try loading via auto_map.
         try:
@@ -194,6 +206,14 @@ def _auto_tokenizer_from_pretrained(tokenizer_name, *args, **common_kwargs):
             return retry_without_mistral_common_kwargs(
                 tokenizer_name, *args, **common_kwargs
             )
+        if "does not exist or is not currently imported." in str(
+            e
+        ) and "ErgoTokenizer" in str(e):
+            tok = _load_tokenizer_by_declared_class(
+                tokenizer_name, *args, **common_kwargs
+            )
+            if tok is not None:
+                return tok
         # If the error pertains to the tokenizer class not existing or not
         # currently being imported, suggest using the --trust-remote-code flag.
         if not common_kwargs.get("trust_remote_code") and (

@@ -3,9 +3,14 @@
 These tests mock torch_tpu so they can run on any machine without TPU hardware.
 """
 
+import argparse
 import builtins
+import json
+import logging
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
@@ -14,10 +19,15 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.compiler.config as compiler_config
 
+from sglang.srt.arg_groups.hicache_hook import handle_hicache
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
+from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.arg_groups.serving_hook import handle_other_validations
+from sglang.srt.disaggregation.utils import KVClassType, TransferBackend, get_kv_class
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
@@ -34,6 +44,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang_tpu import shared_slice
 from sglang_tpu.dp_replicas import ReplicaSession
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -44,6 +55,7 @@ from sglang_tpu.tpu_platform import (
     LOAD_WEIGHT_SYNC_TENSORS,
     TpuSRTPlatform,
     WeightSyncBudget,
+    _check_true_on_policy_supported,
     _validate_decode_context_parallel,
 )
 
@@ -145,6 +157,230 @@ class TestTpuStartupCleanupValidation(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "elastic EP"):
             run_hook(handle_other_validations, args)
+
+
+class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
+    """TPU resolution hook preserves FREE_OUT_OF_WINDOW_SLOTS=True for Muse Spark."""
+
+    _ENV_NAME = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.name
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.srt.configs.muse_spark import MuseSparkConfig
+
+        super().setUpClass()
+        cls._tmpdir = tempfile.mkdtemp(prefix="tpu_muse_free_swa_")
+        cls.addClassCleanup(shutil.rmtree, cls._tmpdir, ignore_errors=True)
+        cls._muse_dir = os.path.join(cls._tmpdir, "muse")
+        MuseSparkConfig(
+            architectures=["MuseSparkForConditionalGeneration"]
+        ).save_pretrained(cls._muse_dir)
+        cls._llama_dir = os.path.join(cls._tmpdir, "llama")
+        os.makedirs(cls._llama_dir)
+        with open(os.path.join(cls._llama_dir, "config.json"), "w") as handle:
+            json.dump(
+                {
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "hidden_size": 16,
+                    "intermediate_size": 32,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 8,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 128,
+                    "max_position_embeddings": 2048,
+                },
+                handle,
+            )
+
+    def _run_hooks(
+        self, *, device, model_path, explicit_env=None, is_cuda=False, is_hip=False
+    ):
+        from sglang.srt.runtime_context import override_platform
+
+        args = ServerArgs(model_path="dummy", device=device)
+        args.model_path = model_path
+        args._quantization_explicitly_unset = False
+        with patch.dict(os.environ):
+            os.environ.pop(self._ENV_NAME, None)
+            if explicit_env is not None:
+                os.environ[self._ENV_NAME] = explicit_env
+            with override_platform(
+                is_cuda=is_cuda,
+                is_hip=is_hip,
+                is_tpu=device == "tpu",
+                is_sm100=False,
+                is_sm90=False,
+                is_blackwell=False,
+            ):
+                run_hook(handle_pd_disaggregation, args)
+                apply_muse_spark_env_defaults(args)
+            return (
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set(),
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get(),
+            )
+
+    def test_tpu_muse_spark_unset_defaults_to_true(self):
+        is_set, value = self._run_hooks(device="tpu", model_path=self._muse_dir)
+        self.assertTrue(is_set)
+        self.assertTrue(value)
+
+    def test_tpu_muse_spark_explicit_zero_is_preserved(self):
+        is_set, value = self._run_hooks(
+            device="tpu",
+            model_path=self._muse_dir,
+            explicit_env="0",
+        )
+        self.assertTrue(is_set)
+        self.assertFalse(value)
+
+    def test_tpu_non_muse_sets_env_to_true(self):
+        is_set, value = self._run_hooks(device="tpu", model_path=self._llama_dir)
+        self.assertTrue(is_set)
+        self.assertTrue(value)
+
+    def test_cuda_and_amd_muse_spark_keep_upstream_default(self):
+        for name, is_cuda, is_hip in (("cuda", True, False), ("amd", False, True)):
+            with self.subTest(platform=name):
+                is_set, value = self._run_hooks(
+                    device="cuda",
+                    model_path=self._muse_dir,
+                    is_cuda=is_cuda,
+                    is_hip=is_hip,
+                )
+                self.assertTrue(is_set)
+                self.assertFalse(value)
+
+    def test_tpu_instance_connector_sets_env_to_true(self):
+        with patch.dict(os.environ):
+            os.environ.pop(self._ENV_NAME, None)
+            args = ServerArgs(model_path="dummy", device="tpu")
+            args.model_path = "instance://cluster"
+            run_hook(handle_pd_disaggregation, args)
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
+            )
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+            )
+
+    def test_full_pipeline_preserves_free_swa_slots_on_tpu(self):
+        from sglang.srt.runtime_context import override_platform
+
+        with patch.dict(os.environ):
+            os.environ.pop(self._ENV_NAME, None)
+            with override_platform(
+                is_cuda=False,
+                is_hip=False,
+                is_tpu=True,
+                is_sm100=False,
+                is_sm90=False,
+                is_blackwell=False,
+            ):
+                args = ServerArgs(
+                    model_path=self._muse_dir,
+                    device="tpu",
+                    tp_size=1,
+                    random_seed=42,
+                )
+                args.resolve_once()
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
+            )
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+            )
+
+
+class TestTrueOnPolicyStartupCheck(CustomTestCase):
+    """True on-policy mode refuses the configurations its kernels do not cover."""
+
+    _SUPPORTED = dict(
+        attention_backend="pallas_tpu_rpa_batched",
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
+        tp_size=1,
+    )
+
+    def _check(self, **overrides):
+        _check_true_on_policy_supported(
+            SimpleNamespace(**{**self._SUPPORTED, **overrides})
+        )
+
+    def test_batched_rpa_at_tp_1_passes(self):
+        self._check()
+
+    def test_other_attention_backend_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+            self._check(attention_backend="pallas_tpu_rpa_v3")
+
+    def test_split_attention_backend_is_refused(self):
+        for phase in ("prefill_attention_backend", "decode_attention_backend"):
+            with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+                self._check(**{phase: "pallas_tpu_rpa_v3"})
+
+    def test_base_backend_is_refused_under_batched_phase_backends(self):
+        """The base backend picks the page-size and KV dtype defaults."""
+        with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+            self._check(
+                attention_backend="pallas_tpu_rpa_v3",
+                prefill_attention_backend="pallas_tpu_rpa_batched",
+                decode_attention_backend="pallas_tpu_rpa_batched",
+            )
+
+    def test_tensor_parallel_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "got --tp-size 2"):
+            self._check(tp_size=2)
+
+    def test_platform_hook_refuses_the_default_attention_backend(self):
+        args = SimpleNamespace(
+            dtype=None,
+            sampling_backend=None,
+            disable_cuda_graph=False,
+            cuda_graph_config=default_cuda_graph_config(),
+            enable_torch_compile=False,
+            disable_overlap_schedule=False,
+            mem_fraction_static=None,
+            tp_size=1,
+            dp_size=1,
+            attn_dp_size=1,
+            enable_dp_attention=False,
+            enable_dp_lm_head=False,
+            enable_dynamic_chunking=False,
+            page_size=None,
+            kv_cache_dtype="auto",
+            use_ray=False,
+            max_total_tokens=None,
+            speculative_eagle_topk=None,
+            speculative_use_rejection_sampling=False,
+            optimistic_prefill_attempts=0,
+            max_queued_requests=None,
+            enable_priority_scheduling=False,
+            disaggregation_enable_kv_checksum=False,
+            dcp_size=1,
+            attn_cp_size=1,
+            enable_prefill_cp=False,
+            tpu_compile_tracer="dynamo",
+            json_model_override_args=None,
+            enable_page_major_kv_layout=False,
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            speculative_algorithm=None,
+            pp_size=1,
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+            enable_hierarchical_cache=False,
+            hicache_io_backend="kernel",
+            enable_unified_memory=False,
+        )
+        with patch("sglang_tpu.patches._prepare_tpu_env"):
+            # Mode off: accepted. This call also imports sglang_tpu.hooks before the mode
+            # would make that import register the TPU-only kernels.
+            TpuSRTPlatform().apply_server_args_defaults(args)
+            with tpu_envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.override(True):
+                with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+                    TpuSRTPlatform().apply_server_args_defaults(args)
 
 
 class TestTpuPlatformIdentity(CustomTestCase):
@@ -400,12 +636,21 @@ class TestTpuPlatformInitialization(CustomTestCase):
 
     def test_replicas_reject_a_shared_trainer_slice_before_native_setup(self):
         self.platform._dp_replica_session = ReplicaSession(1, 2, 4, 2, device=4)
+        fake_bootstrap = SimpleNamespace(
+            spec=lambda: object(),
+            enter_slice_env=MagicMock(),
+            join=MagicMock(),
+            joined=lambda: False,
+        )
         with (
             patch.dict(
                 os.environ,
                 {"RANK": "0", "WORLD_SIZE": "4", "SGLANG_TPU_SHARED_SLICE": "4,16,h:1"},
             ),
-            patch("sglang_tpu.shared_slice.enter_slice_env") as enter_slice,
+            patch(
+                "sglang_tpu.tpu_platform.get_shared_slice_bootstrap",
+                return_value=fake_bootstrap,
+            ),
             patch("sglang_tpu.patches._prepare_tpu_env") as prepare,
         ):
             with self.assertRaisesRegex(
@@ -414,7 +659,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 self.platform.init_backend()
             self.assertEqual(os.environ["RANK"], "0")
             self.assertEqual(os.environ["WORLD_SIZE"], "4")
-        enter_slice.assert_not_called()
+        fake_bootstrap.enter_slice_env.assert_not_called()
         prepare.assert_not_called()
 
     def test_registers_every_pallas_attention_backend_choice(self):
@@ -473,14 +718,48 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 VisionTpuAttention,
             )
 
+    def test_hybrid_linear_attention_builds_the_pallas_backends_in_both_modes(self):
+        """attn_backend_wrapper builds core's GDN / KDA class through the
+        linear-attention registry; on TPU (in-tree and OOT identity) that must
+        build the Pallas backends."""
+        from sglang.srt.layers.attention import attention_registry as registry
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        with (
+            patch.dict(registry.ATTENTION_BACKENDS),
+            patch.dict(registry.DRAFT_ATTENTION_BACKENDS),
+            patch.dict(registry.OOT_LINEAR_ATTENTION_BACKENDS, clear=True),
+            patch.dict(QKV_BACKEND_IMPL),
+        ):
+            _register_attention_backends()
+            for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+                for core_cls, tpu_cls in (
+                    (GDNAttnBackend, TpuGDNAttnBackend),
+                    (KDAAttnBackend, TpuKDAAttnBackend),
+                ):
+                    with (
+                        self.subTest(platform=type(platform), backend=core_cls),
+                        patch("sglang.srt.platforms.current_platform", platform),
+                        patch.object(tpu_cls, "__init__", return_value=None) as init,
+                    ):
+                        backend = registry._create_linear_attention_backend(
+                            "runner", core_cls
+                        )
+                        self.assertIs(type(backend), tpu_cls)
+                        init.assert_called_once_with("runner")
+
 
 class TestTpuReplicaGroupSelection(CustomTestCase):
     def test_replica_coordinator_requires_active_session(self):
         platform = TpuSRTPlatform()
-        session = ReplicaSession(1, 2, 4, 2, device=6)
-        with patch("sglang_tpu.dp_replicas._active_session", None):
+        with patch.object(shared_slice, "_state", shared_slice._State()):
             self.assertIs(platform.get_group_coordinator_cls(), GroupCoordinator)
-        with patch("sglang_tpu.dp_replicas._active_session", session):
+            shared_slice.set_engine_session(shared_slice.EngineSession(4, 4, {}))
             self.assertIs(platform.get_group_coordinator_cls(), ReplicaGroupCoordinator)
 
     def test_default_platform_leaves_group_creation_to_sglang(self):
@@ -628,14 +907,20 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
 
         return resolution_result(args, field)
 
-    def test_rejects_optimistic_prefill_on_raiden_pd(self):
-        """Optimistic prefill on raiden parks KV for requests the decode has
+    def test_rejects_optimistic_prefill_on_tpu_sync_pd(self):
+        """Optimistic prefill on tpu-sync parks KV for requests the decode has
         no pages for, and deadlocked the PD pools under burst load."""
-        for mode in ("prefill", "decode"):
-            with self.subTest(mode=mode):
+        for mode, backend in (
+            ("prefill", "tpu-sync"),
+            ("decode", "tpu-sync"),
+            ("prefill", "raiden"),
+            ("decode", "raiden"),
+            ("prefill", "mooncake"),
+        ):
+            with self.subTest(mode=mode, backend=backend):
                 args = self._args(
                     disaggregation_mode=mode,
-                    disaggregation_transfer_backend="raiden",
+                    disaggregation_transfer_backend=backend,
                     optimistic_prefill_attempts=1,
                 )
                 with self.assertRaisesRegex(
@@ -663,23 +948,468 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             with self.subTest(**overrides):
                 self._apply(self._args(**overrides))
 
-    def test_optimistic_prefill_allowed_outside_raiden_pd(self):
+    def test_optimistic_prefill_allowed_outside_tpu_sync_pd(self):
         for overrides in (
-            dict(disaggregation_mode="prefill", optimistic_prefill_attempts=1),
+            dict(
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="fake",
+                optimistic_prefill_attempts=1,
+            ),
             dict(
                 disaggregation_mode="prefill",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 optimistic_prefill_attempts=0,
                 max_queued_requests=None,
                 enable_priority_scheduling=False,
             ),
             dict(
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 optimistic_prefill_attempts=1,
             ),
         ):
             with self.subTest(**overrides):
                 self._apply(self._args(**overrides))
+
+    def test_tpu_sync_transfer_backend_is_silent(self):
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="tpu-sync",
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_deprecated_raiden_and_default_mooncake_warn_and_resolve_to_tpu_sync(self):
+        for mode, backend, expected_warning in (
+            ("prefill", "raiden", "deprecated"),
+            ("null", "raiden", "deprecated"),
+            ("prefill", "mooncake", "defaulting to 'tpu-sync'"),
+            ("decode", "mooncake", "defaulting to 'tpu-sync'"),
+        ):
+            with self.subTest(mode=mode, backend=backend):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend=backend,
+                )
+                with self.assertLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ) as logs:
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+                joined = "\n".join(logs.output)
+                self.assertIn(expected_warning, joined)
+                self.assertIn("tpu-sync", joined)
+
+    def test_retired_tpu_transfer_backend_is_rejected(self):
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="tpu",
+                )
+                with self.assertRaisesRegex(ValueError, "retired.*tpu-sync"):
+                    self._apply(args)
+
+    def test_custom_transfer_backend_is_preserved(self):
+        for backend in ("custom_kv_backend", "nixl"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), backend
+                )
+
+    def test_oot_platform_matches_tpu_sync_transfer_backend_resolution(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+
+        platform = TpuOOTPlatform()
+        for backend in ("tpu-sync", "raiden", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                with patch("sglang_tpu.patches._prepare_tpu_env"):
+                    platform.apply_server_args_defaults(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_colocated_default_mooncake_does_not_warn_or_override(self):
+        args = self._args(
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            self._apply(args)
+        self.assertEqual(
+            self._resolved(args, "disaggregation_transfer_backend"), "mooncake"
+        )
+
+    def test_fake_backend_on_tpu_warns_once_and_stays_fake(self):
+        from sglang.srt.arg_groups.overrides import record_foreign_defaults
+
+        sa = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="fake",
+            cuda_graph_config=default_cuda_graph_config(),
+        )
+        with (
+            patch("sglang_tpu.patches._prepare_tpu_env"),
+            self.assertLogs("sglang_tpu.tpu_platform", level=logging.WARNING) as logs,
+        ):
+            run_hook(handle_pd_disaggregation, sa)
+            record_foreign_defaults(
+                sa, "platform:tpu", TpuSRTPlatform().apply_server_args_defaults
+            )
+        self.assertEqual(
+            resolution_result(sa, "disaggregation_transfer_backend"), "fake"
+        )
+        fake_warnings = [m for m in logs.output if "'fake'" in m]
+        self.assertEqual(len(fake_warnings), 1)
+
+    def test_pd_disaggregation_hook_resolves_tpu_backend_before_core_checks(self):
+        for backend, expect_warning in (
+            ("tpu-sync", False),
+            ("raiden", True),
+            ("mooncake", True),
+        ):
+            with self.subTest(backend=backend):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                if expect_warning:
+                    with self.assertLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ) as logs:
+                        run_hook(handle_pd_disaggregation, sa)
+                    self.assertIn("tpu-sync", "\n".join(logs.output))
+                else:
+                    with self.assertNoLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ):
+                        run_hook(handle_pd_disaggregation, sa)
+                self.assertEqual(
+                    resolution_result(sa, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_pd_disaggregation_hook_preserves_custom_backend_and_rejects_tpu(self):
+        sa_custom = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="custom_kv_backend",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_pd_disaggregation, sa_custom)
+        self.assertEqual(
+            resolution_result(sa_custom, "disaggregation_transfer_backend"),
+            "custom_kv_backend",
+        )
+
+        sa_tpu = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="tpu",
+        )
+        with self.assertRaisesRegex(ValueError, "retired.*tpu-sync"):
+            run_hook(handle_pd_disaggregation, sa_tpu)
+
+    def test_pd_disaggregation_hook_leaves_non_tpu_untouched(self):
+        sa = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_pd_disaggregation, sa)
+        self.assertEqual(
+            resolution_result(sa, "disaggregation_transfer_backend"), "mooncake"
+        )
+
+    def test_cli_accepts_tpu_sync_and_raiden_and_rejects_tpu(self):
+        from sglang.srt.disaggregation.registry import unregister_transfer_backend
+        from sglang_tpu.disaggregation import register_tpu_transfer_backend
+        from sglang_tpu.disaggregation.raiden import (
+            RaidenKVBootstrapServer,
+            RaidenKVManager,
+            RaidenKVReceiver,
+            RaidenKVSender,
+        )
+
+        try:
+            TransferBackend("tpu-sync")
+            already_registered = True
+        except ValueError:
+            already_registered = False
+        register_tpu_transfer_backend()
+        if not already_registered:
+            self.addCleanup(unregister_transfer_backend, "tpu-sync")
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        tpu_sync = TransferBackend("tpu-sync")
+        for backend in ("tpu-sync", "raiden"):
+            with self.subTest(backend=backend):
+                parsed = parser.parse_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--disaggregation-transfer-backend",
+                        backend,
+                    ]
+                )
+                self.assertEqual(parsed.disaggregation_transfer_backend, backend)
+                self.assertIs(TransferBackend(backend), tpu_sync)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                ["--model-path", "dummy", "--disaggregation-transfer-backend", "tpu"]
+            )
+        with self.assertRaises(ValueError):
+            TransferBackend("tpu")
+
+        self.assertFalse(hasattr(TransferBackend, "TPU"))
+        self.assertFalse(hasattr(TransferBackend, "TPU_SYNC"))
+        self.assertFalse(hasattr(TransferBackend, "RAIDEN"))
+        self.assertIs(TransferBackend("raiden"), tpu_sync)
+        self.assertEqual(tpu_sync.value, "tpu-sync")
+        self.assertIs(
+            get_kv_class(tpu_sync, KVClassType.MANAGER),
+            RaidenKVManager,
+        )
+        self.assertIs(
+            get_kv_class(tpu_sync, KVClassType.SENDER),
+            RaidenKVSender,
+        )
+        self.assertIs(
+            get_kv_class(tpu_sync, KVClassType.RECEIVER),
+            RaidenKVReceiver,
+        )
+        self.assertIs(
+            get_kv_class(tpu_sync, KVClassType.BOOTSTRAP_SERVER),
+            RaidenKVBootstrapServer,
+        )
+
+    def test_tpu_sync_hicache_io_backend_is_silent_and_pins_req_to_token(self):
+        for enable_hicache in (True, False):
+            with (
+                self.subTest(enable_hicache=enable_hicache),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", None)
+                args = self._args(
+                    enable_hierarchical_cache=enable_hicache,
+                    hicache_io_backend="tpu-sync",
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), "tpu-sync")
+                self.assertIn("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", os.environ)
+                self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
+
+    def test_hicache_io_backend_aliases_and_defaults_warn_and_resolve_to_tpu_sync(self):
+        cases = (
+            ("raiden", dict(enable_hierarchical_cache=True), "deprecated"),
+            ("raiden", dict(enable_hierarchical_cache=False), "deprecated"),
+            (
+                "kernel",
+                dict(enable_hierarchical_cache=True),
+                "defaulting to 'tpu-sync'",
+            ),
+            (
+                "kernel",
+                dict(disaggregation_decode_enable_offload_kvcache=True),
+                "defaulting to 'tpu-sync'",
+            ),
+            (
+                "kernel",
+                dict(disaggregation_decode_retraction_backup="host_pool"),
+                "defaulting to 'tpu-sync'",
+            ),
+        )
+        for backend, extra, expected_warning in cases:
+            with (
+                self.subTest(backend=backend, extra=extra),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", None)
+                args = self._args(hicache_io_backend=backend, **extra)
+                with self.assertLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ) as logs:
+                    self._apply(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), "tpu-sync")
+                self.assertIn("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", os.environ)
+                self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
+                joined = "\n".join(logs.output)
+                self.assertIn(expected_warning, joined)
+                self.assertIn("tpu-sync", joined)
+
+    def test_hicache_tpu_io_backend_raises(self):
+        for enable_hicache in (True, False):
+            with self.subTest(enable_hicache=enable_hicache):
+                args = self._args(
+                    enable_hierarchical_cache=enable_hicache,
+                    hicache_io_backend="tpu",
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "--hicache-io-backend 'tpu' is not supported on TPU"
+                ):
+                    self._apply(args)
+
+    def test_hicache_torch_tpu_custom_and_inactive_backends_are_preserved_silently(
+        self,
+    ):
+        cases = (
+            ("torch_tpu", dict(enable_hierarchical_cache=True)),
+            ("torch_tpu", dict(enable_hierarchical_cache=False)),
+            ("custom_hicache_backend", dict(enable_hierarchical_cache=True)),
+            ("direct", dict(enable_hierarchical_cache=True)),
+            ("kernel", dict(enable_hierarchical_cache=False)),
+            (
+                "kernel",
+                dict(
+                    enable_hierarchical_cache=False,
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend="tpu-sync",
+                    disaggregation_decode_retraction_backup=None,
+                ),
+            ),
+        )
+        for backend, extra in cases:
+            with (
+                self.subTest(backend=backend, extra=extra),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", None)
+                args = self._args(hicache_io_backend=backend, **extra)
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), backend)
+                self.assertIsNone(os.environ.get("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST"))
+
+    def test_oot_platform_matches_tpu_sync_hicache_io_backend_resolution(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+
+        platform = TpuOOTPlatform()
+        for backend in ("tpu-sync", "raiden", "kernel"):
+            with (
+                self.subTest(backend=backend),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                args = self._args(
+                    enable_hierarchical_cache=True,
+                    hicache_io_backend=backend,
+                )
+                with patch("sglang_tpu.patches._prepare_tpu_env"):
+                    platform.apply_server_args_defaults(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), "tpu-sync")
+
+        with patch("sglang_tpu.patches._prepare_tpu_env"):
+            with self.assertRaisesRegex(
+                ValueError, "--hicache-io-backend 'tpu' is not supported on TPU"
+            ):
+                platform.apply_server_args_defaults(
+                    self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_io_backend="tpu",
+                    )
+                )
+
+    def test_hicache_hook_resolves_tpu_backend_once_and_ignores_non_tpu(self):
+        from sglang.srt.configs.model_config import AttentionArch
+
+        for backend, expect_warning in (
+            ("tpu-sync", False),
+            ("raiden", True),
+            ("kernel", True),
+        ):
+            with (
+                self.subTest(backend=backend),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    enable_hierarchical_cache=True,
+                    hicache_ratio=2.0,
+                    hicache_io_backend=backend,
+                    hicache_mem_layout="page_first_fused",
+                    attention_backend="pallas_tpu_rpa_v3",
+                    cuda_graph_config=default_cuda_graph_config(),
+                )
+                sa._model_config = MagicMock()
+                sa._model_config.attention_arch = AttentionArch.MHA
+                sa._model_config.is_hybrid_swa = False
+                if expect_warning:
+                    with self.assertLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ) as logs:
+                        self._apply(sa)
+                        run_hook(handle_hicache, sa)
+                    hicache_warnings = [
+                        m for m in logs.output if "--hicache-io-backend" in m
+                    ]
+                    self.assertEqual(len(hicache_warnings), 1)
+                else:
+                    with self.assertNoLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ):
+                        self._apply(sa)
+                        run_hook(handle_hicache, sa)
+                self.assertEqual(
+                    resolution_result(sa, "hicache_io_backend"), "tpu-sync"
+                )
+
+        cuda_sa = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            enable_hierarchical_cache=True,
+            hicache_ratio=2.0,
+            hicache_io_backend="kernel",
+            hicache_mem_layout="page_first",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_hicache, cuda_sa)
+        self.assertEqual(resolution_result(cuda_sa, "hicache_io_backend"), "kernel")
+
+    def test_cli_accepts_tpu_sync_hicache_io_backend_and_rejects_tpu(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for backend in ("tpu-sync", "raiden", "torch_tpu"):
+            with self.subTest(backend=backend):
+                parsed = parser.parse_args(
+                    ["--model-path", "dummy", "--hicache-io-backend", backend]
+                )
+                self.assertEqual(parsed.hicache_io_backend, backend)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--model-path", "dummy", "--hicache-io-backend", "tpu"])
 
     def test_rejects_kv_checksum(self):
         """The KV checksum is CUDA-only. On TPU the prefill passed its health

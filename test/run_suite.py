@@ -568,7 +568,11 @@ def run_a_suite(args):
                 flush=True,
             )
         ci_tests = auto_partition(
-            ci_tests, auto_partition_id, auto_partition_size, live_est=live_est
+            ci_tests,
+            auto_partition_id,
+            auto_partition_size,
+            live_est=live_est,
+            chip_workers=args.tpu_chip_workers,
         )
 
     pretty_print_tests(args, ci_tests, skipped_tests)

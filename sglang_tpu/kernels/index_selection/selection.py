@@ -4,9 +4,10 @@
 """Packed FP8 index selection: dense scoring with top-k.
 
 Layers score the paged cache with ``fp8_paged_mqa_logits``; prefill bounds the
-score buffer by query chunks pipelined against streaming top-k. ``TileBlocks``
-also returns each row's highest-scoring key blocks, which model-specific
-candidate selection builds on. Torch op registration stays with the model layer.
+score buffer by query chunks pipelined against ``sparsecore_topk``.
+``TileBlocks`` also returns each row's highest-scoring key blocks, which
+model-specific candidate selection builds on. Torch op registration stays with
+the model layer.
 """
 
 import functools
@@ -21,10 +22,7 @@ from jax import lax
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection import (
-    block_topk,
-    streaming_topk,
-)
+from sglang_tpu.kernels.index_selection import block_topk, sparsecore_topk
 from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
     fp8_paged_mqa_logits,
 )
@@ -141,9 +139,6 @@ def _pipeline_score_topk_looped(num_tiles, prepare, score, select, write, output
 
 
 _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
-# Keys per block maximum that block top-k reduces on SparseCore when the caller
-# asks for no top blocks: one maximum per half 16-lane vector.
-_BLOCK_TOPK_BLOCK = 8
 
 
 @dataclass(frozen=True)
@@ -178,10 +173,14 @@ def _resolve_block_topk_plan(
     chunk_rows: int, capacity: int, topk: int, blocks: TileBlocks | None
 ) -> _BlockTopKPlan | None:
     """Pick resident or given-maxima block top-k parameters that fit SparseCore VMEM."""
-    with_blocks = blocks is not None
-    maxima_block = blocks.block_size if with_blocks else _BLOCK_TOPK_BLOCK
-    top_blocks = blocks.count if with_blocks else 0
-    if block_topk.is_supported(
+    if blocks is None:
+        return None
+    maxima_block = blocks.block_size
+    top_blocks = blocks.count
+    # Resident block_topk calls dense scoring with block_maxima=0, which leaves
+    # tail scores at or past context_len unmasked. That is only sound when
+    # force_last_block overwrites the last (possibly partial) block with +inf.
+    if blocks.force_last_block and block_topk.is_supported(
         chunk_rows,
         capacity,
         topk,
@@ -196,8 +195,8 @@ def _resolve_block_topk_plan(
             top_blocks=top_blocks,
             publish_maxima=False,
         )
-    sizes = (maxima_block, 2 * maxima_block) if with_blocks else (maxima_block,)
-    for size in sizes:
+    for size in (maxima_block, 2 * maxima_block):
+        publish_maxima = size != maxima_block
         if block_topk.is_supported(
             chunk_rows,
             capacity,
@@ -205,7 +204,7 @@ def _resolve_block_topk_plan(
             size,
             given_maxima=True,
             maxima_block=maxima_block,
-            publish_maxima=top_blocks,
+            publish_maxima=top_blocks if publish_maxima else 0,
             top_blocks=top_blocks,
         ):
             return _BlockTopKPlan(
@@ -213,7 +212,7 @@ def _resolve_block_topk_plan(
                 maxima_block=maxima_block,
                 given_maxima=True,
                 top_blocks=top_blocks,
-                publish_maxima=with_blocks,
+                publish_maxima=publish_maxima,
             )
     return None
 
@@ -327,27 +326,24 @@ def _select_topk_indices(
     # Trailing padding rows, tile padding included, belong to the last request.
     query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
     query_offsets = query_offsets.at[-1].set(padded)
-    stream_select = unordered and streaming_topk.is_supported(
-        width,
-        topk,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
+    stream_select = (
+        unordered and topk <= width and sparsecore_topk.is_supported(capacity, topk)
     )
     with_blocks = blocks is not None
     select_topk = functools.partial(
-        streaming_topk.streaming_topk,
+        sparsecore_topk.sparsecore_topk,
         k=topk,
         exclude_neg_inf=True,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
-        # Attention re-sorts the records; skip ID tie-breaks and output sorting.
-        unordered=unordered,
     )
-    # Decode and serial-chunk top-k scan only the blocks that can hold a winner;
-    # non-resident rows consume packed dense block_maxima (folded by 2x if needed).
+    # When callers also publish top blocks, decode and serial-chunk top-k scan
+    # only the blocks that can hold a winner (consuming packed dense
+    # block_maxima, folded by 2x if needed, when rows are not resident);
+    # otherwise sparsecore_topk is faster.
     use_pipeline = stream_select and chunk_rows <= rows and padded == tokens
     tile_rows = chunk_rows if use_pipeline else rows
     plan = (
         _resolve_block_topk_plan(tile_rows, capacity, topk, blocks)
-        if (stream_select and prefill_chunk_rows is None)
+        if (stream_select and with_blocks and prefill_chunk_rows is None)
         else None
     )
 
@@ -397,6 +393,7 @@ def _select_topk_indices(
                 blocks=blocks,
             )
         if plan is not None:
+            assert blocks is not None
             scores, maxima = scores if plan.given_maxima else (scores, None)
             return block_topk.block_topk(
                 scores,
@@ -404,7 +401,7 @@ def _select_topk_indices(
                 k=topk,
                 block_size=plan.block_size,
                 top_blocks=plan.top_blocks,
-                force_last_block=with_blocks and blocks.force_last_block,
+                force_last_block=blocks.force_last_block,
                 maxima=maxima,
                 maxima_block=plan.maxima_block,
                 publish_maxima=plan.publish_maxima,
