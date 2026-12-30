@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -783,6 +784,7 @@ pub fn for_each_chunk(body: &[u8], mut route: impl FnMut(ChunkEvent)) -> Decoded
                 customized_info,
                 cached_tokens_details,
                 request_stats,
+                output_times: None,
                 // Explicit, NOT `..Default::default()` — same reason as `ChunkEvent`
                 // below: a new column must fail to compile here until it is decoded.
                 out_lp_txt: Vec::new(),
@@ -986,6 +988,9 @@ pub struct ChunkExtras {
     pub cached_tokens_details: Option<CachedTokensDetails>,
     /// A finished request's stats (see [`BatchHeader::request_stats`]).
     pub request_stats: Option<RequestStats>,
+    /// Local first and final output times, set by the detokenizer on the
+    /// terminal chunk before it enters the client-facing queue.
+    pub output_times: Option<(Instant, Instant)>,
     /// Decoded logprob token text (`return_text_in_logprobs`), parallel to the
     /// `*_idx` buffers; empty when not requested (the tuple's text slot stays null).
     pub out_lp_txt: Vec<String>,
@@ -1016,6 +1021,7 @@ impl ChunkExtras {
             && self.customized_info.is_empty()
             && self.cached_tokens_details.is_none()
             && self.request_stats.is_none()
+            && self.output_times.is_none()
     }
 }
 
