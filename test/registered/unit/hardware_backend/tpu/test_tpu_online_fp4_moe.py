@@ -82,6 +82,15 @@ class TestFp4E2M1Quantizer(unittest.TestCase):
         self.assertEqual(codes[0, 1].unique().tolist(), [0])
         self.assertEqual(codes[0, 2].unique().tolist(), [8])
 
+    def test_a_subnormal_block_quantizes_to_zero_like_xla(self):
+        # XLA flushes a subnormal absmax to zero; without the flush 1 / scale overflows and the block becomes +-6 codes
+        w = torch.zeros(1, 1, 256)
+        w[0, 0, :4] = torch.tensor([1e-39, -1e-39, 2e-39, 0.0])
+        codes, scale = quantize_fp4_e2m1_kblock(w, block_size=256)
+        self.assertEqual(float(scale.sum()), 0.0)
+        self.assertEqual(int((codes & 0x7).sum()), 0)  # every magnitude is zero
+        self.assertEqual(int(codes[0, 0, 1]), 0x8)  # -1e-39 * 0 keeps its sign, as a signed zero does
+
     def test_scale_is_per_expert_k_block_and_output_channel(self):
         weight = torch.ones(2, 3, 512)
         weight[1, 2, 256:] = 12.0

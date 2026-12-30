@@ -70,6 +70,11 @@ def quantize_fp4_e2m1_kblock(
         num_experts, out_dim, in_dim // block_size, block_size
     )
     scale = w.abs().amax(dim=-1, keepdim=True) * (1.0 / _FP4_MAX)
+    # A subnormal absmax gives a subnormal scale whose reciprocal overflows to inf (codes of +-6 for a block of
+    # ~1e-39 values); XLA flushes such blocks to zero, so do the same here.
+    scale = torch.where(
+        scale < torch.finfo(torch.float32).tiny, torch.zeros_like(scale), scale
+    )
     scale_inv = torch.where(scale == 0, torch.zeros_like(scale), 1.0 / scale)
     scaled = (w * scale_inv).clamp(-_FP4_MAX, _FP4_MAX)
     del w
@@ -155,7 +160,8 @@ def prepare_tpu_online_fp4_moe_weights(layer: torch.nn.Module) -> None:
             scale[c0:c1].copy_(s_chunk)
             del p_chunk, s_chunk
             # Drain so this chunk's float32 transient frees before the next.
-            torch.accelerator.synchronize()
+            if torch.accelerator.is_available():
+                torch.accelerator.synchronize()
         copy_or_rebind_param(layer, w_name, packed)
         copy_or_rebind_param(layer, f"{w_name}_scale", scale)
     layer.weight_block_size = None
