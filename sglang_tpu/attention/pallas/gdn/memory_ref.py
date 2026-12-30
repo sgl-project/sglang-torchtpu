@@ -102,6 +102,11 @@ class MetadataRef:
     s_idx_to_track_indices: Any = None
     s_idx_to_track_end: Any = None
 
+    # Paged recurrent state (GDNConfig.paged_recurrent): `[max_seqs, n_v]`
+    # page row of each value head's state, and of its radix snapshot.
+    s_idx_to_rec_pages: Any = None
+    s_idx_to_track_rec_pages: Any = None
+
     @classmethod
     def create(
         cls,
@@ -476,6 +481,79 @@ class StateOutBufferedRef(BaseBufferedRef):
         # to wait for the same number of bytes `copy_out` issued.
         wait_ref = vmem_ref.at[0, pl.ds(0, dma_size)]
         pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PagedRecurrentInBufferedRef(StateInBufferedRef):
+    """Initial recurrent state gathered from per-head page rows.
+
+    Same window and gating as ``StateInBufferedRef``, but the source is a
+    float32 view of page rows, [num_pages, d_k, d_v], and head ``h`` of
+    sequence ``s`` is read from row ``s_idx_to_rec_pages[s, h]``. The
+    per-head copies add up to the dense path's bytes, so its wait applies.
+    """
+
+    def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_recvs is not None
+        assert self.window_ref is not None
+        sem = self.sem_recvs.at[self.current_copy_in_slot]
+        vmem_ref = self.window_ref.at[self.current_copy_in_slot]
+        p_id = grid_indices[0]
+        pages = self.metadata_ref.s_idx_to_rec_pages
+
+        for idx in range(self.cfg.seq_tile_size):
+            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
+            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+            should_read = jnp.logical_and(is_first_tile, has_initial_state)
+            dma_size = jnp.where(should_read, 1, 0)
+            for head in range(self.cfg.num_v_heads):
+                pltpu.make_async_copy(
+                    src_ref.at[pl.ds(pages[s_idx, head], dma_size)],
+                    vmem_ref.at[idx, 0, pl.ds(head, dma_size)],
+                    sem,
+                ).start()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PagedRecurrentOutBufferedRef(StateOutBufferedRef):
+    """Final recurrent state (and radix snapshot) scattered to per-head page
+    rows; the inverse of ``PagedRecurrentInBufferedRef``. Without
+    speculative decoding the window holds one checkpoint per sequence."""
+
+    def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
+        assert self.sem_sends is not None
+        assert self.window_ref is not None
+        sem = self.sem_sends.at[self.current_copy_out_slot]
+        vmem_ref = self.window_ref.at[self.current_copy_out_slot]
+        p_id = grid_indices[0]
+        pages = self.metadata_ref.s_idx_to_rec_pages
+        track_pages = self.metadata_ref.s_idx_to_track_rec_pages
+
+        for idx in range(self.cfg.seq_tile_size):
+            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+            r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+            dma_size = jnp.where(is_last_tile, jnp.minimum(r_size, 1), 0)
+            track_size = None
+            if track_pages is not None:
+                track_size = self._track_size(p_id, idx)
+            for head in range(self.cfg.num_v_heads):
+                pltpu.make_async_copy(
+                    vmem_ref.at[idx, pl.ds(0, dma_size), head],
+                    dst_ref.at[pl.ds(pages[s_idx, head], dma_size)],
+                    sem,
+                ).start()
+                if track_size is not None:
+                    pltpu.make_async_copy(
+                        vmem_ref.at[idx, pl.ds(0, track_size), head],
+                        dst_ref.at[pl.ds(track_pages[s_idx, head], track_size)],
+                        sem,
+                    ).start()
+        if self.buffer_count == 1:
+            self._wait_copies(grid_indices)
 
 
 @jax.tree_util.register_dataclass
@@ -960,9 +1038,17 @@ def create_allocs(
             spec=block_spec_partial(block_shape=conv_in_shape),
             dtype_or_type=conv_state_ref,
         )
-        recurrent_in_alloc = state_in_partial(
+        recurrent_in_cls, recurrent_out_cls = StateInBufferedRef, StateOutBufferedRef
+        if cfg.paged_recurrent:
+            recurrent_in_cls = PagedRecurrentInBufferedRef
+            recurrent_out_cls = PagedRecurrentOutBufferedRef
+        recurrent_in_alloc = recurrent_in_cls.input(
             spec=block_spec_partial(block_shape=recurrent_in_shape),
             dtype_or_type=recurrent_state_ref,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
         )
         state_out_partial = functools.partial(
             StateOutBufferedRef.output,
@@ -980,11 +1066,15 @@ def create_allocs(
             ),
             dtype_or_type=conv_state_ref,
         )
-        recurrent_out_alloc = state_out_partial(
+        recurrent_out_alloc = recurrent_out_cls.output(
             spec=block_spec_partial(
                 block_shape=recurrent_out_shape, pipeline_mode=state_out_mode
             ),
             dtype_or_type=recurrent_state_ref,
+            buffer_count=cfg.state_out_buffers,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
         )
     else:
         # Both state regions stream from/to the one external source ref

@@ -208,6 +208,49 @@ def _ops():
             )(pages, rec, conv, nope, index)
         return nope_out, index_out, jnp.zeros((), jnp.int32)
 
+    def gather_words(buf: jax.Array, pages: jax.Array) -> jax.Array:
+        def kernel(pages_ref, buf_ref, out_ref, sem):
+            _copy_state(
+                pages_ref, (_word_view(buf_ref),), (out_ref,), sem, to_dense=True
+            )
+
+        with tpu_info_for_cpu_export():
+            return pl.pallas_call(
+                kernel,
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=1,
+                    grid=(1,),
+                    in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+                    out_specs=pl.BlockSpec(memory_space=pl.ANY),
+                    scratch_shapes=[pltpu.SemaphoreType.DMA],
+                ),
+                out_shape=_word_shape(pages.shape[0], buf),
+            )(pages, buf)
+
+    def scatter_words(
+        buf: jax.Array, pages: jax.Array, words: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        def kernel(pages_ref, words_ref, buf_in, buf_out, sem):
+            del buf_in  # aliased to buf_out
+            _copy_state(
+                pages_ref, (words_ref,), (_word_view(buf_out),), sem, to_dense=False
+            )
+
+        with tpu_info_for_cpu_export():
+            out = pl.pallas_call(
+                kernel,
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=1,
+                    grid=(1,),
+                    in_specs=[pl.BlockSpec(memory_space=pl.ANY)] * 2,
+                    out_specs=pl.BlockSpec(memory_space=pl.ANY),
+                    scratch_shapes=[pltpu.SemaphoreType.DMA],
+                ),
+                out_shape=jax.ShapeDtypeStruct(buf.shape, buf.dtype),
+                input_output_aliases={2: 0},
+            )(pages, words, buf)
+        return out, jnp.zeros((), jnp.int32)
+
     gather = torch.tpu.pallas.jax_op("sglang::tpu_dsa_page_gather", gather_rows)
 
     @gather.register_fake
@@ -245,14 +288,31 @@ def _ops():
             pages.new_empty((), dtype=torch.int32),
         )
 
-    return gather, scatter, state_gather, state_scatter
+    word_gather = torch.tpu.pallas.jax_op(
+        "sglang::tpu_dsa_page_word_gather", gather_words
+    )
+
+    @word_gather.register_fake
+    def _word_gather_fake(buf, pages):
+        n = pages.shape[0]
+        return buf.new_empty((n, buf.shape[1], buf.shape[3]), dtype=torch.float32)
+
+    word_scatter = torch.tpu.pallas.jax_op(
+        "sglang::tpu_dsa_page_word_scatter", scatter_words, donate_argnums=(0,)
+    )
+
+    @word_scatter.register_fake
+    def _word_scatter_fake(buf, pages, words):
+        return torch.empty_like(buf), pages.new_empty((), dtype=torch.int32)
+
+    return gather, scatter, state_gather, state_scatter, word_gather, word_scatter
 
 
 def gather_page_rows(buf: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
     """``buf[pages]`` ([n, *buf.shape[1:]]); ``pages`` int32 [n]."""
     if buf.device.type == "cpu":
         return buf.index_select(0, pages.long())
-    gather, _, _, _ = _ops()
+    gather = _ops()[0]
     return gather(buf, pages.to(torch.int32))
 
 
@@ -263,7 +323,7 @@ def scatter_page_rows(
     if buf.device.type == "cpu":
         buf.index_copy_(0, pages.long(), rows)
         return
-    _, scatter, _, _ = _ops()
+    scatter = _ops()[1]
     out, _ = scatter(buf, pages.to(torch.int32), rows)
     buf.copy_(out)
 
@@ -292,7 +352,7 @@ def gather_page_state(
             _words_from_rows(nope.index_select(0, rows)),
             _words_from_rows(index.index_select(0, rows)),
         )
-    _, _, state_gather, _ = _ops()
+    state_gather = _ops()[2]
     return state_gather(nope, index, pages.to(torch.int32))
 
 
@@ -312,9 +372,28 @@ def scatter_page_state(
         nope.index_copy_(0, rows, _rows_from_words(rec[keep]))
         index.index_copy_(0, rows, _rows_from_words(conv[keep]))
         return
-    _, _, _, state_scatter = _ops()
+    state_scatter = _ops()[3]
     nope_out, index_out, _ = state_scatter(
         nope, index, pages.to(torch.int32), rec, conv
     )
     nope.copy_(nope_out)
     index.copy_(index_out)
+
+
+def gather_page_words(buf: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
+    """One buffer's half of :func:`gather_page_state`."""
+    if buf.device.type == "cpu":
+        return _words_from_rows(buf.index_select(0, pages.clamp(min=0).long()))
+    return _ops()[4](buf, pages.to(torch.int32))
+
+
+def scatter_page_words(
+    buf: torch.Tensor, pages: torch.Tensor, words: torch.Tensor
+) -> None:
+    """One buffer's half of :func:`scatter_page_state`."""
+    if buf.device.type == "cpu":
+        keep = pages >= 0
+        buf.index_copy_(0, pages[keep].long(), _rows_from_words(words[keep]))
+        return
+    out, _ = _ops()[5](buf, pages.to(torch.int32), words)
+    buf.copy_(out)

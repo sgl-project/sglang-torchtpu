@@ -51,8 +51,10 @@ from sglang_tpu.mamba_pool import TpuMambaPool
 from sglang_tpu.unified_dsa_kda_ops import (
     gather_page_rows,
     gather_page_state,
+    gather_page_words,
     scatter_page_rows,
     scatter_page_state,
+    scatter_page_words,
 )
 
 logger = logging.getLogger(__name__)
@@ -381,6 +383,39 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         which the page copies skip."""
         units = self.slot_units.index_select(0, slots.clamp(min=0).long())
         return torch.where(slots.unsqueeze(1) >= 0, units, -1)
+
+    def paged_layer(self, layer_idx: int) -> Optional[Tuple[torch.Tensor, int]]:
+        """(nope buffer, first unit column) when every head of the layer sits in
+        one DSA buffer, so the KDA kernel can read its recurrent state in
+        place; None for a layer split across buffers."""
+        (entry, *rest) = self.layout.placement[layer_idx]
+        buf, cols, heads = entry
+        if rest or tuple(heads) != tuple(range(self._rec_shape[0])):
+            return None
+        return self._buffers(buf)[0], cols[0]
+
+    def gather_layer_conv(self, layer_idx: int, units: torch.Tensor) -> torch.Tensor:
+        """The conv half of :meth:`gather_layer_state`, for a paged layer."""
+        n_v = self._rec_shape[0]
+        km1, _, conv_dim = self._conv_shape
+        ((buf, cols, _),) = self.layout.placement[layer_idx]
+        index = self._buffers(buf)[1]
+        pages = units[:, cols[0] : cols[0] + n_v].reshape(-1)
+        conv = gather_page_words(index, pages)
+        conv = _take_words(conv, self.layout.conv_chunk_bytes // 4)
+        return conv.reshape(units.shape[0], km1, 1, conv_dim)
+
+    def scatter_layer_conv(
+        self, layer_idx: int, units: torch.Tensor, conv: torch.Tensor
+    ) -> None:
+        """The conv half of :meth:`scatter_layer_state`, for a paged layer."""
+        n_v = self._rec_shape[0]
+        b = units.shape[0]
+        ((buf, cols, _),) = self.layout.placement[layer_idx]
+        index = self._buffers(buf)[1]
+        pages = units[:, cols[0] : cols[0] + n_v].reshape(-1)
+        words = conv.reshape(b * n_v, self.layout.conv_chunk_bytes // 4)
+        scatter_page_words(index, pages, _page_words(words, index.shape[1:]))
 
     def gather_layer_state(
         self, layer_idx: int, units: torch.Tensor

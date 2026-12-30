@@ -257,6 +257,13 @@ def inner_kernel(
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
 
+def _page_word_view(ref):
+    """float32 [P, A, C] view of uint8 page rows [P, A, 4, C]: a (4, C) tile is
+    C little-endian words, byte j from tile row j, as Mosaic packs it."""
+    p, a, four, c = ref.shape
+    return ref.reshape(p, a * four, c).bitcast(jnp.float32)
+
+
 def outer_kernel(
     # Inputs.
     metadata_ref: memory_ref.MetadataRef,
@@ -287,6 +294,9 @@ def outer_kernel(
         # which rides the conv-state input/output slots.
         recurrent_state_ref = conv_state_ref
         recurrent_state_out_ref = conv_state_out_ref
+    if cfg.paged_recurrent:
+        recurrent_state_ref = _page_word_view(recurrent_state_ref)
+        recurrent_state_out_ref = _page_word_view(recurrent_state_out_ref)
 
     (
         qkv_alloc,
@@ -424,6 +434,8 @@ def fused_conv1d_gdn(
     decode_tile_size: int | None = None,
     mixed_tile_size: int | None = None,
     max_mixed_tile_size: int | None = None,
+    recurrent_pages: jax.Array | None = None,
+    track_rec_pages: jax.Array | None = None,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array] | tuple[jax.Array, jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -442,6 +454,11 @@ def fused_conv1d_gdn(
             The first slot is a null block used for padded or invalid tokens. It
             may contain garbage data if it is a first invocation of a sequence.
             None when `state_source` carries the states.
+        recurrent_pages: Optional [num_seqs, n_v] int32 page rows. When set,
+            `recurrent_state` is a uint8 page buffer [num_pages, d_k, 4, d_v]
+            whose row `recurrent_pages[s, h]` holds head h's float32 state
+            (byte j of word (k, v) at row element (k, j, v)), updated in
+            place. `track_rec_pages` names the snapshot rows likewise.
         recurrent_state: Recurrent state cache tensor of shape [num_seqs + 1, n_v,
             d_k, d_v]. The first slot is a null block used for padded or invalid
             tokens. It may contain garbage data if it is a first invocation of a
@@ -542,6 +559,15 @@ def fused_conv1d_gdn(
         conv_out_dtype = conv_state.dtype
         recurrent_out_dtype = recurrent_state.dtype
         conv_state = conv_state.astype(jnp.float32)
+    paged = recurrent_pages is not None
+    if paged:
+        assert not pooled and num_spec_tokens == 0, "paged states: dense, no spec"
+        assert recurrent_state.dtype == jnp.uint8, recurrent_state.dtype
+        assert recurrent_state.shape[1:] == (d_k, 4, d_v), recurrent_state.shape
+        assert recurrent_pages.shape == (state_indices.size, n_v)
+        assert (track_rec_pages is None) == (track_indices is None)
+    # The kernel's view of a recurrent state element.
+    recurrent_dtype = jnp.float32.dtype if (pooled or paged) else None
 
     # Plain decode only reads activations on the compact path, which upcasts
     # on load; skipping the f32 copy (for one shared input dtype) and the row
@@ -631,7 +657,7 @@ def fused_conv1d_gdn(
         conv_state_dim_size=dim if conv_state is None else conv_state.shape[-1],
         act_out_dtype=act_out_dtype,
         recurrent_state_dtype=(
-            jnp.float32 if recurrent_state is None else recurrent_state.dtype
+            jnp.float32 if recurrent_dtype is not None else recurrent_state.dtype
         ),
         num_lanes=num_lanes,
         decode_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(
@@ -655,7 +681,7 @@ def fused_conv1d_gdn(
             d_v=d_v,
             conv_state_dim_size=conv_state.shape[-1],
             act_out_dtype=act_out_dtype,
-            recurrent_state_dtype=recurrent_state.dtype,
+            recurrent_state_dtype=recurrent_dtype or recurrent_state.dtype,
             num_lanes=num_lanes,
             vmem_capacity_limit_bytes=decode_vmem_limit_bytes,
             kernel_size=kernel_size,
@@ -742,12 +768,11 @@ def fused_conv1d_gdn(
                 act_in=act_in_dtype,
                 act_out=act_out_dtype,
                 compute=compute_precision,
-                recurrent_state=(
-                    jnp.float32.dtype if pooled else in_recurrent_state.dtype
-                ),
+                recurrent_state=recurrent_dtype or in_recurrent_state.dtype,
                 conv_state=(jnp.float32.dtype if pooled else in_conv_state.dtype),
             ),
             state_plan=state_plan,
+            paged_recurrent=paged,
             packed_weights=packed_weights is not None,
             state_out_buffers=state_out_buffers,
         )
@@ -784,6 +809,17 @@ def fused_conv1d_gdn(
                 metadata_obj,
                 s_idx_to_track_indices=jnp.roll(track_indices, shift),
                 s_idx_to_track_end=jnp.roll(track_end, shift),
+            )
+        if paged:
+            shift = -distribution[0] if mode == config.GDNMode.PER_SEQ else 0
+            metadata_obj = dataclasses.replace(
+                metadata_obj,
+                s_idx_to_rec_pages=jnp.roll(recurrent_pages, shift, axis=0),
+                s_idx_to_track_rec_pages=(
+                    None
+                    if track_rec_pages is None
+                    else jnp.roll(track_rec_pages, shift, axis=0)
+                ),
             )
         # One SMEM operand instead of one per field (each staged by XLA with
         # its own copy), on the only call SGLang makes: dense states, no

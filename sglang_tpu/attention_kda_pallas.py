@@ -43,12 +43,14 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
         )
 
     def _run_unified(self, layer, mixed_qkv, a, b, *, state_pool) -> torch.Tensor:
-        """Run on a dense copy of the batch's states held in shared DSA pages.
+        """Run on the batch's states held in shared DSA pages.
 
-        Rows of the copy: 0 null, 1..B the requests' slots, B+1..2B their
-        tracking slots. Rows without a slot (row 0, padding, idle tracks) list
-        page -1: the copies skip them, and the kernel neither reads nor writes
-        them.
+        The conv states run on a dense copy whose rows are 0 null, 1..B the
+        requests' slots and B+1..2B their tracking slots. Rows without a slot
+        (row 0, padding, idle tracks) list page -1: the copies skip them, and
+        the kernel neither reads nor writes them. When the layer's heads sit
+        in one DSA buffer the kernel reads and writes the recurrent states in
+        their page rows; otherwise they take the dense copy too.
         """
         if self._read_offsets is not None:
             raise NotImplementedError("unified DSA/KDA pool: no verify checkpoints")
@@ -62,21 +64,38 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
             track_rows = rows + batch
         units = state_pool.page_units(torch.cat(slots))
         layer_idx = self.req_to_token_pool.mamba_map[layer.layer_id]
-        conv, rec = state_pool.gather_layer_state(layer_idx, units)
+        state_rows = (torch.where(state_slots >= 0, rows, state_slots), None)
+        paged = state_pool.paged_layer(layer_idx)
+        if paged is None:
+            conv, rec = state_pool.gather_layer_state(layer_idx, units)
+            out = self._run_on(
+                layer,
+                mixed_qkv,
+                a,
+                b,
+                conv_state=conv,
+                recurrent_state=rec,
+                state_rows_and_offsets=state_rows,
+                track_indices=track_rows,
+            )
+            state_pool.scatter_layer_state(layer_idx, units, conv, rec)
+            return out
+        nope, col = paged
+        head_pages = units[:, col : col + layer.num_v_heads]
+        conv = state_pool.gather_layer_conv(layer_idx, units)
         out = self._run_on(
             layer,
             mixed_qkv,
             a,
             b,
             conv_state=conv,
-            recurrent_state=rec,
-            state_rows_and_offsets=(
-                torch.where(state_slots >= 0, rows, state_slots),
-                None,
-            ),
+            recurrent_state=nope,
+            state_rows_and_offsets=state_rows,
             track_indices=track_rows,
+            recurrent_pages=head_pages[1 : batch + 1],
+            track_rec_pages=None if track_rows is None else head_pages[batch + 1 :],
         )
-        state_pool.scatter_layer_state(layer_idx, units, conv, rec)
+        state_pool.scatter_layer_conv(layer_idx, units, conv)
         return out
 
     def _run_on(
@@ -90,6 +109,8 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
         recurrent_state: torch.Tensor,
         state_rows_and_offsets,
         track_indices: Optional[torch.Tensor],
+        recurrent_pages: Optional[torch.Tensor] = None,
+        track_rec_pages: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         num_tokens = mixed_qkv.shape[0]
         n_v, d_k, d_v = layer.num_v_heads, layer.head_k_dim, layer.head_v_dim
@@ -136,6 +157,8 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
             track_end=self._track_end,
             read_offsets=read_offsets,
             num_spec_tokens=self._num_spec_tokens,
+            recurrent_pages=recurrent_pages,
+            track_rec_pages=track_rec_pages,
         )
         # Keep the batch axis: the model squeezes dim 0 after o_norm, which would
         # eat the token axis of a one-token decode.

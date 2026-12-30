@@ -745,5 +745,120 @@ class TestGDNAttentionOp(CustomTestCase):
         self.assertTrue(any("fused_qkvg=True" in str(e) for e in chain), chain)
 
 
+def _to_page_rows(state: np.ndarray) -> np.ndarray:
+    """float32 [..., d_k, d_v] -> uint8 [..., d_k, 4, d_v]; byte j of word
+    (k, v) is row element (k, j, v)."""
+    words = state.view(np.uint32)
+    return np.stack([(words >> (8 * j)) & 255 for j in range(4)], axis=-2).astype(
+        np.uint8
+    )
+
+
+def _from_page_rows(rows: np.ndarray) -> np.ndarray:
+    r = rows.astype(np.uint32)
+    words = sum(r[..., j, :] << (8 * j) for j in range(4))
+    return words.astype(np.uint32).view(np.float32)
+
+
+@unittest.skipUnless(_has_torch_tpu(), _SKIP_REASON)
+class TestKDAPagedRecurrent(CustomTestCase):
+    """KDA with its recurrent state in uint8 page rows (the unified DSA + KDA
+    pool) must match the dense state tensor: same output and final states,
+    same radix snapshot, and other page rows untouched."""
+
+    N_V, D_K, D_V, K = 4, 128, 128, 4
+    NUM_PAGES = 48
+
+    def _run(self, *, track: bool):
+        from sglang_tpu.attention_gdn_pallas import build_gdn_pallas_op
+
+        n_v, d_k, d_v, K = self.N_V, self.D_K, self.D_V, self.K
+        rng = np.random.default_rng(3)
+
+        def rn(*shape, scale=1.0):
+            return (scale * rng.standard_normal(shape)).astype(np.float32)
+
+        # Two decodes with history, one fresh prefill.
+        lengths, seq_lens = [1, 1, 64], [9, 5, 64]
+        num_tokens, num_slots = sum(lengths), 2 * len(lengths) + 1
+        conv_dim = 2 * n_v * d_k + n_v * d_v
+        inputs = (
+            rn(num_tokens, conv_dim),
+            rn(num_tokens, n_v),
+            rn(num_tokens, n_v * d_k),
+        )
+        conv0 = rn(num_slots, K - 1, 1, conv_dim)
+        rec0 = rn(num_slots, n_v, d_k, d_v, scale=0.1)
+        weights = (rn(conv_dim, 1, K), rn(conv_dim), rn(n_v), rn(n_v, d_k))
+        slots = np.arange(1, len(lengths) + 1, dtype=np.int32)
+        meta = (
+            np.array([0, 1, 2, 66], np.int32),
+            slots,
+            np.array([2, 3, 3], np.int32),
+            np.array(seq_lens, np.int32),
+        )
+        # Snapshot the first decode into slot 4; the others stay untracked.
+        track_slots = np.array([4, 0, 0], np.int32)
+        track_end = np.array([1, -1, -1], np.int32)
+        pages = rng.permutation(self.NUM_PAGES)[: num_slots * n_v]
+        slot_pages = pages.reshape(num_slots, n_v).astype(np.int32)
+        page_buf = rng.integers(0, 256, (self.NUM_PAGES, d_k, 4, d_v), np.uint8)
+        page_buf[slot_pages] = _to_page_rows(rec0)
+
+        dev = torch.device("tpu")
+
+        def tt(x):
+            return torch.from_numpy(np.ascontiguousarray(x)).to(dev)
+
+        op = build_gdn_pallas_op()
+        dims = (n_v, n_v, d_k, d_v, K, True, -5.0)
+        extra = {}
+        if track:
+            extra = dict(track_indices=tt(track_slots), track_end=tt(track_end))
+
+        conv_d, rec_d = tt(conv0), tt(rec0)
+        out_d = op(
+            *map(tt, inputs),
+            conv_d,
+            rec_d,
+            *map(tt, weights),
+            *map(tt, meta),
+            *dims,
+            **extra,
+        )
+        conv_p, buf_p = tt(conv0), tt(page_buf)
+        paged = dict(recurrent_pages=tt(slot_pages[slots]))
+        if track:
+            paged["track_rec_pages"] = tt(slot_pages[track_slots])
+        out_p = op(
+            *map(tt, inputs),
+            conv_p,
+            buf_p,
+            *map(tt, weights),
+            *map(tt, meta),
+            *dims,
+            **extra,
+            **paged,
+        )
+
+        np.testing.assert_array_equal(out_p.cpu().numpy(), out_d.cpu().numpy())
+        np.testing.assert_array_equal(conv_p.cpu().numpy(), conv_d.cpu().numpy())
+        buf = buf_p.cpu().numpy()
+        rec_d = rec_d.cpu().numpy()
+        written = list(slots) + ([4] if track else [])
+        for slot in written:
+            np.testing.assert_array_equal(
+                _from_page_rows(buf[slot_pages[slot]]), rec_d[slot]
+            )
+        untouched = np.setdiff1d(np.arange(self.NUM_PAGES), slot_pages[written])
+        np.testing.assert_array_equal(buf[untouched], page_buf[untouched])
+
+    def test_matches_dense(self):
+        self._run(track=False)
+
+    def test_matches_dense_with_snapshot(self):
+        self._run(track=True)
+
+
 if __name__ == "__main__":
     unittest.main()
