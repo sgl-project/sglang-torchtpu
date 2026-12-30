@@ -62,9 +62,7 @@ class TestMuseSparkWeights(unittest.TestCase):
     def test_a_shared_slice_bucket_can_update_just_text(self):
         self.model.load_weights([self.text, self.vision])
         replacement = torch.zeros(2, 2)
-        self.model.load_weights(
-            _IncrementalBucket([("lm_head.weight", replacement)])
-        )
+        self.model.load_weights(_IncrementalBucket([("lm_head.weight", replacement)]))
         torch.testing.assert_close(self.model.lm_head.weight, replacement)
         torch.testing.assert_close(self.model.model.vision_tower.weight, self.vision[1])
 
