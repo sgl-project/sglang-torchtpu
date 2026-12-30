@@ -33,6 +33,7 @@ assert "jax" not in sys.modules
 os.environ["JAX_PLATFORMS"] = "tpu"
 
 import unittest
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -144,6 +145,26 @@ class CsaGatherTest(parameterized.TestCase):
             indices,
             num_valid=5 * GLM53_FLASH_TOPK_ROW_WIDTH,
         )
+
+    def test_padding_spreads_over_rows(self):
+        """Padding rows are gathered but never returned, so the byte tests cannot see
+        them. If all padding is one row, every output is still right, but the lanes of
+        the last working subcore all wait on that row's HBM bank."""
+        pages = 16
+        nope_cache, rope_cache, _, _ = self._make_caches(pages)
+        n = 5 * GLM53_FLASH_TOPK_ROW_WIDTH
+        indices = self.rng.integers(0, pages * PAGE_SIZE, n).astype(np.int32)
+        with mock.patch.object(dsa_gather.pl, "kernel") as kernel:
+            kernel.return_value.return_value = (mock.Mock(), mock.Mock())
+            dsa_gather.dsa_gather.__wrapped__(
+                nope_cache, rope_cache, jnp.asarray(indices)
+            )
+        lanes = dsa_gather.pltpu.get_tpu_info().sparse_core.num_lanes
+        padding = np.asarray(kernel.return_value.call_args.args[2])[n:]
+        padding = padding.reshape(-1, lanes)
+        self.assertGreater(len(padding), 0)
+        self.assertTrue(((padding >= 0) & (padding < pages * PAGE_SIZE)).all())
+        self.assertTrue((padding.min(axis=1) < padding.max(axis=1)).all())
 
     def test_all_byte_lanes(self):
         """Every position of every page: covers all four rope byte lanes and
