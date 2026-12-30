@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import os
+import pkgutil
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -37,6 +38,29 @@ except ImportError:  # pragma: no cover
     jnp = None
 
 _FP4_ENV = "SGLANG_TPU_ONLINE_FP4_EXPERTS"
+
+
+def _hook_target_slots():
+    """``(owner, attr, owned, raw)`` per hook_specs() target: what the owner's ``__dict__`` holds now.
+
+    ``raw`` is the class-dict entry before descriptor resolution (a staticmethod
+    object for postprocess_weights); None where the method is inherited.
+    """
+    slots = []
+    for target, _hook, _hook_type in hook_specs():
+        owner_path, attr = target.rsplit(".", 1)
+        owner = pkgutil.resolve_name(owner_path)
+        slots.append((owner, attr, attr in owner.__dict__, owner.__dict__.get(attr)))
+    return slots
+
+
+def _restore_hook_target_slots(slots):
+    """Put every hook target back as ``_hook_target_slots`` saw it, unwrapping what apply_hooks set."""
+    for owner, attr, owned, raw in slots:
+        if owned:
+            setattr(owner, attr, raw)
+        elif attr in owner.__dict__:
+            delattr(owner, attr)
 
 
 def _loader_fn(param: torch.Tensor, loaded: torch.Tensor) -> None:
@@ -89,7 +113,9 @@ class TestFp4E2M1Quantizer(unittest.TestCase):
         codes, scale = quantize_fp4_e2m1_kblock(w, block_size=256)
         self.assertEqual(float(scale.sum()), 0.0)
         self.assertEqual(int((codes & 0x7).sum()), 0)  # every magnitude is zero
-        self.assertEqual(int(codes[0, 0, 1]), 0x8)  # -1e-39 * 0 keeps its sign, as a signed zero does
+        self.assertEqual(
+            int(codes[0, 0, 1]), 0x8
+        )  # -1e-39 * 0 keeps its sign, as a signed zero does
 
     def test_scale_is_per_expert_k_block_and_output_channel(self):
         weight = torch.ones(2, 3, 512)
@@ -165,24 +191,19 @@ class TestOnlineFp4MoeReload(unittest.TestCase):
         self.addCleanup(env.stop)
         saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
         saved_patched = set(HookRegistry._patched)
-        saved_attrs = [
-            (attr, attr in Fp8MoEMethod.__dict__, Fp8MoEMethod.__dict__.get(attr))
-            for attr in (
-                "process_weights_after_loading",
-                "restore_weights_before_loading",
-            )
-        ]
+        saved_substituted = set(HookRegistry._substituted)
+        # Every target hook_specs() patches, not only Fp8MoEMethod's: a wrapper
+        # left on any of them is wrapped again by the next setUp's apply_hooks.
+        saved_slots = _hook_target_slots()
 
         def _cleanup():
             HookRegistry._hooks.clear()
             HookRegistry._hooks.update(saved_hooks)
             HookRegistry._patched.clear()
             HookRegistry._patched.update(saved_patched)
-            for attr, owned, orig in saved_attrs:
-                if owned:
-                    setattr(Fp8MoEMethod, attr, orig)
-                elif attr in Fp8MoEMethod.__dict__:
-                    delattr(Fp8MoEMethod, attr)
+            HookRegistry._substituted.clear()
+            HookRegistry._substituted.update(saved_substituted)
+            _restore_hook_target_slots(saved_slots)
 
         self.addCleanup(_cleanup)
         HookRegistry.reset()
@@ -398,6 +419,38 @@ class TestOnlineFp4MoeReload(unittest.TestCase):
             validate_online_fp4_experts_args(
                 quantization=None, tpu_fp8_runtime="blockwise"
             )
+
+
+class TestOnlineFp4MoeReloadHookCleanup(unittest.TestCase):
+    """Running a reload test twice in one process leaves every hook target as it was."""
+
+    def test_cleanup_restores_the_unwrapped_original_of_every_hook_target(self):
+        before = _hook_target_slots()
+        resolved_before = [getattr(owner, attr) for owner, attr, _, _ in before]
+        for run in range(2):
+            case = TestOnlineFp4MoeReload("test_switch_off_keeps_fp8_experts")
+            result = unittest.TestResult()
+            case.run(result)
+            self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+            for (owner, attr, owned, raw), original in zip(before, resolved_before):
+                with self.subTest(run=run, target=f"{owner.__name__}.{attr}"):
+                    self.assertIs(getattr(owner, attr), original)
+                    if owned:
+                        self.assertIs(owner.__dict__[attr], raw)
+                    else:
+                        self.assertNotIn(attr, owner.__dict__)
+
+    def test_setup_hooks_every_target(self):
+        before = _hook_target_slots()
+        case = TestOnlineFp4MoeReload("test_switch_off_keeps_fp8_experts")
+        case.setUp()
+        try:
+            for owner, attr, _, raw in before:
+                with self.subTest(target=f"{owner.__name__}.{attr}"):
+                    self.assertIn(attr, owner.__dict__)
+                    self.assertIsNot(owner.__dict__[attr], raw)
+        finally:
+            case.doCleanups()
 
 
 def enter_patches(patches):

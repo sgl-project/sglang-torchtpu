@@ -789,6 +789,8 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             enable_hierarchical_cache=False,
             enable_page_major_kv_layout=False,
             enable_unified_memory=False,
+            quantization=None,
+            tpu_fp8_runtime="channelwise",
             tpu_compile_tracer="dynamo",
             json_model_override_args=None,
         )
@@ -1944,6 +1946,8 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
             max_total_tokens=None,
             enable_page_major_kv_layout=False,
             enable_unified_memory=False,
+            quantization=None,
+            tpu_fp8_runtime="channelwise",
         )
         defaults.update(overrides)
         return SimpleNamespace(**defaults)

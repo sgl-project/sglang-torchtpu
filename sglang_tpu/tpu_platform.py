@@ -1655,8 +1655,11 @@ class TpuSRTPlatform(SRTPlatform):
             max_queued_requests=cfg.max_queued_requests,
         )
         _validate_kv_checksum(cfg.disaggregation_enable_kv_checksum)
+        # The field defaults, so a partial record (a unit-test fixture) resolves
+        # like an unset flag instead of failing on the missing attribute.
         validate_online_fp4_experts_args(
-            quantization=cfg.quantization, tpu_fp8_runtime=cfg.tpu_fp8_runtime
+            quantization=getattr(cfg, "quantization", None),
+            tpu_fp8_runtime=getattr(cfg, "tpu_fp8_runtime", "channelwise"),
         )
 
         # Under Ray the slicebuilder/topology env is built per-rank after the
