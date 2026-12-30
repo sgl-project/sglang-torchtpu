@@ -53,6 +53,7 @@ def _split_pool_bytes(
     if index_dcp is None:
         index_dcp = current_platform.get_dsa_kv_pool_cls().index_dcp_size()
     return TpuSplitMLATokenToKVPool.bytes_per_token(
+        page_size=kvc.pool_page_size,
         index_head_dim=get_dsa_index_head_dim(hf_config),
         # As the pool builders: a draft computes its own top-k.
         index_key_layers=[
