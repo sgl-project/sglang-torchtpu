@@ -115,6 +115,8 @@ pub(crate) struct InternalState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) effective_max_running_requests_per_dp: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) compilation_cache_misses: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) avg_spec_accept_length: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) step_time_dict: Option<BTreeMap<u64, Vec<f64>>>,
