@@ -12,7 +12,9 @@ dense MLA. Checked on one TPU core, against the native ops of the sglang path:
   keys tied at the threshold (decode and 8-row verify; native and compact
   layouts);
 * attention: the masked dense MLA attend matches native sparse MLA over the
-  native top-k within bf16 noise (decode and 8 rows).
+  native top-k within bf16 noise (decode and 8 rows);
+* KV window: verify rows whose new tokens are patched only into their own pages
+  give the bits of the whole-block patch, and the stack kernel runs them so.
 
 Usage:
     python test/registered/tpu/unit/test_k3_megakernel_dsa_stage.py
@@ -49,6 +51,7 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
 )
 from sglang_tpu.attention.pallas.util import quantize_fp8_ue8m0
 from sglang_tpu.megakernels.k3_megakernel.config import Topology
+from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackKernel, StackSpec
 from sglang_tpu.megakernels.k3_megakernel.kernel.stages import dsa as D
 from sglang_tpu.megakernels.k3_megakernel.kernel.stages.mla import SM_SCALE, MlaStage
 
@@ -428,6 +431,78 @@ class TestDsaStageAttend(unittest.TestCase):
         for ctx in (3001, 8192):
             with self.subTest(ctx=ctx):
                 self._check(rows=8, ctx=ctx, seed=7)
+
+
+@functools.lru_cache(maxsize=None)
+def _build_attend_rows(rows, kv_window):
+    """Single-core call: dense ``attend_rows`` over a paged latent cache."""
+    h = MLA_HEADS
+    mla = MlaStage(
+        Topology(1, 8), block_pages=MLA_BLOCK_PAGES, rows=rows, kv_window=kv_window
+    )
+
+    def kernel(meta, pages, ql, qp, new, lat_hbm, out_ref, kv_buf, sems, acc):
+        if kv_window:
+            mla.clear_kv(kv_buf)
+        out_ref[...] = mla.attend_rows(
+            ql[...], qp[...], new[...], [lat_hbm], 0, pages, meta[0], kv_buf, sems, acc
+        )
+
+    call = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((h * rows, 512), jnp.float32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM)] * 2
+        + [pl.BlockSpec(memory_space=pltpu.VMEM)] * 3
+        + [pl.BlockSpec(memory_space=pltpu.HBM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[
+            pltpu.VMEM((2, MLA_BLOCK_PAGES * 64, 2, 640), jnp.bfloat16),
+            pltpu.SemaphoreType.DMA((2, MLA_BLOCK_PAGES)),
+            pltpu.VMEM((h * rows, 512), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=VMEM_LIMIT),
+    )
+    return jax.jit(call)
+
+
+class TestAttendRowsKvWindow(unittest.TestCase):
+    def test_new_tokens_on_their_own_pages(self):
+        """The 8 new tokens lie on one page, on two pages of one 512-token block, on two blocks,
+        at the end of a full block, and at the start of an empty cache; the cache is NaN from the
+        first new token on."""
+        rows, h = 8, MLA_HEADS
+        for ctx in (300, 1284, 1540, 1536, rows):
+            rng = np.random.default_rng(ctx)
+            kv0 = ctx - rows + 1
+            lat, _, _ = _latent(rng, ctx)
+            cached = lat.copy()
+            cached[kv0 - 1 :] = np.nan
+            pages = rng.permutation(N_PAGES).astype(np.int32)
+            pool = np.empty((N_PAGES, 64, 2, 640), ml_dtypes.bfloat16)
+            pool[pages] = cached.reshape(pool.shape)
+            args = (
+                jnp.array([kv0], jnp.int32),
+                jnp.asarray(pages),
+                jnp.asarray(rng.standard_normal((h * rows, 512)), jnp.bfloat16),
+                jnp.asarray(rng.standard_normal((h * rows, 128)), jnp.bfloat16),
+                jnp.asarray(lat[kv0 - 1 : ctx]),
+                jnp.asarray(pool),
+            )
+            whole, window = (
+                np.asarray(_build_attend_rows(rows, w)(*args)) for w in (False, True)
+            )
+            with self.subTest(ctx=ctx):
+                self.assertTrue(np.isfinite(whole).all())
+                np.testing.assert_array_equal(window, whole)
+
+    def test_stack_patches_pages_for_rows(self):
+        spec = StackSpec(Topology(1, 8), 4, (3,))
+        for blocks in (0, 2):  # verify, prefill
+            kernel = StackKernel(
+                spec, verify_rows=8, verify_mode="rows", prefill_blocks=blocks
+            )
+            with self.subTest(prefill_blocks=blocks):
+                self.assertTrue(kernel.mla.kv_window)
 
 
 if __name__ == "__main__":

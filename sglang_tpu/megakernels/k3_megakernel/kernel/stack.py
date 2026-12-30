@@ -537,7 +537,7 @@ class StackKernel:
         [and g_proj]) to about that many MiB of the arena instead of the default depths. ``oproj_early``
         gives the attention o_proj its own ring ("attn_out"), filled from the previous layer's MoE
         together with the input projections instead of at layer start. ``mla_kv_window``: see
-        ``MlaStage`` (masks one page instead of the whole KV block; bit-identical).
+        ``MlaStage`` (masks only the pages that hold new tokens; bit-identical).
         ``moe_up_tree``: ``MoeStage`` ``up_tree``. ``moe_single_rows`` / ``moe_down_dequant``: ``MoeStage``
         ``single_rows`` / ``down_dequant`` (verify rows; f32 reorder). ``oproj_full_gather`` (verify rows,
         pair o_proj): the row-scattered o_proj reduce gathers both halves in one host round (same bits).
@@ -611,8 +611,8 @@ class StackKernel:
         self.capture_mixture = capture_mixture
         self.R = verify_rows if self.rows_mode else 1
         if self.rows_mode:
-            # Not implemented for rows yet: the KV window / early KV / async write.
-            mla_kv_window = mla_early_kv = mla_async_write = False
+            # Not implemented for rows yet: early KV / async write.
+            mla_early_kv = mla_async_write = False
             mixture_early_scores = self.mixture_early_scores = False
             assert not layer_out, "verify rows: layer_out unsupported"
         self.spec, self.collective_id, self.stacked = (

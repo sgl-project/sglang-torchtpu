@@ -164,8 +164,9 @@ class MlaStage:
         ``early_kv`` starts the first KV block's page DMAs before the projections;
         ``async_write`` leaves the new token's cache write in flight (``wait_new`` drains it).
         ``kv_window``: the KV buffer is zeroed once per call (``clear_kv``) and only the last
-        fetched page is masked / patched with the new token, in place; the cache write then
-        DMAs the patched word row straight from the buffer (see ``attend``)."""
+        fetched page (rows > 1: the pages the new tokens are on) is masked / patched with the new
+        tokens, in place; one row's cache write then DMAs the patched word row straight from the
+        buffer (see ``attend``)."""
         self.early_kv, self.async_write, self.kv_window = (
             early_kv,
             async_write,
@@ -333,27 +334,28 @@ class MlaStage:
             w = self._words(kv_buf, slot)
             w[...] = jnp.zeros(w.shape, jnp.uint32)
 
-    def _patch_last_page(self, kv_buf, slot, b, new_row, kv_len):
-        """In block ``b``: zero the rows at or past kv_len of the last fetched page and write the
-        new token (index kv_len - 1, always on that page) into it."""
-        last = (kv_len + PAGE - 1) // PAGE - 1 - b * self.bp
+    def _patch_new_pages(self, kv_buf, slot, b, new_rows, kv0):
+        """In block ``b``: zero everything from index kv0 - 1 on in the fetched pages that hold the
+        R new tokens (kv0 - 1 .. kv0 + R - 2, the last pages fetched) and write the tokens there."""
+        rows = new_rows.shape[0]
+        first, last = (kv0 - 1) // PAGE, (kv0 + rows - 2) // PAGE
+        for i in range((rows + PAGE - 2) // PAGE + 1):  # most pages R tokens can touch
+            page = first + i - b * self.bp
 
-        @pl.when((last >= 0) & (last < self.bp))
-        def _():
-            half = PAGE // 2
-            win = self._words(kv_buf, slot).at[
-                pl.ds(pl.multiple_of(last * half, half), half)
-            ]
-            tok = pltpu.bitcast(win[...], jnp.bfloat16)  # [128, 640]
-            pos = (b * self.bp + last) * PAGE + jax.lax.broadcasted_iota(
-                jnp.int32, (PAGE, 1), 0
-            )
-            tok = jnp.where(
-                pos == kv_len - 1,
-                new_row,
-                jnp.where(pos < kv_len, tok, jnp.zeros_like(tok)),
-            )
-            win[...] = pltpu.bitcast(tok, jnp.uint32)
+            @pl.when((first + i <= last) & (page >= 0) & (page < self.bp))
+            def _(page=page):
+                half = PAGE // 2
+                win = self._words(kv_buf, slot).at[
+                    pl.ds(pl.multiple_of(page * half, half), half)
+                ]
+                tok = pltpu.bitcast(win[...], jnp.bfloat16)  # [128, 640]
+                pos = (b * self.bp + page) * PAGE + jax.lax.broadcasted_iota(
+                    jnp.int32, (PAGE, 1), 0
+                )
+                tok = jnp.where(pos < kv0 - 1, tok, jnp.zeros_like(tok))
+                for r in range(rows):
+                    tok = jnp.where(pos == kv0 - 1 + r, new_rows[r : r + 1], tok)
+                win[...] = pltpu.bitcast(tok, jnp.uint32)
 
     def start_kv(self, caches, which, pages_ref, kv_len, kv_buf, sems):
         """Starts the first KV block's page DMAs (``attend`` with ``started=True`` consumes them)."""
@@ -398,7 +400,7 @@ class MlaStage:
 
             self._wait_block(caches, which, kv_buf, sems, pages_ref, b, n_pages)
             if self.kv_window:
-                self._patch_last_page(kv_buf, b % 2, b, new_row, kv_len)
+                self._patch_new_pages(kv_buf, b % 2, b, new_row, kv_len)
                 tok = self._tokens(kv_buf, b % 2)
             else:
                 tok = self._tokens(kv_buf, b % 2)
@@ -530,11 +532,15 @@ class MlaStage:
                 )
 
             self._wait_block(caches, which, kv_buf, sems, pages_ref, b, n_pages)
-            tok = self._tokens(kv_buf, b % 2)
-            pos = b * n_tok + jax.lax.broadcasted_iota(jnp.int32, (n_tok, 1), 0)
-            tok = jnp.where(pos < kv0 - 1, tok, jnp.zeros_like(tok))
-            for r in range(rows):
-                tok = jnp.where(pos == kv0 - 1 + r, new_rows[r : r + 1], tok)
+            if self.kv_window:
+                self._patch_new_pages(kv_buf, b % 2, b, new_rows, kv0)
+                tok = self._tokens(kv_buf, b % 2)
+            else:
+                tok = self._tokens(kv_buf, b % 2)
+                pos = b * n_tok + jax.lax.broadcasted_iota(jnp.int32, (n_tok, 1), 0)
+                tok = jnp.where(pos < kv0 - 1, tok, jnp.zeros_like(tok))
+                for r in range(rows):
+                    tok = jnp.where(pos == kv0 - 1 + r, new_rows[r : r + 1], tok)
             s = jax.lax.dot_general(
                 ql, tok[:, :LATENT], _NT, preferred_element_type=jnp.float32
             )
