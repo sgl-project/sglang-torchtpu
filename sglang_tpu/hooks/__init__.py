@@ -37,6 +37,7 @@ from sglang_tpu.hooks.draft_kv_pool import (
     price_unified_hicache_draft_bytes,
 )
 from sglang_tpu.hooks.dsa_kv_pool import size_tpu_dsa_kv_pool
+from sglang_tpu.hooks.dsa_tail_query import arm_tail_query, skip_q_b
 from sglang_tpu.hooks.dsv4 import hook_specs as dsv4_hooks
 from sglang_tpu.hooks.dsv4 import (
     register_tpu_dsv4_resolution_hooks,
@@ -563,6 +564,17 @@ HOOKS: list[tuple] = [
         "sglang.srt.observability.profile_utils.build_step_span_name",
         append_batch_stats_to_step_span,
         HookType.AFTER,
+    ),
+    (
+        "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla."
+        "DeepseekMLAForwardMixin.forward_absorb_prepare",
+        arm_tail_query,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.q_b_proj_forward",
+        skip_q_b,
+        HookType.AROUND,
     ),
 ]
 
