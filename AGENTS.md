@@ -1,3 +1,23 @@
+## Repository Rules
+
+Shared coding, testing, and workflow rules live under `.claude/rules/` (also exposed via `.agents/rules/`). Read every rule whose scope matches your task before editing code or running benchmarks/evals:
+
+- **Always applicable:**
+  - [`.claude/rules/modify-component-must-read.md`](.claude/rules/modify-component-must-read.md) — must-read skills before modifying speculative decoding, `Scheduler`/`TokenizerManager`/`ModelRunner`, env vars, TPU nightly tests/dashboard, `sglang-processor`, or the scripted runtime.
+  - [`.claude/rules/cookbook-first.md`](.claude/rules/cookbook-first.md) — read `docs/cookbook/` before running, deploying, or benchmarking a model.
+  - [`.claude/rules/prefer-sgl-eval.md`](.claude/rules/prefer-sgl-eval.md) — use `sgl-eval` for model accuracy evaluations.
+- **Path-scoped rules:**
+  - [`.claude/rules/comment-style.md`](.claude/rules/comment-style.md) (`**/*.{py,cu,cuh,cpp,h,rs}`) — comment and docstring standards.
+  - [`.claude/rules/general-code-style.md`](.claude/rules/general-code-style.md) (`**/*.py`) — prefer stateless, immutable, small functions/files, init-static attributes.
+  - [`.claude/rules/no-dataclasses.md`](.claude/rules/no-dataclasses.md) (`**/*.py`) — use `msgspec.Struct`, not `@dataclass`.
+  - [`.claude/rules/no-getattr-defensive.md`](.claude/rules/no-getattr-defensive.md) (`**/*.py`) — prefer `isinstance` / direct access over defensive `getattr`/`hasattr`.
+  - [`.claude/rules/forward-batch-init-new-purity.md`](.claude/rules/forward-batch-init-new-purity.md) (`**/*.py`) — `ForwardBatch.init_new` must not mutate `ScheduleBatch`.
+  - [`.claude/rules/schedule-batch-out-of-place-mutation.md`](.claude/rules/schedule-batch-out-of-place-mutation.md) (`python/sglang/srt/**/*.py`) — mutate `ScheduleBatch` fields out of place.
+  - [`.claude/rules/kernel-benchmark.md`](.claude/rules/kernel-benchmark.md) (`**/bench_*.py`, `**/benchmark/**/*.py`, `benchmark/kernels/**`) — kernel benchmarking validity requirements.
+  - [`.claude/rules/unit-test-admission.md`](.claude/rules/unit-test-admission.md) (`test/**/*.py`, `python/sglang/multimodal_gen/test/**/*.py`) — unit test admission criteria.
+
+Skills live under `.agents/skills/` (and `python/sglang/multimodal_gen/.agents/skills/`).
+
 ## Dependency pin updates
 
 - Whenever changing `torch_tpu` or any other dependency pin, update the
