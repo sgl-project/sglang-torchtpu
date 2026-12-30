@@ -106,6 +106,7 @@ from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
+from sglang_tpu.hooks.pdi_by_live import hook_specs as pdi_by_live_hooks
 from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
 from sglang_tpu.hooks.pp_output_copy import (
@@ -591,6 +592,8 @@ HOOKS.extend(hook_specs())
 HOOKS.extend(padded_logits_sampling_hooks())
 
 HOOKS.extend(logprob_grid_hooks())
+
+HOOKS.extend(pdi_by_live_hooks())
 
 HOOKS.extend(fp8_reload_hooks())
 

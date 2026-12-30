@@ -194,6 +194,73 @@ class TpuSchedulerExtension(SchedulerExtension):
             # unprocessed forward would silently address the wrong KV slots.
             assert num_pending <= 1
 
+    def sched_pack_cut_enabled(self) -> bool:
+        """Whether steady-decode scheduler hot-path packing cuts are active."""
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host_ceiling_cut_flag
+
+        return host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK)
+
+    def should_skip_steady_decode_ingest(self, scheduler) -> bool:
+        """Rank-identical steady-decode ingest_requests() stride guard.
+
+        Skips ``K - 1`` of every ``K`` steady-decode polls ONLY when every TP
+        rank observes identical steady decode state (empty waiting queue, active
+        pure-decode batch with unchanged live request count, no request
+        finishing, not paused, no UOCR release, TP-only ``pp_size == 1`` and
+        ``not attn_dp_enabled``). Always returns False on idle, prefill/extend,
+        arrival, finish, or when stride < 2 so TP ranks stay strictly in
+        lockstep. Intentionally does NOT branch on ``health_monitor._pending``,
+        whose TTL expires using rank-local ``time.monotonic()`` (a cross-rank
+        wall-clock straddle would otherwise cause TP deadlock).
+        """
+        from sglang_tpu.envs import host_ceiling_ingest_stride
+
+        stride = host_ceiling_ingest_stride()
+        if stride < 2:
+            scheduler._steady_decode_ingest_streak = 0
+            return False
+        last = scheduler.last_batch
+        running = scheduler.running_batch
+        uocr = getattr(scheduler, "uocr_runtime", None)
+        steady = (
+            not scheduler.attn_dp_enabled
+            and get_parallel().pp_size == 1
+            and not scheduler.pause_state.paused
+            and not scheduler.pause_state.holds_inputs()
+            and not scheduler.waiting_queue
+            and last is not None
+            and not last.is_empty()
+            and last.forward_mode.is_decode()
+            and not last.is_extend_in_batch
+            and getattr(last, "mixed_verify", None) is None
+            and running is not None
+            and not running.is_empty()
+            and running.batch_size() == last.batch_size()
+            and not scheduler.should_process_last_batch_early(last)
+            and (uocr is None or not uocr.released)
+        )
+        if not steady:
+            scheduler._steady_decode_ingest_streak = 0
+            return False
+        streak = getattr(scheduler, "_steady_decode_ingest_streak", 0)
+        scheduler._steady_decode_ingest_streak = streak + 1
+        # Ingest immediately on streak 0 (first decode step after extend/idle/change),
+        # then skip on 1..stride-1 and ingest on stride, 2*stride, ...
+        return (streak % stride) != 0
+
+    def make_result_copy_event(self, batch_result, default_factory):
+        if (
+            self.sched_pack_cut_enabled()
+            and self.result_copier is not None
+            and getattr(self.result_copier, "read_on_main", None) == "sync"
+            and getattr(batch_result, "_tpu_packed_result", None) is not None
+        ):
+            from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
+
+            return NOOP_EVENT
+        return default_factory()
+
     # ------------------------------------------------------------------
     # Startup compilation
     # ------------------------------------------------------------------

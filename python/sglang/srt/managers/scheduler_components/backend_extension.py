@@ -68,6 +68,19 @@ class SchedulerExtension:
         """Check the number of launched forwards whose results are unprocessed."""
         pass
 
+    def sched_pack_cut_enabled(self) -> bool:
+        """Whether steady-decode scheduler hot-path packing cuts are enabled."""
+        return False
+
+    def should_skip_steady_decode_ingest(self, scheduler) -> bool:
+        """Whether this scheduler iteration may skip polling ingress during
+        steady decode (must stay rank-identical across TP ranks)."""
+        return False
+
+    def make_result_copy_event(self, batch_result, default_factory):
+        """Create the copy_done event for ``batch_result``."""
+        return default_factory()
+
     # ------------------------------------------------------------------
     # Startup compilation
     # ------------------------------------------------------------------
