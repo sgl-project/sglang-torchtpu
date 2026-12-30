@@ -63,6 +63,64 @@ class TestRowSelectHook(CustomTestCase):
             self.assertTrue(torch.equal(out, tensor[index]))
         self.assertEqual(log, [("gather", 16, 4)] * 3)
 
+    def test_warmup_runs_every_program_a_filter_of_a_reachable_batch_runs(self):
+        """Every pad and gather a served filter keeping 1..M-1 of M <= 6 rows
+        runs on the model inputs and the sampling parameters (their dtypes and
+        [M, 1] temperatures) is one the warm-up of 6 ran; batches of 7 are not
+        warmed."""
+
+        def programs(run):
+            log, pad, gather = set(), hook._pad_rows, torch.Tensor.index_select
+
+            def record_pad(tensor, rows):
+                log.add(("pad", tuple(tensor.shape), tensor.dtype))
+                return pad(tensor, rows)
+
+            def record_gather(source, dim, index):
+                log.add(
+                    (
+                        "gather",
+                        tuple(source.shape),
+                        tuple(index.shape),
+                        index.dtype,
+                        source.dtype,
+                    )
+                )
+                return gather(source, dim, index)
+
+            with (
+                patch.object(hook, "_pad_rows", record_pad),
+                patch.object(torch.Tensor, "index_select", record_gather),
+                patch.object(hook, "_on_device", return_value=True),
+                patch.object(
+                    hook,
+                    "get_schedule",
+                    return_value=SimpleNamespace(max_running_requests=16),
+                ),
+            ):
+                run()
+            return log
+
+        def serve(batch_rows):
+            # ScheduleBatch._filter_model_inputs and SamplingBatchInfo._filter_params.
+            fields = (
+                lambda m: torch.arange(m),  # request indices, lengths
+                lambda m: torch.arange(m, dtype=torch.int32),  # original lengths
+                lambda m: torch.ones(m, 1),  # temperatures
+                lambda m: torch.ones(m),  # top_ps, min_ps
+            )
+            for rows in range(2, batch_rows + 1):
+                for kept in range(1, rows):
+                    # filter_batch's index
+                    index = torch.arange(kept, dtype=torch.int64)
+                    for field in fields:
+                        hook.select_rows(row_select.select_rows, field(rows), index)
+
+        kinds = hook.MODEL_INPUT_ROWS + hook.SAMPLING_PARAM_ROWS
+        warmed = programs(lambda: hook.warmup_select_rows("cpu", 6, kinds))
+        self.assertLessEqual(programs(lambda: serve(6)), warmed)
+        self.assertFalse(programs(lambda: serve(7)) <= warmed)
+
     def test_concat_joins_two_limit_row_tensors_then_gathers(self):
         log = []
         for first, second in (

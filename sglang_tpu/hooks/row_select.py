@@ -16,6 +16,8 @@ Remove when: the batch keeps its rows padded to a bucket on the device.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 
 from sglang.srt.runtime_context import get_schedule
@@ -52,6 +54,40 @@ def select_rows(original, tensor: torch.Tensor, index: torch.Tensor) -> torch.Te
     if tensor.shape[0] < capacity:
         tensor = _pad_rows(tensor, capacity)
     return tensor.index_select(0, index)
+
+
+# The rows a batch filter selects on the device, as (dtype, shape past the
+# request dimension). Model inputs: int64 request indices and lengths, int32
+# original lengths.
+MODEL_INPUT_ROWS = ((torch.int32, ()), (torch.int64, ()))
+# Sampling parameters (SamplingBatchInfo): [M, 1] temperatures, top_ps and
+# min_ps, top_ks, seeds.
+SAMPLING_PARAM_ROWS = (
+    (torch.float32, (1,)),
+    (torch.float32, ()),
+    (torch.int32, ()),
+    (torch.int64, ()),
+)
+
+
+def _index_rows(tensor: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    return tensor[index]
+
+
+def warmup_select_rows(
+    device, batch_rows: int, row_kinds: Iterable[tuple[torch.dtype, tuple]]
+) -> None:
+    """Run the programs of every filter of a batch of 2..``batch_rows``
+    requests on rows of each kind: the pad of its M rows to the request limit
+    and the gather of the N < M rows it keeps (a filter keeping none or all of
+    them indexes nothing). A count first filtered while serving would
+    otherwise compile there."""
+    kinds = list(dict.fromkeys(row_kinds))
+    for rows in range(2, batch_rows + 1):
+        index = torch.zeros(rows - 1, dtype=torch.int64).to(device)
+        for dtype, trailing in kinds:
+            tensor = torch.zeros((rows, *trailing), dtype=dtype).to(device)
+            select_rows(_index_rows, tensor, index)
 
 
 def _join_padded(
