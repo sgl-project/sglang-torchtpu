@@ -314,9 +314,9 @@ def dsa_indexer_step(
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
-        flat_scores=tpu_envs.SGLANG_TPU_SCTOPK_FLAT_SCORES.get(),
-        mxu_key_scales=tpu_envs.SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES.get(),
-        tc_block_maxima=tpu_envs.SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA.get(),
+        flat_scores=True,
+        mxu_key_scales=True,
+        tc_block_maxima=True,
         **(
             dict(row_start=row_start.reshape(()), row_count=row_count)
             if row_count
@@ -331,26 +331,19 @@ def dsa_indexer_step(
 
 
 def _kv_pages_per_block() -> tuple[int, int, int]:
-    """SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES: KV pages per block of the mixed pass."""
-    mixed = tpu_envs.SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES.get()
-    if mixed <= 0:
-        return _NUM_KV_PAGES_PER_BLOCK
-    return (*_NUM_KV_PAGES_PER_BLOCK[:2], mixed)
+    """KV pages per block of the mixed pass (32 pages)."""
+    return (*_NUM_KV_PAGES_PER_BLOCK[:2], 32)
 
 
 def _queries_per_block() -> tuple[int, int, int]:
-    """SGLANG_TPU_DSA_INDEX_MIXED_QUERIES: queries per block of the mixed pass."""
-    mixed = tpu_envs.SGLANG_TPU_DSA_INDEX_MIXED_QUERIES.get()
-    if mixed <= 0:
-        return _NUM_QUERIES_PER_BLOCK
-    return (*_NUM_QUERIES_PER_BLOCK[:2], mixed)
+    """Queries per block of the mixed pass (256 queries)."""
+    return (*_NUM_QUERIES_PER_BLOCK[:2], 256)
 
 
 def _chunk_kwargs(num_tokens: int, segments: str) -> dict:
-    """SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS: score a long-row extend batch in
-    chunks, so one chunk's SparseCore top-k runs under the next chunk's scoring."""
-    chunk = tpu_envs.SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS.get()
-    if chunk <= 0 or segments != "mixed" or num_tokens <= chunk or num_tokens % chunk:
+    """Score a long-row extend batch in 256-token chunks to overlap SC top-k."""
+    chunk = 256
+    if segments != "mixed" or num_tokens <= chunk or num_tokens % chunk:
         return {}
     return dict(long_rows_chunk_tokens=chunk)
 
@@ -457,9 +450,9 @@ def dsa_indexer_step_strided(
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
-        flat_scores=tpu_envs.SGLANG_TPU_SCTOPK_FLAT_SCORES.get(),
-        mxu_key_scales=tpu_envs.SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES.get(),
-        tc_block_maxima=tpu_envs.SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA.get(),
+        flat_scores=True,
+        mxu_key_scales=True,
+        tc_block_maxima=True,
         row_lengths=row_lens,
         return_scores=return_scores,
     )

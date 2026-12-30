@@ -79,6 +79,4 @@ def scatter(
 
 
 def _word_rows() -> bool:
-    from sglang_tpu.envs import envs
-
-    return envs.SGLANG_TPU_DSA_STORE_WORD_ROWS.get()
+    return True

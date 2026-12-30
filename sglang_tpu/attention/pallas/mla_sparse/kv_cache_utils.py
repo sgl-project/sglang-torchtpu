@@ -482,7 +482,6 @@ def _scatter_rope_groups(
     query_start_loc: jax.Array,
 ) -> jax.Array:
     """Rope/TENSORCORE write through scatter_slot_groups."""
-    from sglang_tpu.envs import envs
 
     return scatter_slot_groups(
         cache,
@@ -492,7 +491,7 @@ def _scatter_rope_groups(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
         name=f"scatter_{spec.cache_type.value}_{spec.layout.value}_groups",
-        words=envs.SGLANG_TPU_DSA_STORE_WORD_ROWS.get(),
+        words=True,
     )
 
 

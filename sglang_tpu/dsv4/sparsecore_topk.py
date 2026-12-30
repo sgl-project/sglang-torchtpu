@@ -1438,9 +1438,8 @@ def _width_buckets(b: int, n: int, k: int) -> list[tuple[int, int]]:
 
 def _compact_candidates() -> bool:
     # Read at trace time; a process keeps one value.
-    from sglang_tpu.envs import envs as tpu_envs
 
-    return tpu_envs.SGLANG_TPU_SCTOPK_COMPACT.get()
+    return True
 
 
 def _short_rows_fast_path() -> bool:

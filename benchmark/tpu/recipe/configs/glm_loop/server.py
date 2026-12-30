@@ -64,11 +64,7 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL": os.environ.get(
             "GLM_LOOP_STREAMING_MOE", "1"
         ),
-        # Every decode batch streams its experts (1.8-4.2x over gmm_v2 at 16..1 tokens).
-        "SGLANG_TPU_STREAMING_MOE_MAX_TOKENS": str(MAX_RUNNING),
         "SGLANG_TPU_FP8_MOE_FP32_SCALES": "1",
-        # The requant chain peaks at several f32 chunks: free / 4 OOMed with ~6 GiB free.
-        "SGLANG_TPU_FP8_MOE_REQUANT_FREE_DIVISOR": "16",
         # Prefill attention fetches a query block's pages once (1.9x per 2048-token chunk).
         "SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL": os.environ.get(
             "GLM_LOOP_QBLOCK_PREFILL", "1"
