@@ -497,6 +497,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 "SGLANG_TPU_DCP_SHARDED_INDEX is on, but the KV pool replicates "
                 f"the index keys over {pool.index_dcp} DCP ranks."
             )
+        if getattr(pool, "index_key_layout", "record") == "packed":
+            raise RuntimeError(
+                "SGLANG_TPU_DCP_SHARDED_INDEX does not support "
+                "SGLANG_TPU_DSA_PACKED_INDEX_CACHE (packed index-key layout)."
+            )
         self._dcp_sharded_index = True
         # Rank r holds the r-th page_size run of every widened page, as the
         # latent stripe does (sparse_mla_attention_dcp).

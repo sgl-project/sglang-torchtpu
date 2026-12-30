@@ -396,6 +396,12 @@ def get_raiden_kv_caches(
         is_hybrid = isinstance(current_pool, HybridLinearKVPool)
         split_pool = current_pool.full_kv_pool if is_hybrid else current_pool
         if isinstance(split_pool, TpuSplitMLATokenToKVPool):
+            if getattr(split_pool, "index_key_layout", "record") == "packed":
+                raise RuntimeError(
+                    "Raiden P/D transfer does not support "
+                    "SGLANG_TPU_DSA_PACKED_INDEX_CACHE: packed FP8 index pages "
+                    "are not 8-row aligned to XLA (8, 128) HBM tiles."
+                )
             paged = split_pool.transfer_page_entries()
             entries = paged + split_pool.transfer_ring_entries()
             split_buffers = [buf for _, _, buf in entries]

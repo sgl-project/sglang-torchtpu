@@ -213,6 +213,16 @@ def _quantize_queries(query, head_weights, weight_scale):
     return q_fp8, head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
 
 
+def _has_sparsecore() -> bool:
+    """Return whether the current TPU target exposes a SparseCore."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        return getattr(pltpu.get_tpu_info(), "sparse_core", None) is not None
+    except ValueError:
+        return False
+
+
 def _packed_topk(
     query,
     head_weights,
@@ -243,11 +253,11 @@ def _packed_topk(
     width = table.shape[1] * cache.shape[-1]
     if width <= topk:
         ids = jnp.arange(topk, dtype=jnp.int32)
-        return jnp.where(ids < lengths[:, None], ids, -1)
+        return jnp.where(ids < jnp.minimum(lengths, width)[:, None], ids, -1)
     q_fp8, weights = _quantize_queries(query, head_weights, weight_scale)
     table = jnp.where(table == 0, -1, table)
     offsets = jnp.clip(offsets, 0, count)
-    if single_token_decode and count <= 4 and topk == 2048:
+    if single_token_decode and count <= 4 and topk == 2048 and _has_sparsecore():
         from sglang_tpu.dsv4.sparsecore_topk import sparsecore_topk
         from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
             fp8_paged_mqa_logits,
@@ -263,8 +273,9 @@ def _packed_topk(
             max_model_len=width,
             q_scale=jnp.ones_like(weights),
             query_size=1,
+            skip_tail_padding=True,
         )
-        return sparsecore_topk(scores, topk, lengths, branch_max_len=kv_lens.max())
+        return sparsecore_topk(scores, topk, lengths, branch_max_len=lengths.max())
     return select_topk_indices(
         q_fp8,
         cache,
@@ -313,9 +324,11 @@ def dsa_indexer_step(
     ``segments`` is the forward's ``PallasForwardMetadata.segments``: the
     kernel passes ``distribution`` can populate. The others are not built.
 
-    ``key_store`` picks the index-key writer: ``"xla"`` (the whole-row
-    scatter, any batch) or ``"pallas"`` (one Pallas kernel, decode-sized
-    batches; same bytes).
+    ``key_store`` picks the index-key writer and layout: ``"xla"`` (the
+    whole-row scatter, any batch), ``"pallas"`` (one Pallas kernel,
+    decode-sized batches; same record bytes), or ``"packed"`` (compact FP8
+    index pages written with ``write_packed_pages`` and scored/selected via
+    ``_packed_topk``).
 
     ``row_count`` > 0 (with ``row_start``) is the DSA indexer token split
     (attention_pallas_mla_sparse.py): the keys of every token are still

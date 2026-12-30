@@ -1539,6 +1539,20 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             self._index_head_dim,
             self._index_kpool,
         )
+        if (
+            tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.get()
+            and any(self._index_key_layers)
+            and self.index_key_layout != "packed"
+        ):
+            logger.warning(
+                "SGLANG_TPU_DSA_PACKED_INDEX_CACHE=1 fell back to 'record' "
+                "index-key layout (requires page_size in (128, 256), "
+                "index_head_dim=128, index_kpool=1; got page_size=%d, "
+                "index_head_dim=%d, index_kpool=%d).",
+                self.page_size,
+                self._index_head_dim,
+                self._index_kpool,
+            )
         logger.info(
             "Allocating split TPU MLA KV buffers: layers=%d, nope=%s, rope=%s, "
             "index keys=%s on %d layers",

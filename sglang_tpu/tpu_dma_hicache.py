@@ -87,6 +87,12 @@ def page_major_tensors(device_pool) -> list:
     if isinstance(device_pool, TpuMambaPool):
         return device_pool.get_state()
     if isinstance(device_pool, TpuSplitMLATokenToKVPool):
+        if getattr(device_pool, "index_key_layout", "record") == "packed":
+            raise RuntimeError(
+                "TPU DMA HiCache does not support "
+                "SGLANG_TPU_DSA_PACKED_INDEX_CACHE: packed FP8 index pages "
+                "are not 8-row aligned to XLA (8, 128) HBM tiles."
+            )
         layers = range(
             device_pool.start_layer, device_pool.start_layer + device_pool.layer_num
         )

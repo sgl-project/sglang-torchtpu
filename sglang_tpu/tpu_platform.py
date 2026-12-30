@@ -1054,7 +1054,6 @@ def _validate_dsa(server_args, hf_config) -> None:
     """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
     from sglang.srt.arg_groups.overrides import resolving_view
     from sglang.srt.configs.model_config import is_deepseek_dsa
-    from sglang_tpu.envs import envs as tpu_envs
 
     if hf_config is None:
         return
@@ -1079,25 +1078,56 @@ def _validate_dsa(server_args, hf_config) -> None:
             "DSA on TPU does not support index_init_tokens or index_local_tokens "
             f"yet; the checkpoint sets them to {init_tokens} and {local_tokens}."
         )
-    if (
-        tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.get()
-        and cfg.page_size in (128, 256)
+    _validate_kpool_raw_ring(cfg)
+
+
+def _validate_dsa_packed_index_cache(server_args, hf_config) -> None:
+    """Reject setups where packed FP8 DSA index pages are unsupported.
+
+    Runs after ``_apply_page_size_default`` so a defaulted or model-overridden
+    ``page_size`` is visible when deciding whether the packed layout activates.
+    """
+    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if hf_config is None or not tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.get():
+        return
+    if not is_deepseek_dsa(hf_config):
+        return
+    cfg = resolving_view(server_args)
+    if not (
+        cfg.page_size in (128, 256)
         and getattr(hf_config, "index_head_dim", None) == 128
         and getattr(hf_config, "index_kpool", 1) == 1
-        and (
-            getattr(hf_config, "index_n_heads", None) != 32
-            or tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.get()
-            or (
-                (getattr(cfg, "decode_context_parallel_size", 1) or 1) > 1
-                and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
-            )
+    ):
+        return
+    if (
+        getattr(hf_config, "index_n_heads", None) != 32
+        or tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.get()
+        or (
+            (getattr(cfg, "dcp_size", 1) or 1) > 1
+            and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
         )
     ):
         raise ValueError(
             "SGLANG_TPU_DSA_PACKED_INDEX_CACHE requires 32 index heads and "
             "the unsharded Pallas DSA indexer."
         )
-    _validate_kpool_raw_ring(cfg)
+    disagg_mode = getattr(cfg, "disaggregation_mode", "null") or "null"
+    if disagg_mode != "null":
+        raise ValueError(
+            "SGLANG_TPU_DSA_PACKED_INDEX_CACHE does not support "
+            f"--disaggregation-mode {disagg_mode!r}: packed FP8 index pages "
+            "are not 8-row aligned to XLA (8, 128) HBM tiles for Raiden P/D "
+            "page DMA."
+        )
+    if getattr(cfg, "enable_hierarchical_cache", False):
+        raise ValueError(
+            "SGLANG_TPU_DSA_PACKED_INDEX_CACHE does not support "
+            "--enable-hierarchical-cache: packed FP8 index pages are not "
+            "8-row aligned to XLA (8, 128) HBM tiles for HiCache page DMA."
+        )
 
 
 def _validate_kpool_raw_ring(cfg) -> None:
@@ -1926,7 +1956,8 @@ class TpuSRTPlatform(SRTPlatform):
                 )
 
         _apply_page_size_default(server_args)
-        # After the page-size default: the DCP chunk check reads the page size.
+        # After the page-size default: packed-index and DCP checks read page_size.
+        _validate_dsa_packed_index_cache(server_args, hf_config)
         _validate_decode_context_parallel(server_args)
         _apply_kv_cache_dtype_default(server_args)
         if cfg.attention_backend == "flywheel":
