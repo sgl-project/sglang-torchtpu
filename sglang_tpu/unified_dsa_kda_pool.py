@@ -50,9 +50,9 @@ from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.mamba_pool import TpuMambaPool
 from sglang_tpu.unified_dsa_kda_ops import (
     gather_page_rows,
-    gather_page_words,
+    gather_page_state,
     scatter_page_rows,
-    scatter_page_words,
+    scatter_page_state,
 )
 
 logger = logging.getLogger(__name__)
@@ -162,18 +162,19 @@ def build_unit_layout(
 
 # A KDA float32 word lives in a page row's (4, C) uint8 tile: byte j of word
 # (a, c) is row element (a, j, c), the order Mosaic packs a uint8 tile into
-# int32. The copy kernels read and write rows as int32 words, so no byte
-# shuffling runs in XLA (a size-4 minor axis there pads into a relayout).
+# 32-bit words. The copy kernels read and write rows as float32 words, so no
+# byte shuffling or bitcast runs in XLA (a size-4 minor axis there pads into
+# a relayout, and a bitcast between int32 and float32 copies).
 
 
 def _page_words(words: torch.Tensor, row_shape) -> torch.Tensor:
-    """float32 [n, w] -> int32 [n, A, C] words of page rows shaped
+    """float32 [n, w] -> float32 [n, A, C] words of page rows shaped
     ``row_shape`` ([A, 4, C]), zero-padded."""
     word_shape = (row_shape[0], row_shape[-1])
     capacity = math.prod(word_shape)
     if words.shape[-1] != capacity:
         words = torch.nn.functional.pad(words, (0, capacity - words.shape[-1]))
-    return words.reshape(words.shape[0], *word_shape).contiguous().view(torch.int32)
+    return words.reshape(words.shape[0], *word_shape).contiguous()
 
 
 def _take_words(words: torch.Tensor, count: int) -> torch.Tensor:
@@ -398,9 +399,8 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
             nope, index = self._buffers(buf)
             k = len(cols)
             pages = units[:, cols[0] : cols[0] + k].reshape(-1)
-            rec = gather_page_words(nope, pages).view(torch.float32)
+            rec, conv = gather_page_state(nope, index, pages)
             rec = _take_words(rec, d_k * d_v).reshape(b, k, d_k, d_v)
-            conv = gather_page_words(index, pages).view(torch.float32)
             conv = _take_words(conv, chunk_words).reshape(b, k, chunk_words)
             if tuple(heads) == tuple(range(n_v)):
                 whole = (conv, rec)
@@ -441,10 +441,13 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
             else:
                 rec_h = torch.cat([rec[:, h : h + 1] for h in heads], dim=1)
                 conv_h = torch.cat([conv[:, h : h + 1] for h in heads], dim=1)
-            words = _page_words(rec_h.reshape(b * k, -1), nope.shape[1:])
-            scatter_page_words(nope, pages, words)
-            words = _page_words(conv_h.reshape(b * k, -1), index.shape[1:])
-            scatter_page_words(index, pages, words)
+            scatter_page_state(
+                nope,
+                index,
+                pages,
+                _page_words(rec_h.reshape(b * k, -1), nope.shape[1:]),
+                _page_words(conv_h.reshape(b * k, -1), index.shape[1:]),
+            )
 
     # -- slot copies (radix copy-on-write) --
 
