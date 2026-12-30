@@ -1052,6 +1052,101 @@ class TestBlockUnion(CustomTestCase):
                     self.assertLess(err, UNION_FP8_OPS_REL_L2)
                     self.assertGreater(err, 0.0)
 
+    def test_split_slot_nan_pads(self):
+        """Pad slots of split pieces point at arbitrary cache rows: NaN there must not reach the output."""
+        from sglang_tpu.attention.pallas.mla_sparse import block_union as union
+        from sglang_tpu.attention.pallas.mla_sparse.kernel import prepare_q_inputs
+        from sglang_tpu.envs import envs
+
+        rng = np.random.default_rng(0)
+        tokens, heads, pps, num_pages = 64, 16, 128, 132
+        half, live = union.BLOCK // 2, 3 * union.BLOCK
+        rows = np.full((tokens, TOPK), -1, np.int32)
+        # Shared partial tail (live%4==1), single partial piece (live%4==2),
+        # split pairs (shared %4==0, halves %4==3), and an empty block (0).
+        for b, (fh, sh, m) in enumerate(
+            (
+                ((0, 5700), (0, 5700), TOPK),
+                ((0, 902), (0, 902), 902),
+                ((0, 3200), (2000, 5200), TOPK),
+            )
+        ):
+            for r in range(union.BLOCK):
+                lo, hi = fh if r < half else sh
+                rows[b * union.BLOCK + r, :m] = lo + rng.permutation(hi - lo)[:m]
+        pages = np.zeros((NUM_SEQS, pps), np.int32)
+        pages[0] = 1 + rng.permutation(num_pages - 1)[:pps]
+        cu = np.array([0, tokens, tokens, tokens, tokens], np.int32)
+        dist = np.array([0, 0, 1], np.int32)
+        nope = rng.normal(size=(num_pages, PAGE, 512)).astype(ml_dtypes.float8_e4m3fn)
+        rope = np.zeros((num_pages, PAGE, 128), ml_dtypes.float8_e4m3fn)
+        rope[..., :64] = rng.normal(size=(num_pages, PAGE, 64))
+        q = rng.normal(size=(tokens, heads, 576)).astype(ml_dtypes.bfloat16)
+        ref_case = dict(
+            q=q, nope=nope, rope=rope, page_indices=pages.reshape(-1),
+            cu_q_lens=cu, rows=rows, real=live,
+        )  # fmt: skip
+        ref_out, ref_lse = reference(ref_case), reference_lse(ref_case)
+        used = np.zeros((num_pages, PAGE), bool)
+        pos_live = rows[rows >= 0]
+        used[pages[0, pos_live // PAGE], pos_live % PAGE] = True
+        caches = {}
+        for fill in (0x00, 0xFF):
+            n_u8 = np.full((num_pages, PAGE, 512), fill, np.uint8)
+            r_u8 = np.full((num_pages, PAGE, 128), fill, np.uint8)
+            n_u8[used], r_u8[used] = (
+                nope.view(np.uint8)[used],
+                rope.view(np.uint8)[used],
+            )
+            caches[fill] = (
+                jnp.asarray(n_u8.reshape(num_pages, PAGE, 4, 128)),
+                jnp.asarray(r_u8.reshape(num_pages, PAGE // 4, 4, 128)),
+            )
+        q_pad = prepare_q_inputs(jnp.asarray(q))
+        q_hm = jnp.swapaxes(q_pad, 0, 1)
+        plan_args = tuple(map(jnp.asarray, (rows, pages.reshape(-1), cu, dist)))
+        # The served combination, and one with every option off.
+        for per, hm, kt in ((4, True, True), (2, False, False)):
+            with (
+                envs.SGLANG_TPU_DSA_BLOCK_UNION_QUAD_PIECES.override(per == 4),
+                envs.SGLANG_TPU_DSA_BLOCK_UNION_MERGED_FETCH.override(True),
+            ):
+                ok, *plan = jax.jit(
+                    lambda *a: union.union_plan(
+                        *a, page_size=PAGE, mean_pieces=7, mem_strided=True,
+                        split_slot=True,
+                    )
+                )(*plan_args)  # fmt: skip
+                self.assertTrue(bool(ok))
+                self.assertGreater(int(plan[-1].sum()), 0)
+                with envs.SGLANG_TPU_DSA_BLOCK_UNION_KEY_TRANSPOSE.override(kt):
+                    run = jax.jit(
+                        lambda q_, cn, cr, *pl_: union.union_attention(
+                            q_, cn, cr, pl_, sm_scale=OPT_SM_SCALE,
+                            k_scale=OPT_K_SCALE, return_lse=True,
+                            paired=True, row_halves=True, fp8=3,
+                            live_grid=True, lse_dense=True, head_major=hm,
+                        )
+                    )  # fmt: skip
+                    q_in = q_hm if hm else q_pad
+                    o0, l0 = run(q_in, *caches[0x00], *plan)
+                    of, lf = run(q_in, *caches[0xFF], *plan)
+                o0, of = _f32(o0), _f32(of)
+                if hm:
+                    o0, of = o0.transpose(1, 0, 2), of.transpose(1, 0, 2)
+                l0, lf = np.asarray(l0), np.asarray(lf)
+                with self.subTest(per=per, head_major=hm, key_transpose=kt):
+                    self.assertTrue(np.isfinite(o0).all())
+                    self.assertTrue(np.isfinite(l0[:live]).all())
+                    np.testing.assert_array_equal(of, o0)
+                    np.testing.assert_array_equal(lf, l0)
+                    self.assertLess(rel_l2(o0[:live], ref_out), UNION_FP8_REL_L2)
+                    self.assertLess(
+                        float(np.abs(l0[:live] - ref_lse).max()),
+                        UNION_FP8_LSE_ABS,
+                    )
+                    self.assertFalse(np.any(o0[live:] != 0.0))
+
 
 # Block-union FP8 scoring against float64 on Gaussian caches (64 heads, as the
 # per-query FP8 bounds above). Measured on tpu7x, mode 1 / mode 2 / mode 3: rel L2
