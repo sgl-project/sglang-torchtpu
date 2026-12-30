@@ -67,6 +67,15 @@ _FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
 # the dense kernel's ring holds slots + 1 (the expert in gate/up and the one in
 # down), the gathered-row kernel's slots.
 _SLOTS = 4
+# Deeper ring for high-batch gathered-row decode / MTP verify calls
+# (T >= _HIGH_BATCH_MIN_TOKENS): keeping 7 experts' copies in flight instead of
+# 3 hides more HBM DMA latency when many distinct experts are hit.
+_HIGH_BATCH_SLOTS = 8
+_HIGH_BATCH_MIN_TOKENS = 16
+# From this many tokens in the gathered-row kernel, run the hit experts in one
+# expert-id-ordered loop instead of one loop per tile size so larger-tile
+# experts interleave among copy-bound 8-row experts.
+_INTERLEAVE_MIN_TOKENS = 64
 # DMAs per expert's w1 / w2 (split along their leading weight dim).
 _W1_CHUNKS = 2
 _W2_CHUNKS = 1
@@ -91,6 +100,11 @@ _DENSE_UNIFORM_SLACK = 1.05
 #   more: ceil(rows / 32) tiles of 32 rows.
 # A tile's unused rows repeat its last real row and are not added to the output.
 _TILE_ROWS = (8, 16, 32)
+# _route switches between 1D bit-packed sort and [p, p] pairwise compare for
+# ordering the p = T * k pairs: pairwise compare is faster below 192 pairs on
+# tpu7x, while 1D unstable lax.sort avoids O(p^2) one-hot scatter from p >= 192.
+_ROUTE_SORT_MAX_SMALL_PAIRS = 0
+_ROUTE_SORT_MIN_LARGE_PAIRS = 192
 
 
 def _dense_vmem_need(
@@ -200,6 +214,13 @@ def _vmem_limit(need: int, info: pltpu.TpuInfo) -> int:
     return min(int(need * VMEM_HEADROOM), info.vmem_capacity_bytes)
 
 
+def _narrow_tile_rows(tile_rows: tuple[int, ...], tokens: int) -> tuple[int, ...]:
+    """Drop row-tile sizes strictly larger than the smallest one covering `tokens`."""
+    kept = tuple(r for r in tile_rows if r < tokens)
+    cap = next((r for r in tile_rows if r >= tokens), None)
+    return kept + (cap,) if cap is not None else tile_rows
+
+
 def fit_moe_ring(
     tokens: int,
     hidden: int,
@@ -219,7 +240,8 @@ def fit_moe_ring(
         return False
     # The gathered-row kernel is the fallback for every shape and the smaller
     # plan: where it does not fit, neither does the dense kernel.
-    return _fits(_rows_vmem_need(tokens, hidden, n, slots, tile_rows, info), info)
+    eff_tile_rows = _narrow_tile_rows(tuple(tile_rows), tokens)
+    return _fits(_rows_vmem_need(tokens, hidden, n, slots, eff_tile_rows, info), info)
 
 
 def _route(
@@ -227,6 +249,7 @@ def _route(
     topk_weights: jax.Array,
     num_experts: int,
     tile_rows: tuple[int, ...] = _TILE_ROWS,
+    interleave: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Groups the (token, expert) pairs by expert and lists the hit experts by
     tile size, in XLA, before the kernel.
@@ -241,6 +264,8 @@ def _route(
       topk_weights: [T, k]. Routing weight of each pair.
       num_experts: E.
       tile_rows: row-tile sizes, see _TILE_ROWS.
+      interleave: list the hit experts by id only, not by tile size first
+        (see _INTERLEAVE_MIN_TOKENS). `ends` is computed the same either way.
 
     Returns:
       counts: int32 [E]. Number of pairs of each expert.
@@ -259,36 +284,66 @@ def _route(
     ids = topk_ids.reshape(p).astype(jnp.int32)
     valid = (ids >= 0) & (ids < num_experts)
     key = jnp.where(valid, ids, num_experts)
+    expert = jnp.arange(num_experts, dtype=jnp.int32)
     counts = jnp.sum(
-        (key[:, None] == jnp.arange(num_experts, dtype=jnp.int32)[None, :]).astype(
-            jnp.int32
-        ),
+        (key[:, None] == expert[None, :]).astype(jnp.int32),
         axis=0,
     )
-    offsets = jnp.cumsum(counts) - counts
-    # Each slot's row in (expert, slot) order from pairwise compares, then a
-    # one-hot select per row: no sort or gather over the <= 2048 slots.
+    # Scan-free exclusive prefix sum keeping E on the 128-lane minor axis.
+    offsets = jnp.sum(
+        (key[:, None] < expert[None, :]).astype(jnp.int32),
+        axis=0,
+    )
     slot = jnp.arange(p, dtype=jnp.int32)
-    before = (key[None, :] < key[:, None]) | (
-        (key[None, :] == key[:, None]) & (slot[None, :] < slot[:, None])
-    )
-    row = jnp.sum(before, axis=1, dtype=jnp.int32)
-    hit = row[None, :] == slot[:, None]
-    tok = jnp.sum(jnp.where(hit, (slot // k)[None, :], 0), axis=1, dtype=jnp.int32)
     weights = topk_weights.reshape(p).astype(jnp.float32)
-    wt = jnp.sum(jnp.where(hit, weights[None, :], 0.0), axis=1)
+    if p <= _ROUTE_SORT_MAX_SMALL_PAIRS or p >= _ROUTE_SORT_MIN_LARGE_PAIRS:
+        slot_bits = max(1, (max(p, 1) - 1).bit_length())
+        if num_experts.bit_length() + slot_bits < 31:
+            packed_key = jnp.left_shift(key, jnp.int32(slot_bits)) | slot
+            packed_sorted, wt = jax.lax.sort(
+                (packed_key, weights),
+                dimension=0,
+                is_stable=False,
+                num_keys=1,
+            )
+            sorted_slot = jnp.bitwise_and(
+                packed_sorted, jnp.int32((1 << slot_bits) - 1)
+            )
+        else:
+            _, sorted_slot, wt = jax.lax.sort(
+                (key, slot, weights),
+                dimension=0,
+                is_stable=False,
+                num_keys=2,
+            )
+        if k > 0 and (k & (k - 1)) == 0:
+            tok = jnp.right_shift(sorted_slot, jnp.int32(k.bit_length() - 1))
+        else:
+            tok = (sorted_slot // k).astype(jnp.int32)
+    else:
+        before = (key[None, :] < key[:, None]) | (
+            (key[None, :] == key[:, None]) & (slot[None, :] < slot[:, None])
+        )
+        row = jnp.sum(before, axis=1, dtype=jnp.int32)
+        hit = row[None, :] == slot[:, None]
+        tok = jnp.sum(jnp.where(hit, (slot // k)[None, :], 0), axis=1, dtype=jnp.int32)
+        wt = jnp.sum(jnp.where(hit, weights[None, :], 0.0), axis=1)
     # Tile-size class of each expert: 0 = not hit, c = uses tile_rows[c - 1]
-    # (counts above the largest size stay in the last class).
+    # (counts above the largest size stay in the last class). Keep E on the
+    # minor axis ([C, E]) to avoid [E, C] 128-lane padding.
     lows = jnp.asarray((0,) + tuple(tile_rows[:-1]), jnp.int32)
-    size_class = jnp.sum(counts[:, None] > lows[None, :], axis=1, dtype=jnp.int32)
+    size_class = jnp.sum(counts[None, :] > lows[:, None], axis=0, dtype=jnp.int32)
     classes = jnp.arange(1, len(tile_rows) + 1, dtype=jnp.int32)
-    ends = jnp.cumsum(
-        jnp.sum(size_class[:, None] == classes[None, :], axis=0, dtype=jnp.int32)
+    hit_expert = size_class > 0
+    ends = jnp.sum(
+        hit_expert[None, :] & (size_class[None, :] <= classes[:, None]),
+        axis=1,
+        dtype=jnp.int32,
     )
-    # The hit experts in (class, id) order, by the same compare-and-select as
-    # the pairs above; experts that were not hit sort last.
-    expert = jnp.arange(num_experts, dtype=jnp.int32)
-    order = jnp.where(size_class > 0, size_class, len(tile_rows) + 1) * num_experts
+    if interleave:
+        order = jnp.where(hit_expert, 1, 2) * num_experts
+    else:
+        order = jnp.where(hit_expert, size_class, len(tile_rows) + 1) * num_experts
     order = order + expert
     place = jnp.sum(order[None, :] < order[:, None], axis=1, dtype=jnp.int32)
     active = jnp.sum(
@@ -304,6 +359,26 @@ def _route(
         active,
         ends.astype(jnp.int32),
     )
+
+
+def _pack_route_meta(
+    counts: jax.Array,
+    offsets: jax.Array,
+    tok: jax.Array,
+    wt: jax.Array,
+    active: jax.Array,
+    ends: jax.Array,
+) -> tuple[jax.Array, tuple[int, int, int, int, int, int]]:
+    """Pack the 6 routing arrays into one contiguous 1D int32 SMEM operand so
+    XLA issues one VMEM->SMEM copy instead of six serialized copies."""
+    wt_i32 = jax.lax.bitcast_convert_type(wt.astype(jnp.float32), jnp.int32)
+    parts = (tok, wt_i32, counts, offsets, active, ends)
+    offs = []
+    pos = 0
+    for arr in parts:
+        offs.append(pos)
+        pos += arr.size
+    return jnp.concatenate(parts, axis=0), tuple(offs)
 
 
 def _gate_up(
@@ -614,12 +689,7 @@ def _dense_kernel(
 
 
 def _rows_kernel(
-    counts_ref: jax.Array,  # SMEM int32 [E]. Rows routed to each expert.
-    offsets_ref: jax.Array,  # SMEM int32 [E]. Each expert's first pair in the list.
-    tok_ref: jax.Array,  # SMEM int32 [T * k]. Token of each pair, grouped by expert.
-    active_ref: jax.Array,  # SMEM int32 [E]. Ids of the hit experts, by tile size.
-    ends_ref: jax.Array,  # SMEM int32 [len(tile_rows)]. Where each size ends in it.
-    wt_ref: jax.Array,  # SMEM f32 [T * k]. Routing weight of each pair.
+    meta_ref: jax.Array,  # SMEM int32 [2 * T * k + 3 * E + len(exec_tiles)]. Packed routing metadata.
     x_ref: jax.Array,  # VMEM bf16 [T, H]. Input rows.
     w1_hbm: jax.Array,  # HBM fp8 [E, H, 2n]. Gate/up weights.
     s1_hbm: jax.Array,  # HBM f32 [E, 1, 1, 2n]. Their per-column scales.
@@ -641,11 +711,13 @@ def _rows_kernel(
     slots: int,  # Weight ring depth.
     w1_chunks: int,  # DMAs per expert's w1.
     w2_chunks: int,  # DMAs per expert's w2.
-    tile_rows: tuple[int, ...],  # Row-tile sizes, see _TILE_ROWS.
+    exec_tiles: tuple[tuple[int, bool], ...],  # (tile_rows, multi) per class.
+    meta_offsets: tuple[int, int, int, int, int, int],  # (tok, wt, counts, offsets, active, ends).
+    interleave: bool = False,  # One id-ordered loop, tile size picked per expert.
 ):
     """Gathered-row kernel body (when the dense one does not run). In the
     shapes: T tokens, k experts per token, E experts, H model width, n expert
-    width, nq = H / 512 quantization blocks, R = max(tile_rows)."""
+    width, nq = H / 512 quantization blocks, R = max(tm for tm, _ in exec_tiles)."""
     t, h = x_ref.shape
     num_experts, _, two_n = w1_hbm.shape
     n = two_n // 2
@@ -653,12 +725,14 @@ def _rows_kernel(
     lanes = xs_ref.shape[-1]
     h1 = h // w1_chunks
     n2 = n // w2_chunks
+    tok_off, wt_off, counts_off, offsets_off, active_off, ends_off = meta_offsets
+    assert tok_off == 0
 
     def weight_copies(i: int | jax.Array, slot: int | jax.Array) -> list:
         """The DMAs that copy the i-th hit expert's weights and scales from HBM
         into ring slot `slot`: w1 in w1_chunks pieces, its scale, w2 in
         w2_chunks pieces, its scale. Each has its own semaphore."""
-        e = active_ref[i]
+        e = meta_ref[active_off + i]
         out = []
         for c in range(w1_chunks):
             out.append(
@@ -690,9 +764,9 @@ def _rows_kernel(
         )
         return out
 
-    # active_ref lists the hit experts one tile size after another; ends[k] is
-    # where size k's experts end, and the last one is the number of hit experts.
-    ends = [ends_ref[k] for k in range(len(tile_rows))]
+    # active lists the hit experts one tile class after another; ends[k] is
+    # where class k's experts end, and the last one is the number of hit experts.
+    ends = [meta_ref[ends_off + k] for k in range(len(exec_tiles))]
     n_u = ends[-1]
 
     # The first slots - 1 hit experts' copies start before the loop.
@@ -725,7 +799,7 @@ def _rows_kernel(
         expert's pairs are left from `base`; rows past it repeat the last pair
         and are not added."""
         for j in range(tm):
-            tj = tok_ref[base + jnp.minimum(j, rem - 1)]
+            tj = meta_ref[base + jnp.minimum(j, rem - 1)]
             xg_ref[pl.ds(j, 1), :] = xq_ref[pl.ds(tj, 1), :]
             for b in range(nq):
                 xsg_ref[b, pl.ds(j, 1), :] = xs_ref[b, pl.ds(tj, 1), :]
@@ -741,45 +815,71 @@ def _rows_kernel(
 
             @pl.when(j < rem)
             def _(j=j):
-                p = base + j
-                tj = tok_ref[p]
-                acc_ref[pl.ds(tj, 1), :] += y[j : j + 1, :] * wt_ref[p]
+                tj = meta_ref[base + j]
+                wt = jax.lax.bitcast_convert_type(
+                    meta_ref[base + (wt_off + j)], jnp.float32
+                )
+                acc_ref[pl.ds(tj, 1), :] += y[j : j + 1, :] * wt
+
+    def run_expert(
+        slot: jax.Array, off: jax.Array, cnt: jax.Array, tm: int, multi: bool
+    ) -> None:
+        if multi:
+
+            def more(r, c2):
+                run_expert_tile(slot, off + r * tm, cnt - r * tm, tm)
+                return c2
+
+            jax.lax.fori_loop(0, pl.cdiv(cnt, tm), more, 0)
+        else:
+            run_expert_tile(slot, off, cnt, tm)
+
+    def ring_step(i: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        slot = i % slots
+
+        @pl.when(i + slots - 1 < n_u)
+        def _():
+            nxt = i + slots - 1
+            for cp in weight_copies(nxt, nxt % slots):
+                cp.start()
+
+        for cp in weight_copies(i, slot):
+            cp.wait()
+        e = meta_ref[active_off + i]
+        return slot, meta_ref[offsets_off + e], meta_ref[counts_off + e]
 
     def ring_loop(lo: jax.Array, hi: jax.Array, tm: int, multi: bool) -> None:
-        """Runs hit experts lo..hi-1, all of one tile size tm. Per expert: start
-        the copies of the expert slots - 1 ahead, wait for this expert's copies,
-        then run its row tiles (several when `multi`, else exactly one)."""
+        """Runs hit experts lo..hi-1, all of one tile size tm."""
 
         def body(i, carry):
-            slot = i % slots
-
-            @pl.when(i + slots - 1 < n_u)
-            def _():
-                nxt = i + slots - 1
-                for cp in weight_copies(nxt, nxt % slots):
-                    cp.start()
-
-            for cp in weight_copies(i, slot):
-                cp.wait()
-            e = active_ref[i]
-            off, cnt = offsets_ref[e], counts_ref[e]
-            if multi:
-
-                def more(r, c2):
-                    run_expert_tile(slot, off + r * tm, cnt - r * tm, tm)
-                    return c2
-
-                jax.lax.fori_loop(0, pl.cdiv(cnt, tm), more, 0)
-            else:
-                run_expert_tile(slot, off, cnt, tm)
+            slot, off, cnt = ring_step(i)
+            run_expert(slot, off, cnt, tm, multi)
             return carry
 
         jax.lax.fori_loop(lo, hi, body, 0)
 
-    lo = jnp.int32(0)
-    for k, tm in enumerate(tile_rows):
-        ring_loop(lo, ends[k], tm, multi=k == len(tile_rows) - 1)
-        lo = ends[k]
+    if interleave:
+        lows = (0,) + tuple(tm for tm, _ in exec_tiles[:-1])
+
+        def body(i, carry):
+            slot, off, cnt = ring_step(i)
+            for k, (tm, multi) in enumerate(exec_tiles):
+                in_class = cnt > lows[k]
+                if k < len(exec_tiles) - 1:
+                    in_class = jnp.logical_and(in_class, cnt <= tm)
+
+                @pl.when(in_class)
+                def _(tm=tm, multi=multi):
+                    run_expert(slot, off, cnt, tm, multi)
+
+            return carry
+
+        jax.lax.fori_loop(0, n_u, body, 0)
+    else:
+        lo = jnp.int32(0)
+        for k, (tm, multi) in enumerate(exec_tiles):
+            ring_loop(lo, ends[k], tm, multi=multi)
+            lo = ends[k]
     o_ref[...] = acc_ref[...].astype(o_ref.dtype)
 
 
@@ -798,6 +898,7 @@ def moe_ring(
     w2_chunks: int = _W2_CHUNKS,
     tile_rows: tuple[int, ...] = _TILE_ROWS,
     global_num_experts: int | None = None,
+    interleave: bool | None = None,
 ) -> jax.Array:
     """The routed-expert output of one MoE call: sum over each token's k experts
     of weight * expert(x).
@@ -818,6 +919,8 @@ def moe_ring(
         _TILE_ROWS).
       global_num_experts: experts across all EP ranks, for the choice between
         the two kernels (_dense). None means all of them are local.
+      interleave: run gathered-row hit experts in one id-ordered loop; None
+        means T >= _INTERLEAVE_MIN_TOKENS.
 
     Returns:
       [T, H], x's dtype.
@@ -828,6 +931,7 @@ def moe_ring(
     k = topk_ids.shape[1]
     assert slots >= 2 and hidden % w1_chunks == 0 and n % w2_chunks == 0
     assert list(tile_rows) == sorted(set(tile_rows)) and min(tile_rows) >= 1
+    tile_rows = _narrow_tile_rows(tuple(tile_rows), tokens)
     info = pltpu.get_tpu_info()
     s1 = w1_scale.astype(jnp.float32)
     s2 = w2_scale.astype(jnp.float32)
@@ -844,10 +948,26 @@ def moe_ring(
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     if not dense:
+        if len(tile_rows) == 1 and tokens <= tile_rows[0]:
+            if tokens * k <= tile_rows[0]:
+                route_tile_rows = tile_rows
+                exec_tiles = ((tile_rows[0], False),)
+            else:
+                route_tile_rows = (tile_rows[0], tile_rows[0])
+                exec_tiles = ((tile_rows[0], False), (tile_rows[0], True))
+        else:
+            route_tile_rows = tile_rows
+            exec_tiles = tuple(
+                (tm, i == len(tile_rows) - 1) for i, tm in enumerate(tile_rows)
+            )
+        if interleave is None:
+            interleave = tokens >= _INTERLEAVE_MIN_TOKENS
+        interleave = bool(interleave) and len(exec_tiles) > 1
         counts, offsets, tok, wt, active, ends = _route(
-            topk_ids, topk_weights, num_experts, tuple(tile_rows)
+            topk_ids, topk_weights, num_experts, route_tile_rows, interleave=interleave
         )
-        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+        meta, meta_offsets = _pack_route_meta(counts, offsets, tok, wt, active, ends)
+        max_tile = max(tile_rows)
         return pl.pallas_call(
             functools.partial(
                 _rows_kernel,
@@ -855,12 +975,14 @@ def moe_ring(
                 slots=slots,
                 w1_chunks=w1_chunks,
                 w2_chunks=w2_chunks,
-                tile_rows=tuple(tile_rows),
+                exec_tiles=exec_tiles,
+                meta_offsets=meta_offsets,
+                interleave=interleave,
             ),
             out_shape=jax.ShapeDtypeStruct((tokens, hidden), x.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=5,
-                in_specs=[smem, vmem, hbm, hbm, hbm, hbm],
+                num_scalar_prefetch=1,
+                in_specs=[vmem, hbm, hbm, hbm, hbm],
                 out_specs=vmem,
                 scratch_shapes=[
                     pltpu.VMEM((slots, hidden, two_n), jnp.float8_e4m3fn),
@@ -871,13 +993,16 @@ def moe_ring(
                     pltpu.VMEM((tokens, hidden), jnp.float32),
                     pltpu.VMEM((nq, tokens, lanes), jnp.float32),
                     pltpu.VMEM((tokens, hidden), jnp.float32),
-                    pltpu.VMEM((max(tile_rows), hidden), jnp.float32),
-                    pltpu.VMEM((nq, max(tile_rows), lanes), jnp.float32),
+                    pltpu.VMEM((max_tile, hidden), jnp.float32),
+                    pltpu.VMEM((nq, max_tile, lanes), jnp.float32),
                 ],
             ),
             compiler_params=pltpu.CompilerParams(vmem_limit_bytes=limit),
-            name=f"moe_ring_{tokens}x{k}_{num_experts}x{hidden}x{two_n}_s{slots}",
-        )(counts, offsets, tok, active, ends, wt, x, w1, s1, w2, s2)
+            name=(
+                f"moe_ring_{tokens}x{k}_{num_experts}x{hidden}x{two_n}_s{slots}"
+                + ("_il" if interleave else "")
+            ),
+        )(meta, x, w1, s1, w2, s2)
     ids = topk_ids.astype(jnp.int32)
     return pl.pallas_call(
         functools.partial(
@@ -1335,6 +1460,14 @@ def maybe_moe_ring(
         )
     ):
         return None
+    slots = _ring_slots(
+        tokens,
+        hidden,
+        two_n,
+        topk=topk_ids.shape[1],
+        num_experts=num_experts,
+        global_num_experts=total_experts,
+    )
     return moe_ring(
         hidden_states,
         topk_ids.astype(jnp.int32) - expert_group_offset,
@@ -1344,5 +1477,42 @@ def maybe_moe_ring(
         w2,
         w2_scale,
         clamp_limit,
+        slots=slots,
         global_num_experts=total_experts,
     )
+
+
+def _ring_slots(
+    tokens: int,
+    hidden: int,
+    two_n: int,
+    *,
+    topk: int | None = None,
+    num_experts: int | None = None,
+    global_num_experts: int | None = None,
+) -> int:
+    """Ring depth for a call: _HIGH_BATCH_SLOTS for T >= _HIGH_BATCH_MIN_TOKENS
+    when that deeper ring fits VMEM without forcing the dense kernel off, else _SLOTS."""
+    if (
+        _HIGH_BATCH_SLOTS > _SLOTS
+        and tokens >= _HIGH_BATCH_MIN_TOKENS
+        and fit_moe_ring(tokens, hidden, two_n, slots=_HIGH_BATCH_SLOTS)
+    ):
+        if topk is not None and num_experts is not None:
+            info = pltpu.get_tpu_info()
+            n = two_n // 2
+            if _dense(
+                tokens, topk, num_experts, hidden, n, _SLOTS, info, global_num_experts
+            ) and not _dense(
+                tokens,
+                topk,
+                num_experts,
+                hidden,
+                n,
+                _HIGH_BATCH_SLOTS,
+                info,
+                global_num_experts,
+            ):
+                return _SLOTS
+        return _HIGH_BATCH_SLOTS
+    return _SLOTS

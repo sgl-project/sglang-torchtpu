@@ -103,6 +103,7 @@ from sglang_tpu.hooks.moe_topk import (
     register_router_topk,
 )
 from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
+from sglang_tpu.hooks.router_topk import bind_glm5_next_router_weights
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
@@ -458,6 +459,11 @@ HOOKS: list[tuple] = [
         "sglang.srt.layers.moe.topk.biased_grouped_topk_impl",
         biased_grouped_topk,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration.load_weights",
+        bind_glm5_next_router_weights,
+        HookType.AFTER,
     ),
     (
         "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._tpu_mha_pool_class",

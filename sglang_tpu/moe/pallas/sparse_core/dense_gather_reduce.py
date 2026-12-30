@@ -9,6 +9,7 @@ based on provided indices, sums them up, and scatters the results.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -18,39 +19,110 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 
-def is_compatible(
+_ROW_CHUNK_SIZE_CANDIDATES = (512, 256, 128, 64, 32, 16)
+
+
+def _min_row_chunk_size(
+    idx: jax.Array,
+    sc_info,
+    topk_weights: jax.Array | None = None,
+    tpu_info=None,
+) -> int:
+    """Returns the minimum legal row_chunk_size for TC-tiled 1D HBM slices.
+
+    ``_sc_gather_reduce`` compiles with ``use_tc_tiling_on_sc=True`` and slices
+    the 1D ``idx`` and optional ``topk_weights`` HBM buffers with
+    ``BlockSpec((row_chunk_size,), ...)``. In Mosaic TPU, 1D TensorCore-tiled
+    memrefs on TPU v4+ have leading tile ``tc_num_lanes * (32 // bitwidth)``
+    (128 for int32/f32, 256 for bf16), and ``tpu.memref_slice`` requires both
+    slice size and offset to be multiples of that tile dimension.
+    """
+    tc_num_lanes = getattr(tpu_info, "num_lanes", 128)
+    generation = getattr(tpu_info, "generation", None)
+    gen_factor = 2 if (generation is not None and generation < 4) else 1
+    idx_packing = max(1, 32 // jax.dtypes.itemsize_bits(idx.dtype))
+    idx_tile = gen_factor * tc_num_lanes * idx_packing
+    min_chunk = math.lcm(sc_info.num_lanes, idx_tile)
+    if topk_weights is not None:
+        weights_packing = max(1, 32 // jax.dtypes.itemsize_bits(topk_weights.dtype))
+        weights_tile = gen_factor * tc_num_lanes * weights_packing
+        min_chunk = math.lcm(min_chunk, weights_tile)
+    return min_chunk
+
+
+def _select_row_chunk_size(
     op: jax.Array,
     idx: jax.Array,
     reduce_group_size: int,
-    row_chunk_size: int = 512,
+    row_chunk_size: int | None = None,
     single_sc: bool = False,
-) -> bool:
-    """Checks if the inputs are compatible with the SparseCore Pallas kernel."""
+    topk_weights: jax.Array | None = None,
+) -> int | None:
+    """Returns a compatible row_chunk_size for SparseCore, or None if incompatible."""
     if op.dtype != jnp.bfloat16 and op.dtype != jnp.float32:
-        return False
+        return None
     if op.shape[0] % reduce_group_size != 0:
-        return False
+        return None
 
-    sc_info = pltpu.get_tpu_info().sparse_core
+    tpu_info = pltpu.get_tpu_info()
+    sc_info = tpu_info.sparse_core
     if sc_info is None:
-        return False
+        return None
 
     if sc_info.num_lanes % reduce_group_size != 0:
-        return False
+        return None
 
     # The output block has (num_lanes // reduce_group_size) // packing rows;
     # fall back to JAX when that is 0 (the kernel can't emit a zero-row block).
     packing = 32 // jax.dtypes.itemsize_bits(op.dtype)
     if (sc_info.num_lanes // reduce_group_size) // packing < 1:
-        return False
+        return None
 
     num_cores = 1 if single_sc else sc_info.num_cores
     num_subcores = sc_info.num_subcores
-    row_wave_size = row_chunk_size * num_cores * num_subcores
-    if idx.size % row_wave_size != 0:
-        return False
+    total_subcores = num_cores * num_subcores
+    if idx.size == 0 or idx.size % total_subcores != 0:
+        return None
+    rows_per_subcore = idx.size // total_subcores
+    min_chunk = _min_row_chunk_size(
+        idx, sc_info, topk_weights=topk_weights, tpu_info=tpu_info
+    )
 
-    return True
+    if row_chunk_size is not None:
+        if (
+            row_chunk_size <= 0
+            or row_chunk_size % min_chunk != 0
+            or rows_per_subcore % row_chunk_size != 0
+        ):
+            return None
+        return row_chunk_size
+
+    for candidate in _ROW_CHUNK_SIZE_CANDIDATES:
+        if candidate % min_chunk == 0 and rows_per_subcore % candidate == 0:
+            return candidate
+    return None
+
+
+def is_compatible(
+    op: jax.Array,
+    idx: jax.Array,
+    reduce_group_size: int,
+    row_chunk_size: int | None = None,
+    single_sc: bool = False,
+    topk_weights: jax.Array | None = None,
+) -> bool:
+    """Checks if the inputs are compatible with the SparseCore Pallas kernel."""
+    return (
+        _select_row_chunk_size(
+            op,
+            idx,
+            reduce_group_size,
+            row_chunk_size=row_chunk_size,
+            single_sc=single_sc,
+            topk_weights=topk_weights,
+        )
+        is not None
+    )
 
 
 def _sc_gather_reduce(
@@ -283,7 +355,13 @@ def dense_gather_reduce(
       topk_wgt_zero_nan: If True, treat zero weights as indicators of NaN during
         multiplication, resulting in zero output.
     """
-    if is_compatible(x, indices, reduce_group_size):
+    row_chunk_size = _select_row_chunk_size(
+        x,
+        indices,
+        reduce_group_size,
+        topk_weights=topk_weights,
+    )
+    if row_chunk_size is not None:
         K = x.shape[-1]
         # The kernel slices the operand along the hidden (column) dimension,
         # which carries a 128-wide lane tile in the HBM layout
@@ -308,6 +386,7 @@ def dense_gather_reduce(
                 topk_weights.reshape(-1),
                 reduce_group_size=reduce_group_size,
                 col_chunk_size=col_chunk_size,
+                row_chunk_size=row_chunk_size,
                 topk_wgt_zero_nan=topk_wgt_zero_nan,
             )
     # Fallback to JAX baseline

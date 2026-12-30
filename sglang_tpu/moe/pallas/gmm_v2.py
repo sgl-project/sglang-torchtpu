@@ -1183,6 +1183,13 @@ def inner_kernel(
     def matmul_last():
         _matmul(is_first_k_step=False, is_last_k_step=True)
 
+    # Single-K-step tiling (num_k == 1): invoke matmul_first_last directly at
+    # trace time so Mosaic does not compile the three unreachable multi-K
+    # branches or emit runtime k_id conditionals.
+    if pl.cdiv(cfgs.dims.size_k, cfgs.tiles.tile_k) == 1:
+        matmul_first_last()
+        return
+
     # Select and execute matmul function based on the current step.
     num_k = pl.num_programs(2)
     k_id = pl.program_id(2)
