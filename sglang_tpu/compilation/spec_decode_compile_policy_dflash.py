@@ -730,7 +730,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         disagg_mode = get_disagg().disaggregation_mode
         if disagg_mode != "prefill":
             self._precompile_draft_append_kv_verify()
-        if disagg_mode != "decode":
+        if (
+            disagg_mode != "decode"
+            or tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+        ):
             self._precompile_draft_append_kv_extend()
 
     @torch.no_grad()

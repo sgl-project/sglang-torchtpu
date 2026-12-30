@@ -130,6 +130,17 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Wan megakernel: the eager forward around the kernel (whose layout the
         # op name carries).
         "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
+        # Adaptive Hybrid PD Decode local-prefill admission thresholds (runtime
+        # scheduling & precompile shape selection; individual compiled programs
+        # are already keyed by their FX graph shapes).
+        "SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL",
+        "SGLANG_TPU_HYBRID_DECODE_T_LOCAL_MAX",
+        "SGLANG_TPU_HYBRID_DECODE_B_BUSY_GUARD",
+        "SGLANG_TPU_HYBRID_DECODE_T_BUSY_MAX",
+        "SGLANG_TPU_HYBRID_DECODE_Q_LOCAL_MAX",
+        "SGLANG_TPU_HYBRID_DECODE_P0_SPILL_INFLIGHT",
+        "SGLANG_TPU_HYBRID_DECODE_T_COLD_MAX",
+        "SGLANG_TPU_HYBRID_DECODE_LOG_EVERY",
     }
 )
 

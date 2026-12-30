@@ -110,8 +110,12 @@ _load_device_pages: weakref.WeakKeyDictionary[Any, dict[int, torch.Tensor]] = (
 
 def keeps_swa_windows_in_host() -> bool:
     """Whether host RAM also keeps the last SWA window of each path, on either
-    role: the KV offload to decode DRAM moves a branch with its window."""
-    return bool(tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get())
+    role: the KV offload to decode DRAM moves a branch with its window, and
+    Adaptive Hybrid PD Decode restores full+SWA windows for local EXTEND."""
+    return bool(
+        tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+        or tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+    )
 
 
 def uses_full_only_host_cache(tree_cache: Any) -> bool:

@@ -32,6 +32,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (
     _warmup_progress,
 )
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 
 logger = get_logger(__name__)
@@ -94,7 +95,10 @@ class BaseSpecDecodeCompilePolicyMixin:
         disagg_mode = get_disagg().disaggregation_mode
         if disagg_mode != "prefill":
             pending += self._precompile_target_verify()
-        if disagg_mode != "decode":
+        if (
+            disagg_mode != "decode"
+            or tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+        ):
             pending += self._precompile_extend_full()
         cases = self._eager_logits_cases(disagg_mode)
         pending.append(PendingCall(lambda: self.warmup_eager_logits(cases)))
@@ -116,7 +120,10 @@ class BaseSpecDecodeCompilePolicyMixin:
                 )
                 for width, bs in self._target_verify_shapes()
             ]
-        if disagg_mode != "decode":
+        if (
+            disagg_mode != "decode"
+            or tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+        ):
             bs = self._extend_compile_cap()
             cases += [
                 EagerLogitsCase(

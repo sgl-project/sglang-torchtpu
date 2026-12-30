@@ -947,6 +947,34 @@ class TpuEnvs:
     # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
     SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
+    # Adaptive Hybrid PD on disaggregated Decode (Stateful-Helper P0 + Decode
+    # local small-prefill). All knobs default OFF / Phase-1 simple thresholds
+    # so baseline PD Decode is byte-identical when disabled.
+    # Master switch: allow a disaggregated Decode worker to evaluate direct
+    # local EXTEND requests (bootstrap_room is None) via
+    # decide_hybrid_prefill_route() and reject with HTTP 409 +
+    # X-Sglang-Offload-Prefill: 1 (zero TPU forward) on offload.
+    SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL = EnvBool(False)
+    # Max uncached suffix tokens for a warm local prefill when Decode is below
+    # B_BUSY_GUARD (tokens).
+    SGLANG_TPU_HYBRID_DECODE_T_LOCAL_MAX = EnvInt(4096)
+    # Active decode batch size at or above which warm local prefill delta
+    # tightens to T_BUSY_MAX to protect p90 interactivity (0 disables).
+    SGLANG_TPU_HYBRID_DECODE_B_BUSY_GUARD = EnvInt(4)
+    # Max uncached suffix tokens for a warm local prefill while
+    # running_decode_bs >= B_BUSY_GUARD (tokens).
+    SGLANG_TPU_HYBRID_DECODE_T_BUSY_MAX = EnvInt(2048)
+    # Max already-queued local prefill tokens on Decode before new arrivals
+    # offload to P0 (tokens).
+    SGLANG_TPU_HYBRID_DECODE_Q_LOCAL_MAX = EnvInt(4096)
+    # Minimum in-flight requests on P0 required before an idle Decode
+    # (running_decode_bs == 0) absorbs a cold Turn-0 prompt locally.
+    SGLANG_TPU_HYBRID_DECODE_P0_SPILL_INFLIGHT = EnvInt(4)
+    # Max prompt length (tokens) an idle Decode may absorb on cold Turn-0 spill.
+    SGLANG_TPU_HYBRID_DECODE_T_COLD_MAX = EnvInt(32768)
+    # TP0-only periodic telemetry log cadence (evaluated requests; 0 disables).
+    SGLANG_TPU_HYBRID_DECODE_LOG_EVERY = EnvInt(50)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

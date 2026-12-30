@@ -40,9 +40,12 @@ def pd_decode_draft_prefill() -> bool:
 
 
 def runs_draft_prompt_pass(disagg_mode: str) -> bool:
-    """Whether this server runs the draft over prompts: a PD decode only under the flag."""
+    """Whether this server runs the draft over prompts: a PD decode only under
+    the draft-prefill flag or Adaptive Hybrid PD local prefill."""
     if disagg_mode == "decode":
-        return pd_decode_draft_prefill()
+        return pd_decode_draft_prefill() or bool(
+            tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+        )
     if disagg_mode == "prefill":
         return not pd_decode_draft_prefill()
     return True
