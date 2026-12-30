@@ -619,6 +619,11 @@ HOOKS.extend(qwen3_moe_qk_norm_rope_hooks())
 
 HOOKS.extend(dflash_draft_tokens_hooks())
 
+if envs.SGLANG_TPU_FAST_RADIX_MATCH.get():
+    from sglang_tpu.hooks.fast_radix_match import hook_specs as fast_radix_match_hooks
+
+    HOOKS.extend(fast_radix_match_hooks())
+
 _registered = False
 
 

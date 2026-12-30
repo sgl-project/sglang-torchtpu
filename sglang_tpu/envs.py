@@ -972,6 +972,10 @@ class TpuEnvs:
     # kernel also writes lane-wise maxima of every 16 score rows, so the top-k's
     # candidate bound skips its own max pass over the scores. Same rows.
     SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA = EnvBool(False)
+    # Lossless host-side radix prefix-match accelerator: zero-copy read-only
+    # prompt views, SIMD/memoryview RadixKey.match_at, and path-verified
+    # O(depth) match_prefix caching with full component validator + LRU replay.
+    SGLANG_TPU_FAST_RADIX_MATCH = EnvBool(True)
 
 
 envs = TpuEnvs()
