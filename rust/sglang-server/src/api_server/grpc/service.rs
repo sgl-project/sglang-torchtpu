@@ -34,6 +34,8 @@ struct AdapterConfig {
     response_timeout: Duration,
     /// `/health_generate`'s heartbeat window (`SGLANG_HEALTH_CHECK_TIMEOUT`).
     health_timeout: Duration,
+    /// `SGLANG_DIAG_BYPASS_HEALTH_GENERATE`: report health without a probe.
+    health_bypass_probe: bool,
     has_tokenizer: bool,
     generation_policy: GenerationPolicy,
 }
@@ -60,6 +62,7 @@ impl GrpcService {
                 health_timeout: Duration::from_secs(
                     environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64,
                 ),
+                health_bypass_probe: environ::env_bool("SGLANG_DIAG_BYPASS_HEALTH_GENERATE", false),
                 has_tokenizer: !server_args.skip_tokenizer_init,
                 generation_policy: server_args.into(),
             },
@@ -87,6 +90,7 @@ impl GrpcService {
                 incremental_streaming_output,
                 response_timeout,
                 health_timeout: Duration::from_millis(20),
+                health_bypass_probe: false,
                 has_tokenizer: true,
                 generation_policy: GenerationPolicy::default(),
             },
@@ -162,7 +166,11 @@ impl SglangService for GrpcService {
         &self,
         _request: Request<api::HealthCheckRequest>,
     ) -> Result<Response<api::HealthCheckResponse>, Status> {
-        match self.core.probe_health(self.config.health_timeout).await {
+        match self
+            .core
+            .probe_health(self.config.health_timeout, self.config.health_bypass_probe)
+            .await
+        {
             Ok(HealthStatus::Healthy) => {
                 Ok(Response::new(api::HealthCheckResponse { healthy: true }))
             }

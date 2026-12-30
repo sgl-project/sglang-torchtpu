@@ -36,8 +36,15 @@ pub(crate) fn health_probe_request(rid: Rid, disaggregation: bool) -> GenerateRe
 impl CoreHandle {
     /// Confirm that scheduler output is moving. The response heartbeat is the
     /// signal rather than this probe's own result, matching Python's
-    /// `last_receive_tstamp` behavior on a busy server.
-    pub(crate) async fn probe_health(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {
+    /// `last_receive_tstamp` behavior on a busy server. `bypass_probe` is
+    /// Python's `SGLANG_DIAG_BYPASS_HEALTH_GENERATE`: healthy once serving,
+    /// without a probe, so a benchmark driver's requests are the only
+    /// generations.
+    pub(crate) async fn probe_health(
+        &self,
+        timeout: Duration,
+        bypass_probe: bool,
+    ) -> Result<HealthStatus, CoreError> {
         // Checked first, as Python checks `gracefully_exit`: a draining
         // server sends no probe.
         if self.is_draining() {
@@ -45,6 +52,9 @@ impl CoreHandle {
         }
         if !self.is_serving() {
             return Ok(HealthStatus::NotReady);
+        }
+        if bypass_probe {
+            return Ok(HealthStatus::Healthy);
         }
         // Detached, as Python's handler runs to completion after its client
         // disconnects: a prober that gives up before `timeout` must not
@@ -185,8 +195,11 @@ mod tests {
         let dispatcher = std::thread::spawn(move || dispatcher.run());
         let handle = configured_handle(intake_tx, abort_tx, 8, activity, true, false, Vec::new());
         let probe_handle = handle.clone();
-        let probe =
-            tokio::spawn(async move { probe_handle.probe_health(Duration::from_secs(1)).await });
+        let probe = tokio::spawn(async move {
+            probe_handle
+                .probe_health(Duration::from_secs(1), false)
+                .await
+        });
 
         let request = accept_intake(intake_rx.recv_async().await.unwrap());
         let rid = request.rid.clone();
@@ -211,6 +224,33 @@ mod tests {
         );
     }
 
+    /// With the probe bypassed, health still answers not-ready before startup
+    /// warmup and draining once the drain begins, and healthy in between,
+    /// without sending the scheduler a probe.
+    #[tokio::test]
+    async fn bypassed_probe_keeps_startup_and_drain_states() {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let handle = configured_handle(
+            intake_tx,
+            flume::unbounded().0,
+            8,
+            Default::default(),
+            false,
+            true,
+            Vec::new(),
+        );
+        let probe = || handle.probe_health(Duration::ZERO, true);
+        assert_eq!(probe().await.unwrap(), HealthStatus::NotReady);
+        handle.mark_ready();
+        assert_eq!(probe().await.unwrap(), HealthStatus::Healthy);
+        handle.begin_drain(false);
+        assert_eq!(probe().await.unwrap(), HealthStatus::Draining);
+        assert!(
+            intake_rx.try_recv().is_err(),
+            "a bypassed probe reached intake"
+        );
+    }
+
     /// The drain waits for client calls but not for health probes, and the
     /// last probe's outcome decides whether it waits at all: a stall (Python's
     /// `UnHealthy`) skips the wait, a later healthy probe restores it. Once
@@ -231,7 +271,7 @@ mod tests {
                 let handle = handle.clone();
                 async move {
                     handle
-                        .probe_health(Duration::from_millis(50))
+                        .probe_health(Duration::from_millis(50), false)
                         .await
                         .unwrap()
                 }
@@ -284,7 +324,7 @@ mod tests {
         );
         assert_eq!(
             handle
-                .probe_health(Duration::from_millis(50))
+                .probe_health(Duration::from_millis(50), false)
                 .await
                 .unwrap(),
             HealthStatus::Draining
@@ -362,7 +402,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(20),
-                handle.probe_health(Duration::from_millis(100))
+                handle.probe_health(Duration::from_millis(100), false)
             )
             .await
             .is_err()
@@ -394,7 +434,7 @@ mod tests {
         let probe = || async {
             tokio::time::timeout(
                 Duration::from_secs(2),
-                handle.probe_health(Duration::from_millis(50)),
+                handle.probe_health(Duration::from_millis(50), false),
             )
             .await
             .expect("the probe hung on a full intake")
@@ -423,10 +463,12 @@ mod tests {
             Vec::new(),
         );
 
-        let probe_task =
-            tokio::spawn(
-                async move { handle.probe_health(Duration::from_millis(1)).await.unwrap() },
-            );
+        let probe_task = tokio::spawn(async move {
+            handle
+                .probe_health(Duration::from_millis(1), false)
+                .await
+                .unwrap()
+        });
         let request = accept_intake(intake_rx.recv_async().await.unwrap());
         let rid = request.rid.clone();
         let RequestKind::Generate(probe) = request.kind else {

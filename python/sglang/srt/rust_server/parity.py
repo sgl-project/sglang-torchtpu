@@ -125,7 +125,6 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "SGLANG_TEST_STUCK_TOKENIZER": "Test hook of the Python frontend's watchdog.",
     "SGLANG_TEST_STUCK_DETOKENIZER": "Test hook of the Python frontend's watchdog.",
     "SGLANG_IS_IN_CI": "Makes the Python detokenizer's output-continuity alarm raise instead of log.",
-    "SGLANG_DIAG_BYPASS_HEALTH_GENERATE": "Diagnostic hook for an external benchmark driver.",
     "disaggregation_transfer_backend": "Python numbers bootstrap rooms for the test-only `fake` backend.",
     "debug_tensor_dump_input_file": "Offline tensor-dump debugging: Python exits after warmup.",
 }

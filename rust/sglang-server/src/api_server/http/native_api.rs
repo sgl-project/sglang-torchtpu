@@ -627,24 +627,38 @@ fn abort_error_frame_from_reason(
     Some(frame)
 }
 
-/// `/health` + `/health_generate`. Both env knobs are resolved ONCE here, at
+/// `/health` + `/health_generate`. The env knobs are resolved ONCE here, at
 /// router build (server startup) — changing them on a live process needs a
 /// restart. The deep-probe handler is built once with
-/// `SGLANG_HEALTH_CHECK_TIMEOUT` frozen in and serves `/health_generate`
-/// always; `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` (default true, mirroring
+/// `SGLANG_HEALTH_CHECK_TIMEOUT` and `SGLANG_DIAG_BYPASS_HEALTH_GENERATE`
+/// (no probe, so a benchmark driver's requests are the only generations)
+/// frozen in and serves `/health_generate` always;
+/// `SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION` (default true, mirroring
 /// Python) decides whether `/health` shares it or is a plain 200 once startup
 /// warmup finishes and a multimodal model's MM processor is installed (routing
 /// the request proves the frontend is up).
 fn health_routes() -> Router<Arc<AppState>> {
-    let timeout = std::time::Duration::from_secs(
-        environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64,
-    );
-    let health = if environ::env_bool("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", true) {
-        get(move |state: State<Arc<AppState>>| health_generate(state, timeout, false))
+    health_routes_with(
+        std::time::Duration::from_secs(
+            environ::env_i64("SGLANG_HEALTH_CHECK_TIMEOUT", 20).max(0) as u64
+        ),
+        environ::env_bool("SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION", true),
+        environ::env_bool("SGLANG_DIAG_BYPASS_HEALTH_GENERATE", false),
+    )
+}
+
+fn health_routes_with(
+    timeout: std::time::Duration,
+    health_generates: bool,
+    bypass_probe: bool,
+) -> Router<Arc<AppState>> {
+    let health = if health_generates {
+        get(move |state: State<Arc<AppState>>| health_generate(state, timeout, bypass_probe, false))
     } else {
         get(health_without_generation)
     };
-    let probe = get(move |state: State<Arc<AppState>>| health_generate(state, timeout, true));
+    let probe =
+        get(move |state: State<Arc<AppState>>| health_generate(state, timeout, bypass_probe, true));
     Router::new()
         .declared_route("/health", health)
         .declared_route("/health_generate", probe)
@@ -669,13 +683,16 @@ async fn health_without_generation(State(state): State<Arc<AppState>>) -> Respon
 /// an idle pipeline produces a frame, then watches the *global*
 /// core response-activity counter (not the probe's own rid) — so a busy
 /// server passes immediately and a backlog never false-503s (the analogue of
-/// Python's `last_receive_tstamp`).
+/// Python's `last_receive_tstamp`). With `bypass_probe`
+/// (`SGLANG_DIAG_BYPASS_HEALTH_GENERATE`, frozen at router build) it sends no
+/// probe and answers 200 once serving, headers included, as Python does.
 async fn health_generate(
     State(state): State<Arc<AppState>>,
     timeout: std::time::Duration,
+    bypass_probe: bool,
     metadata_headers: bool,
 ) -> Response {
-    match state.core.probe_health(timeout).await {
+    match state.core.probe_health(timeout, bypass_probe).await {
         Ok(HealthStatus::Healthy) => {
             let mut response = StatusCode::OK.into_response();
             if metadata_headers {
@@ -1394,7 +1411,7 @@ mod tests {
             openai_chat: None,
         });
 
-        let response = health_generate(State(state), Duration::ZERO, true).await;
+        let response = health_generate(State(state), Duration::ZERO, false, true).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(intake_rx.try_recv().is_err());
         assert!(abort_rx.try_recv().is_err());
@@ -1492,6 +1509,69 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    /// With `SGLANG_DIAG_BYPASS_HEALTH_GENERATE`, as in Python, both health
+    /// routes answer 200 without sending the scheduler a probe, and
+    /// `/health_generate` still carries the configured headers (the router
+    /// reads its DP metadata from them); without it, each route sends one.
+    #[tokio::test]
+    async fn bypassed_health_routes_send_no_probe() {
+        for bypass_probe in [true, false] {
+            let (intake_tx, intake_rx) = flume::unbounded();
+            let server_args = crate::message::config::ServerArgs {
+                health_generate_headers: [("x-custom-header".to_string(), "v".to_string())].into(),
+                ..Default::default()
+            };
+            let state = Arc::new(AppState {
+                core: crate::api_server::handlers::CoreHandle::new(
+                    intake_tx,
+                    flume::unbounded().0,
+                    crate::api_server::handlers::CoreConfig {
+                        response_capacity: 8,
+                        response_activity: Default::default(),
+                        startup_ready: true,
+                        is_disaggregation: true,
+                        mm_limits: Default::default(),
+                        multimodal: false,
+                        peer_endpoints: Vec::new(),
+                        metadata: crate::api_server::handlers::CoreMetadata::default(),
+                        metrics: None,
+                        request_log: None,
+                        generate_validator: None,
+                        abort_hook: None,
+                    },
+                ),
+                generation_policy: GenerationPolicy::from(&server_args),
+                server_args: Arc::new(server_args),
+                chat_formatter: None,
+                generate_hook: None,
+                generate_body_hook: None,
+                openai_chat: None,
+            });
+            let app = health_routes_with(Duration::ZERO, true, bypass_probe).with_state(state);
+            for path in ["/health_generate", "/health"] {
+                let response = app
+                    .clone()
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                if bypass_probe {
+                    assert_eq!(response.status(), StatusCode::OK, "{path}");
+                    assert!(intake_rx.try_recv().is_err(), "{path} sent a probe");
+                    let header = response.headers().get("x-custom-header");
+                    if path == "/health_generate" {
+                        assert_eq!(header.unwrap(), "v");
+                    } else {
+                        assert!(header.is_none());
+                    }
+                } else {
+                    // No heartbeat within the zero timeout: the probe stalls.
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
+                    assert!(intake_rx.try_recv().is_ok(), "{path} sent no probe");
+                }
+            }
+        }
+    }
+
     /// A healthy `/health_generate` carries the configured metadata headers;
     /// `/health` sharing the probe does not.
     #[tokio::test]
@@ -1541,12 +1621,13 @@ mod tests {
             }
         });
 
-        let response = health_generate(State(state.clone()), Duration::from_secs(5), true).await;
+        let response =
+            health_generate(State(state.clone()), Duration::from_secs(5), false, true).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-custom-header"], "v");
         assert_eq!(response.headers()["x-rust-server"], "health");
 
-        let response = health_generate(State(state), Duration::from_secs(5), false).await;
+        let response = health_generate(State(state), Duration::from_secs(5), false, false).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get("x-custom-header").is_none());
     }
