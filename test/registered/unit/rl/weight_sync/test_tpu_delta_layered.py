@@ -6,20 +6,21 @@ from __future__ import annotations
 import os
 import socket
 import tempfile
+import unittest
 import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-import torch
-
 import sglang.srt.model_loader.loader as loader_module
+import torch
 from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+
 from sglang_tpu.rl.fp8_reload_state import (
     queue_reload_sentinel_checks,
     record_reload_shapes,
@@ -722,3 +723,7 @@ class TestTpuDeltaLayeredReload(CustomTestCase):
             self.assertRaisesRegex(ValueError, regex),
         ):
             tpu_delta_handlers.init_receiver(context=ctx, payload=self._payload())
+
+
+if __name__ == "__main__":
+    unittest.main()

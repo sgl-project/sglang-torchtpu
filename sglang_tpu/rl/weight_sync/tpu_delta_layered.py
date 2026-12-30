@@ -44,7 +44,7 @@ NON_LAYER_UNIT = -1
 _UNIT_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
 
 # model -> the LayeredReload of the weight-update session that is open on it
-_OPEN_RELOADS: "weakref.WeakKeyDictionary[torch.nn.Module, LayeredReload]" = (
+_OPEN_RELOADS: weakref.WeakKeyDictionary[torch.nn.Module, LayeredReload] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -59,7 +59,7 @@ def unit_of(name: str) -> int:
     return int(match.group(1)) if match is not None else NON_LAYER_UNIT
 
 
-def open_reload(model: torch.nn.Module) -> "LayeredReload | None":
+def open_reload(model: torch.nn.Module) -> LayeredReload | None:
     return _OPEN_RELOADS.get(model)
 
 
