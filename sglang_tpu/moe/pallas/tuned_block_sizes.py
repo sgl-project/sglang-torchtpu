@@ -515,16 +515,51 @@ TUNED_BLOCK_SIZES = {
 
 # Same key, measured on gmm_v2 itself (VMEM fit included). The only entries
 # a bf16/FP8 gmm_v2 call pins; the v1 entries above stay off that path.
+# A fourth value is TileSizes.row_level.
 GMM_V2_TUNED_BLOCK_SIZES = {
     (65536, 4096, 512, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (256, 4096, 512),
     (65536, 256, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 256): (256, 256, 4096),
     # 8192 / 16384 rows: calculate_tiling's tile_m 128 measured as fast or faster.
     (32768, 4096, 512, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (256, 4096, 512),
     (32768, 256, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 256): (256, 256, 4096),
-    # 8192 tokens x top-8 over 256 experts of 128 per rank (tpu7x, bit-exact vs calculate_tiling):
-    # gmm1 0.787 -> 0.683 ms, gmm2 0.777 -> 0.727 ms.
-    (65536, 6144, 256, 256, 256, "bfloat16", "float8_e4m3fn", 6144): (256, 6144, 256),
-    (65536, 128, 6144, 256, 256, "bfloat16", "float8_e4m3fn", 128): (256, 128, 6144),
+    # 4096 to 10240 tokens x top-8 over 256 experts of 128 per rank. Tall tiles push an
+    # expert's weights once, and row_level stops them at its last rows.
+    (32768, 6144, 256, 256, 256, "bfloat16", "float8_e4m3fn", 6144): (
+        512,
+        6144,
+        256,
+        64,
+    ),
+    (32768, 128, 6144, 256, 256, "bfloat16", "float8_e4m3fn", 128): (
+        512,
+        128,
+        6144,
+        64,
+    ),
+    (65536, 6144, 256, 256, 256, "bfloat16", "float8_e4m3fn", 6144): (
+        512,
+        6144,
+        256,
+        64,
+    ),
+    (65536, 128, 6144, 256, 256, "bfloat16", "float8_e4m3fn", 128): (
+        512,
+        128,
+        6144,
+        64,
+    ),
+    (81920, 6144, 256, 256, 256, "bfloat16", "float8_e4m3fn", 6144): (
+        512,
+        6144,
+        256,
+        64,
+    ),
+    (81920, 128, 6144, 256, 256, "bfloat16", "float8_e4m3fn", 128): (
+        512,
+        128,
+        6144,
+        64,
+    ),
 }
 
 
@@ -608,7 +643,8 @@ def get_tuned_block_sizes(
     gmm_v2_only: bool = False,
 ):
     """
-    Retrieves optimized (TM, TK, TN) tiling parameters for the GMM kernel.
+    Retrieves optimized (TM, TK, TN) tiling parameters for the GMM kernel, and
+    row_level where the entry has one.
     With ``gmm_v2_only``, looks up ``GMM_V2_TUNED_BLOCK_SIZES`` alone and
     returns None on a miss.
     """
