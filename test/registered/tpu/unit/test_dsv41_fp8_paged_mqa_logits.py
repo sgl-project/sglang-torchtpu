@@ -47,18 +47,55 @@ def _pack(keys, pages, page_size):
     return np.ascontiguousarray(pool), dequantized
 
 
-@pytest.mark.parametrize("mode", ["default", "block_maxima", "reuse_keys"])
-@pytest.mark.parametrize(
-    "page_size,max_model_len",
-    [(128, 8192), (128, 50000), (128, 98816), (256, 8192), (256, 98816)],
-)
-def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
-    if jax.default_backend() != "tpu":
-        pytest.skip("Packed FP8 scoring requires TPU")
-    rng = np.random.default_rng(7)
-    counts = np.array([6, 5, 6])  # A ragged request leaves a partial query tile.
+def _poison_unused_tail_slots(pool, table, lengths, owners, page_size):
+    """Fill unused tail slots of partial last pages and trailing pages with FP8/FP32 NaN."""
+    neg_nan_bytes = np.array([0x00, 0x00, 0xC0, 0xFF], dtype=np.uint8)[:, None]
+    for request in range(table.shape[0]):
+        req_max = int(lengths[owners == request].max())
+        last_page, tail = divmod(req_max, page_size)
+        if tail and last_page < table.shape[1]:
+            phys = int(table[request, last_page])
+            if phys >= 0:
+                pool[phys, :-1, :, tail:] = np.uint8(0x7F)
+                pool[phys, -1, :, tail:] = neg_nan_bytes
+        first_unused = last_page + (1 if tail else 0)
+        for p in range(first_unused, table.shape[1]):
+            phys = int(table[request, p])
+            if phys >= 0:
+                pool[phys, :-1, :, :] = np.uint8(0xFF)
+                pool[phys, -1, :, :] = neg_nan_bytes
+
+
+def _pack_int32_padded(pool, page_stride):
+    """Pack uint8 [pages, fields, 4, 128] into padded int32 [pages, page_stride, 128]."""
+    pages, fields, _, page_size = pool.shape
+    assert page_size == 128
+    live_words = (
+        np.ascontiguousarray(pool.transpose(0, 1, 3, 2))
+        .view(np.int32)
+        .reshape(pages, fields, page_size)
+    )
+    padded = np.full(
+        (pages, page_stride, page_size), np.int32(0x7FC00000), dtype=np.int32
+    )
+    padded[:, :fields, :] = live_words
+    return padded
+
+
+def _run_and_verify(
+    *,
+    page_size,
+    max_model_len,
+    query_size=6,
+    reuse_keys=False,
+    block_maxima=0,
+    page_stride=None,
+    seed=7,
+):
+    rng = np.random.default_rng(seed)
+    counts = np.array([max(query_size, 6), 5, max(query_size, 6)])
     # Near-full, empty-to-short, and mid-width histories; one invalid page.
-    bases = np.array([max_model_len - 5, 0, max_model_len // 2 - 3])
+    bases = np.array([max_model_len - (counts[0] - 1), 0, max_model_len // 2 - 3])
     lengths = np.concatenate([b + np.arange(c) for b, c in zip(bases, counts)])
     owners = np.repeat(np.arange(len(counts)), counts)
     per_request = -(-max_model_len // page_size)
@@ -67,29 +104,30 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
     table[2, 1] = -1
     keys = jnp.asarray(rng.normal(size=(pages * page_size, 128)), jnp.bfloat16)
     pool, dequantized = _pack(keys, pages, page_size)
+    _poison_unused_tail_slots(pool, table, lengths, owners, page_size)
+    cache_arr = (
+        _pack_int32_padded(pool, page_stride) if page_stride is not None else pool
+    )
     tokens = len(lengths)
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
 
     qsl = jnp.asarray(np.concatenate(([0], np.cumsum(counts))), jnp.int32)
-    common_kwargs = dict(
-        query_start_loc=qsl,
-        max_model_len=max_model_len,
-        q_scale=jnp.ones_like(weights),
-        query_size=6,
-    )
-    block = 8 if mode == "block_maxima" else 0
     result = fp8_paged_mqa_logits(
         q,
-        jnp.asarray(pool),
+        jnp.asarray(cache_arr),
         weights,
         jnp.asarray(lengths, jnp.int32),
         jnp.asarray(table, jnp.int32),
-        reuse_keys=mode == "reuse_keys",
-        block_maxima=block,
-        **common_kwargs,
+        query_start_loc=qsl,
+        max_model_len=max_model_len,
+        q_scale=jnp.ones_like(weights),
+        query_size=query_size,
+        reuse_keys=reuse_keys,
+        block_maxima=block_maxima,
+        page_stride=page_stride,
     )
-    if block:
+    if block_maxima:
         scores, maxima = np.asarray(result[0]), np.asarray(result[1])
     else:
         scores, maxima = np.asarray(result), None
@@ -121,14 +159,14 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
         if maxima is not None:
             req_max = maxima[rows]
             for local_r, row_len in enumerate(lengths[rows]):
-                live_blocks = -(-int(row_len) // 8)
+                live_blocks = -(-int(row_len) // block_maxima)
                 if live_blocks == 0:
                     continue
                 row_exp = np.where(visible[local_r], expected[local_r], -np.inf)
-                pad = (-max_model_len) % 8
+                pad = (-max_model_len) % block_maxima
                 if pad:
                     row_exp = np.pad(row_exp, (0, pad), constant_values=-np.inf)
-                exp_blocks = row_exp.reshape(-1, 8).max(-1)[:live_blocks]
+                exp_blocks = row_exp.reshape(-1, block_maxima).max(-1)[:live_blocks]
                 act_blocks = req_max[local_r, :live_blocks]
                 fin = np.isfinite(exp_blocks)
                 np.testing.assert_array_equal(np.isneginf(act_blocks), ~fin)
@@ -139,6 +177,55 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
                         rtol=2e-2,
                         atol=2e-2 * exp_blocks[fin].max(),
                     )
+
+
+@pytest.mark.parametrize("mode", ["default", "block_maxima", "reuse_keys"])
+@pytest.mark.parametrize(
+    "page_size,max_model_len",
+    [(128, 8192), (128, 50000), (128, 98816), (256, 8192), (256, 98816)],
+)
+def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    _run_and_verify(
+        page_size=page_size,
+        max_model_len=max_model_len,
+        reuse_keys=mode == "reuse_keys",
+        block_maxima=8 if mode == "block_maxima" else 0,
+    )
+
+
+@pytest.mark.parametrize("block_maxima", [0, 8])
+@pytest.mark.parametrize("page_stride", [36, 40])
+def test_paged_mqa_logits_padded_int32_page_stride(page_stride, block_maxima):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    _run_and_verify(
+        page_size=128,
+        max_model_len=50000,
+        block_maxima=block_maxima,
+        page_stride=page_stride,
+        seed=17,
+    )
+
+
+@pytest.mark.parametrize(
+    "query_size,reuse_keys,block_maxima",
+    [(6, True, 8), (2, False, 8), (4, False, 0), (8, False, 8)],
+)
+def test_paged_mqa_logits_reuse_keys_and_query_sizes(
+    query_size, reuse_keys, block_maxima
+):
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    _run_and_verify(
+        page_size=128,
+        max_model_len=50000,
+        query_size=query_size,
+        reuse_keys=reuse_keys,
+        block_maxima=block_maxima,
+        seed=29,
+    )
 
 
 if __name__ == "__main__":

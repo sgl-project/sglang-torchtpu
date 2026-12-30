@@ -141,12 +141,30 @@ def test_block_topk_unpublished_matches_exact_top_k(rows, width, distribution):
         np.testing.assert_array_equal(selected[row], expected)
 
 
+def _radix_block_max(scores, block_size):
+    """Per-block maximum in radix order (+0.0 strictly above -0.0)."""
+    blocks = scores.reshape(*scores.shape[:-1], -1, block_size)
+    maxima = blocks.max(-1)
+    positive_zero = ((blocks == 0) & ~np.signbit(blocks)).any(-1)
+    maxima[(maxima == 0) & positive_zero] = np.float32(0.0)
+    return maxima
+
+
 @pytest.mark.parametrize("publish", [0, PUBLISH])
 @pytest.mark.parametrize(
-    "rows,width,block_size,maxima_block",
-    [(32, 524288, 8, 8), (32, 524288, 16, 8), (24, 1048576, 16, 8)],
+    "rows,width,block_size,maxima_block,distribution",
+    [
+        (32, 524288, 8, 8, "random"),
+        (32, 524288, 16, 8, "random"),
+        (32, 524288, 16, 8, "relu"),
+        (32, 524288, 16, 8, "signed_zero"),
+        (32, 524288, 16, 8, "masked"),
+        (24, 1048576, 16, 8, "masked"),
+    ],
 )
-def test_block_topk_given_maxima(rows, width, block_size, maxima_block, publish):
+def test_block_topk_given_maxima(
+    rows, width, block_size, maxima_block, distribution, publish
+):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore top-k requires TPU")
     publish_maxima = bool(publish) and block_size != maxima_block
@@ -162,12 +180,14 @@ def test_block_topk_given_maxima(rows, width, block_size, maxima_block, publish)
     ):
         pytest.skip("Given block maxima do not fit SparseCore VMEM")
     rng = np.random.default_rng(53)
-    scores = _scores("random", rows, width, rng)
-    lengths = np.resize([0, 1, K - 1, K, K + 1, 8193, width // 2, width], rows).astype(
-        np.int32
-    )
+    scores = _scores(distribution, rows, width, rng)
+    # Include 17 (trailing -1 parents in select_and_publish_fine) and 273 (all -inf
+    # tail block under "masked" distribution with force_last_block=True).
+    lengths = np.resize(
+        [0, 1, 17, 273, K - 1, K, K + 1, 8193, width // 2, width], rows
+    ).astype(np.int32)
     scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
-    maxima = scores.reshape(rows, width // maxima_block, maxima_block).max(-1)
+    maxima = _radix_block_max(scores, maxima_block)
     result = block_topk(
         jnp.asarray(scores),
         jnp.asarray(lengths),
@@ -189,8 +209,7 @@ def test_block_topk_given_maxima(rows, width, block_size, maxima_block, publish)
         if ids.size and rest.any():
             assert visible[ids].min() >= visible[rest].max()
         if publish:
-            blocks = scores[row].reshape(-1, pub_block)
-            bmax = blocks.max(-1)
+            bmax = _radix_block_max(scores[row], pub_block)
             bmax[(length - 1) // pub_block] = np.inf
             live = np.flatnonzero(bmax[: -(-length // pub_block)] > -np.inf)
             values = bmax[live]

@@ -220,9 +220,13 @@ def _selection_plan(rows, width, k, block_size, maxima_block, publish_fine, publ
         if block_size % maxima_block or fold & (fold - 1):
             return None
         if fold > 1:
+            # Folded maxima staging (`fold * maxima_chunk`) shares the 2*chunk
+            # score_buffers budget reserved below.
             if fold * _chunk_size(block_width) > 2 * chunk:
                 return None
             if publish_fine:
+                # Fine publication must keep >k blocks so their keys contain a
+                # valid top-k, and fold <= maxima_block bounds child-block VMEM.
                 if publish_fine <= k or fold > maxima_block:
                     return None
                 blocks, fetch_block = publish_fine, maxima_block
@@ -243,7 +247,10 @@ def _selection_plan(rows, width, k, block_size, maxima_block, publish_fine, publ
         if not resident and chunk % (sc.num_lanes * block_size):
             continue
         for buffers in (2, 1):
-            score_words = buffers * width if resident else 2 * chunk + fetched
+            # Resident mode still allocates a 1-vector (`sc.num_lanes`) fetched scratch buffer.
+            score_words = (
+                buffers * width + sc.num_lanes if resident else 2 * chunk + fetched
+            )
             words = fixed_words + buffers * block_width + score_words
             if 4 * words <= sc.vmem_capacity_bytes:
                 return block_width, blocks, fetch_limit, fetch_block, resident, buffers
@@ -293,7 +300,12 @@ def block_topk(
     """Return ascending top-k key IDs per row, padded with -1.
 
     Args:
-        scores: FP32 [rows, width]; keys at or past a row's length are -inf.
+        scores: FP32 [rows, width]. Keys at or past a row's length are ignored
+            when ``maxima`` is provided or ``force_last_block`` is True. When
+            ``maxima is None`` and ``force_last_block`` is False, out-of-range
+            tail keys must be -inf if ``top_blocks > 0``, and must contain no
+            NaN even when ``top_blocks == 0`` (finite tail values are tolerated
+            because ``default_blocks`` reserves one extra block).
         lengths: Int32 [rows] visible keys, clipped to [0, width].
         k: Selected keys per row. Negative infinity is never selected.
         block_size: Keys per block maximum.
@@ -346,7 +358,9 @@ def block_topk(
     if maxima is not None:
         columns = min(maxima.shape[1], fold * block_width)
         maxima = jnp.pad(
-            maxima[:, :columns], ((0, 0), (0, fold * block_width - columns))
+            maxima[:, :columns],
+            ((0, 0), (0, fold * block_width - columns)),
+            constant_values=-jnp.inf,
         )
         inputs += (maxima,)
     score_words = buffers * width if resident else staged if given else 2 * chunk

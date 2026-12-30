@@ -123,6 +123,8 @@ class _DenseKernel:
         owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
         self.head_rows = head_order(owners, self.q_tile, self.sublanes)
         self.key_words = fields - 1
+        # Keep reduce_on_mxu's drain cadence pinned to the base config even when
+        # tiling.issue_depth is overridden (e.g., 12 on deep unpacked v7 tiles).
         self.lag = PACKED_FP8_MQA_CONFIG.issue_depth
         self.valid_pages, self.row_shift = smem[3], row_shift
         self.transfers = [(self.scores, self.out, self.write_sem)]
@@ -430,9 +432,13 @@ class _QueryBlock:
                     start = jnp.minimum(start, k.fragments - width)
                 emit(width, start, masked=masked)
 
+        sizes = (*range(step, k.fragments, step), k.fragments)
         if k.reuse_keys:
             fetch = None
-            drain(False)
+            # Dispatch one continuous pipeline per resident tile instead of
+            # chunked drain() calls that pay a full fill/drain bubble per step.
+            branches = tuple(partial(emit, n, prefetch=False) for n in sizes)
+            lax.switch(pl.cdiv(issued, step) - 1, branches)
         else:
             active, pages = future < self.total_tiles, self.owner(future)[2]
             self.dma_pages = jnp.where(active, pages, 0)
@@ -441,7 +447,6 @@ class _QueryBlock:
             fetch = partial(self.prefill, future, pages, wait=False)
             pl.when(active & jnp.logical_not(clean))(fetch)
 
-            sizes = (*range(step, k.fragments, step), k.fragments)
             branches = tuple(partial(emit, n, prefetch=True) for n in sizes)
             ready = partial(lax.switch, pl.cdiv(issued, step) - 1, branches)
             lax.cond(clean, ready, partial(drain, True))
@@ -557,6 +562,8 @@ def fp8_paged_mqa_logits(
     tile = paged_mqa_query_tile(query_size, heads)
     config = PACKED_FP8_MQA_CONFIG
     key_tile = paged_mqa_key_tile(max_model_len, page_size, config.key_tile)
+    # Bit 1 carries valid_bit; shift by 4 when pool rows fit non-negative int32
+    # (<= 2^27 rows), falling back to 2 for larger pools (up to 2^29 rows).
     row_shift = 4 if pages * row_stride <= 1 << 27 else 2
     table, valid_pages = _page_table(
         block_table,
@@ -579,6 +586,8 @@ def fp8_paged_mqa_logits(
         plan = [(p, tile, slice(inner, tile)) for p in zip(_OUTER, _INNER)]
         if inner:
             plan.append((_INNER, inner, slice(0, inner)))
+    # Deeper 12-stage issue hides latency on unpacked v7 tiles without block_maxima;
+    # packed or block_maxima tiles stay at 8 to bound VMEM/register pressure.
     deep = packed_shape and tile == config.query_tile and not (plan or block)
     depth = 12 if deep else 8
     tiling = replace(config, key_tile=key_tile, query_tile=tile, issue_depth=depth)
@@ -598,7 +607,7 @@ def fp8_paged_mqa_logits(
     maxima_tile = pl.cdiv(key_tile, block * lanes) * lanes if block else 0
     buffers = (
         pltpu.VMEM((2 * tile, heads, dim), q.dtype),
-        pltpu.VMEM((tiling.key_buffers, key_rows, dim), jnp.int32),
+        pltpu.VMEM((tiling.key_buffers, key_rows, TOKENS_PER_ROW), jnp.int32),
         pltpu.VMEM((4, tile, key_tile), jnp.float32),
         pltpu.SMEM((8,), jnp.int32),
         pltpu.SMEM((4 * table.shape[-1],), jnp.int32),
