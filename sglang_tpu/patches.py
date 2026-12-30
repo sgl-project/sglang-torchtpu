@@ -852,6 +852,16 @@ def _patch_prefill_transfer_finish_from_raiden() -> None:
     )
 
 
+def _install_split_mla_hicache() -> None:
+    """Offload a plain sparse-MLA model's KV through a TPU DMA engine (opt-in).
+
+    Registers a host stack strategy; see ``split_mla_hicache``.
+    """
+    from sglang_tpu import split_mla_hicache
+
+    split_mla_hicache.install()
+
+
 def _install_hybrid_linear_hicache() -> None:
     """Offload GDN/KDA models' KV and recurrent state through a TPU DMA engine.
 
@@ -1050,6 +1060,7 @@ def apply_tpu_patches() -> None:
     _patch_prefill_transfer_finish_from_raiden()
     _patch_pd_decode_swa_hicache()
     _install_hybrid_linear_hicache()
+    _install_split_mla_hicache()
     _patch_hicache_write_back_copy_ahead()
     _patch_hicache_async_ready_counts()
     _patch_pd_decode_async_prefill_info()

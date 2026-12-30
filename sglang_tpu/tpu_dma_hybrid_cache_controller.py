@@ -38,7 +38,7 @@ from sglang.srt.mem_cache.l2_transfer import (
     TransferCompletion,
 )
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
-from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator, host_alloc_indices
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
     assert_not_forward_write_target,
@@ -245,14 +245,17 @@ class TpuDMAHybridCacheController(SharedSliceStorageGuard, HybridCacheController
 
         loaded_indices = None
         try:
-            loaded_indices = super().load(
-                host_indices=host_indices,
-                priority=priority,
-                node_id=node_id,
-                extra_pools=extra_pools,
-                device_indices=device_indices,
-                anchor_indices=anchor_indices,
-            )
+            # The .cpu() reads below would wait for the forward in flight;
+            # host-built indices skip the round trip for any remaining allocs.
+            with host_alloc_indices():
+                loaded_indices = super().load(
+                    host_indices=host_indices,
+                    priority=priority,
+                    node_id=node_id,
+                    extra_pools=extra_pools,
+                    device_indices=device_indices,
+                    anchor_indices=anchor_indices,
+                )
         finally:
             # Core treats supplied destinations as caller-owned, so it leaves
             # their rollback to us. Never free indices supplied by our caller.

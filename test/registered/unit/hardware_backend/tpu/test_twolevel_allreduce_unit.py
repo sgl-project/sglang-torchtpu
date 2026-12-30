@@ -5,6 +5,7 @@ eligibility gate, the fallbacks to the original collective and
 the default (concatenating) merged_moe_all_reduce.
 """
 
+import contextlib
 import unittest
 from unittest import mock
 
@@ -105,9 +106,13 @@ class TestFallbacks(CustomTestCase):
 
 
 class TestRegistration(CustomTestCase):
-    def _register(self, enabled, world=32, nnodes=4, seen=None, compile_bs=(1, 4)):
-        def gather(out, value, group=None):
+    def _register(
+        self, enabled, world=32, nnodes=4, seen=None, compile_bs=(1, 4), gather=None
+    ):
+        def same_or_seen(out, value, group=None):
             out[:] = seen if seen is not None else [value] * len(out)
+
+        gather = gather or same_or_seen
 
         with (
             tpu_envs.SGLANG_TPU_ENABLE_TWOLEVEL_ALLREDUCE.override(enabled),
@@ -138,10 +143,11 @@ class TestRegistration(CustomTestCase):
     def test_measured_topologies_register(self):
         self._register(True).assert_called_once_with(32, 8)
         self._register(True, world=8, nnodes=1).assert_called_once_with(8, 8)
+        self._register(True, world=16, nnodes=2).assert_called_once_with(16, 8)
 
     def test_unmeasured_topologies_keep_xla(self):
         # (33, 4) would map to 4 x 8 without the divisibility check.
-        for world, nnodes in ((64, 8), (16, 2), (4, 1), (33, 4), (30, 4)):
+        for world, nnodes in ((64, 8), (24, 3), (4, 1), (33, 4), (30, 4)):
             with self.subTest(world=world, nnodes=nnodes):
                 with self.assertLogs(tl.logger, "WARNING"):
                     reg = self._register(True, world=world, nnodes=nnodes)
@@ -154,10 +160,118 @@ class TestRegistration(CustomTestCase):
                 with self.assertRaisesRegex(RuntimeError, "same on every rank"):
                     self._register(enabled, seen=seen)
 
+    def test_row_bounds_must_agree_only_when_enabled(self):
+        def rows_differ(out, value, group=None):
+            # Ranks agree on the switch and the barrier, not on the row bounds.
+            out[:] = [value] * len(out)
+            if isinstance(value, tuple):
+                out[-1] = (value[0], value[1] + 8)
+
+        with self.assertRaisesRegex(RuntimeError, "differ between ranks"):
+            self._register(True, gather=rows_differ)
+        self._register(False, gather=rows_differ).assert_not_called()
+
     def test_warns_without_a_bs1_compile_bucket(self):
         with self.assertLogs(tl.logger, "WARNING") as logs:
             self._register(True, compile_bs=(4, 8))
         self.assertIn("no batch size 1", "\n".join(logs.output))
+
+
+class TestTwoShotRouting(CustomTestCase):
+    """SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS: TP all-reduces of more rows than the
+    two-level kernel takes, up to the bound, go to the two-shot kernel."""
+
+    def _ctx(self, twoshot_rows, max_rows=1, world=16, ops=None):
+        group = mock.Mock()
+        return group, (
+            mock.patch.object(tl, "_READY", True),
+            mock.patch.object(tl, "_MAX_ROWS", max_rows),
+            mock.patch.object(tl, "_TWOSHOT_MAX_ROWS", twoshot_rows),
+            mock.patch.object(tl, "_WORLD", world),
+            mock.patch.dict(tl._OPS, ops or {}, clear=True),
+            mock.patch(
+                "sglang.srt.distributed.parallel_state.get_tp_group",
+                return_value=group,
+            ),
+        )
+
+    def test_eligibility(self):
+        bf = torch.bfloat16
+        _, patches = self._ctx(32, ops={"twoshot": mock.Mock()})
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            for shape, dtype, want in (
+                ((8, 6144), bf, True),
+                ((32, 6144), bf, True),
+                ((1, 6144), bf, False),  # the two-level kernel's rows
+                ((33, 6144), bf, False),  # above the bound
+                ((8, 6144), torch.float32, False),
+                ((8, 6016), bf, False),  # not 128-lane chunks per rank
+                ((8, 2, 3072), bf, False),
+            ):
+                with self.subTest(shape=shape, dtype=dtype):
+                    self.assertEqual(
+                        tl.twoshot_eligible(torch.zeros(shape, dtype=dtype)), want
+                    )
+        # The VMEM bound: 96 x 6144 bf16 is 1.18 MB per rank.
+        _, patches = self._ctx(128, ops={"twoshot": mock.Mock()})
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            self.assertTrue(tl.twoshot_eligible(torch.zeros(64, 6144, dtype=bf)))
+            self.assertFalse(tl.twoshot_eligible(torch.zeros(96, 6144, dtype=bf)))
+
+    def test_all_reduce_routes_by_rows(self):
+        one, two = mock.Mock(return_value="twolevel"), mock.Mock(return_value="twoshot")
+        original = mock.Mock(return_value="xla")
+        group, patches = self._ctx(16, ops={1: one, "twoshot": two})
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            for rows, want in (
+                (1, "twolevel"),
+                (6, "twoshot"),
+                (16, "twoshot"),
+                (24, "xla"),
+            ):
+                with self.subTest(rows=rows):
+                    x = torch.zeros(rows, 6144, dtype=torch.bfloat16)
+                    self.assertEqual(tl.all_reduce_around(original, group, x), want)
+            # Another group keeps its own all-reduce.
+            other = mock.Mock()
+            x = torch.zeros(6, 6144, dtype=torch.bfloat16)
+            self.assertEqual(tl.all_reduce_around(original, other, x), "xla")
+
+    def test_off_without_the_op(self):
+        original = mock.Mock(return_value="xla")
+        group, patches = self._ctx(0, ops={1: mock.Mock()})
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            x = torch.zeros(8, 6144, dtype=torch.bfloat16)
+            self.assertEqual(tl.all_reduce_around(original, group, x), "xla")
+
+    def test_register_builds_twoshot_only_above_the_two_level_rows(self):
+        for twoshot_rows, built in ((0, False), (1, False), (32, True)):
+            with (
+                self.subTest(twoshot_rows=twoshot_rows),
+                mock.patch.object(tl, "_MAX_ROWS", 1),
+                mock.patch.object(tl, "_TWOSHOT_MAX_ROWS", twoshot_rows),
+                mock.patch.object(tl, "_build", return_value="op"),
+                mock.patch.object(tl, "_build_ar_res", return_value="op"),
+                mock.patch(
+                    "sglang_tpu.twoshot_all_reduce.get_twoshot_all_reduce_op",
+                    return_value="twoshot-op",
+                ) as get_op,
+                mock.patch.dict(tl._OPS, {}, clear=True),
+                mock.patch.object(tl, "_READY", False),
+                mock.patch.object(tl, "_WORLD", 0),
+            ):
+                tl.register(16, 8)
+                self.assertEqual("twoshot" in tl._OPS, built)
+                self.assertEqual(get_op.called, built)
+                self.assertEqual(tl._WORLD, 16)
 
 
 class TestMergedMoeAllReduceDefault(CustomTestCase):
