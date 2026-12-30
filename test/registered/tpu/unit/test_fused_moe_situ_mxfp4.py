@@ -144,6 +144,39 @@ class TestFusedMoEMxfp4Situ(CustomTestCase):
         err = np.max(np.abs(wrong - ref)) / np.max(np.abs(ref))
         self.assertGreater(float(err), 0.1)
 
+    def test_kimi_k3_prefill_down_tile(self):
+        """Kimi-K3's prefill sizes (TP32 / EP8) take the pinned down-projection tile
+        instead of the default, and both tiles compute the same: empty and short
+        experts, one that ends at the tile and one over three tiles."""
+        from sglang_tpu.moe.pallas import gmm_v2 as g
+        from sglang_tpu.moe.pallas.fused_moe_op import _gmm2_tile_source
+
+        k, n, bf16 = 768, 3584, jnp.bfloat16
+        spec = jax.ShapeDtypeStruct
+        w2 = spec((112, k // 2, n), jnp.uint8)
+        w2_scale = spec((112, k // 32, 1, n), jnp.float32)
+        pinned = {
+            _gmm2_tile_source(spec((m, k), bf16), w2, w2_scale, 112, w2_packed=True)
+            for m in (1024 * 16, 4096 * 16)
+        }
+        self.assertEqual(pinned, {g.TileSizes(128, k, n)})
+
+        sizes = np.array([0, 1, 73, 54, 128, 0, 300, 20], np.int32)
+        rng = np.random.default_rng(3)
+        weights = rng.integers(0, 256, (len(sizes), k // 2, n), np.uint8)
+        scales = np.exp2(rng.integers(-9, -5, (len(sizes), k // 32, 1, n)))
+        x = jnp.asarray(rng.standard_normal((sizes.sum(), k)), bf16)
+        out, ref = (
+            g.gmm_v2(
+                x, jnp.asarray(weights), jnp.asarray(sizes),
+                jnp.asarray(scales, jnp.float32), tile_info=tiles,
+                preferred_element_type=bf16, packed_fp4=True,
+            )
+            for tiles in (*pinned, g.TileSizes(512, k, n // 2))
+        )  # fmt: skip
+        ref = np.asarray(ref.astype(jnp.float32))
+        _assert_close(self, np.asarray(out.astype(jnp.float32)), ref, 1e-2)
+
 
 if __name__ == "__main__":
     unittest.main()
