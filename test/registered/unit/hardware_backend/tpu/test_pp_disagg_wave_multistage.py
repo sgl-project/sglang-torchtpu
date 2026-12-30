@@ -8,6 +8,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from parameterized import parameterized
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -22,6 +24,7 @@ from sglang.srt.managers.utils import GenerationBatchResult  # noqa: E402
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
+from sglang_tpu.pp_scheduler import TpuPipelineTransport  # noqa: E402
 from sglang_tpu.pp_wave import PPWave  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -137,13 +140,13 @@ class Fabric:
         return SimpleNamespace(result=result)
 
 
-def stage(fabric, rank, mode, schedule):
+def stage(fabric, rank, mode, schedule, depth):
     scheduler = SchedulerPPMixin()
     # Every stage shares this process, so each thread reads its own topology.
     scheduler.test_parallel = SimpleNamespace(
         pp_size=fabric.size,
         pp_rank=rank,
-        pp_async_batch_depth=1,
+        pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
     )
     scheduler.pp_group = SimpleNamespace(
@@ -186,7 +189,7 @@ def stage(fabric, rank, mode, schedule):
         device=torch.device("cpu"),
         launcher=lambda x: fabric.launch(rank, x),
     )
-    scheduler._pp_init_wave = lambda: wave
+    scheduler._pp_init_wave = lambda: TpuPipelineTransport(wave, fabric.size + depth)
     scheduler._pp_send_pyobj_to_next_stage = lambda data, async_send=False: fabric.send(
         rank, "raw", data
     )
@@ -292,7 +295,9 @@ def stage(fabric, rank, mode, schedule):
         None,
     )
     scheduler._pp_prep_batch_result = lambda target, metadata, outputs: SimpleNamespace(
-        logits_output=None, next_token_ids=outputs["next_token_ids"]
+        logits_output=None,
+        routed_experts_output=None,
+        next_token_ids=outputs["next_token_ids"],
     )
 
     def process_batch(target, result):
@@ -318,7 +323,8 @@ def stage(fabric, rank, mode, schedule):
 
 
 class TestMultiStageDisaggregatedWave(unittest.TestCase):
-    def test_pp8_cold_start_lone_prompt_idle_restart_and_prebuilt(self):
+    @parameterized.expand([(1,), (2,)])
+    def test_pp8_cold_start_lone_prompt_idle_restart_and_prebuilt(self, depth):
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
             with self.subTest(mode=mode):
                 forward = (
@@ -334,7 +340,9 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                         + [forward]
                     )
                 fabric = Fabric(8)
-                stages = [stage(fabric, rank, mode, schedule) for rank in range(8)]
+                stages = [
+                    stage(fabric, rank, mode, schedule, depth) for rank in range(8)
+                ]
 
                 def run(scheduler):
                     stage_parallel.value = scheduler.test_parallel
@@ -357,7 +365,6 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                     # The PP loop fences on torch.accelerator.current_stream();
                     # CPU CI has no accelerator, so stub it like device_module.
                     patch.object(torch.accelerator, "current_stream"),
-                    patch.object(scheduler_pp_mixin, "_is_tpu", True),
                     patch.object(
                         scheduler_pp_mixin,
                         "get_parallel",

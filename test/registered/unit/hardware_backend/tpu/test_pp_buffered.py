@@ -8,8 +8,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from parameterized import parameterized
+
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import enter_scope, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
@@ -25,6 +27,7 @@ from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state imp
     SpecAuxHiddenStateConfig,
 )
 from sglang_tpu import pp_scheduler  # noqa: E402
+from sglang_tpu import pp_wire  # noqa: E402
 from sglang_tpu.compilation.bucketer import Bucketer  # noqa: E402
 from sglang_tpu.compilation.compiled_forward_shim import (  # noqa: E402
     _fit_pp_proxy_rows,
@@ -43,6 +46,7 @@ from sglang_tpu.pp_buffered import (  # noqa: E402
     Transport,
     hbm_reserve_bytes,
 )
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -337,6 +341,36 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         producer.join(timeout=10)
         self.assertEqual(queued, [0, 1, 2])
         handoff.close()
+        self.assertEqual(handoff.sent, 3)
+
+    def test_deferred_send_backpressure_allows_retirement_before_wait(self):
+        net = FakeNet()
+        gate = threading.Event()
+        handoff = make_handoff(0, 2, net, depth=2, send_gate=gate)
+        peer = FakeTransport(net, 11)
+        for transfer in range(1, 4):
+            peer.recv_list([torch.empty((8, HIDDEN))], src=10, tag=transfer)
+        queued = threading.Event()
+        retired = threading.Event()
+
+        def produce():
+            for step in range(3):
+                handoff.begin_iteration(True)
+                handoff.end_iteration(outgoing(0, step, 8, 0), wait_for_room=step < 2)
+            queued.set()
+            handoff.wait_send_slot()
+            retired.set()
+
+        producer = threading.Thread(target=produce)
+        producer.start()
+        try:
+            self.assertTrue(queued.wait(timeout=10))
+            self.assertFalse(retired.wait(timeout=0.1))
+        finally:
+            gate.set()
+            producer.join(timeout=10)
+            handoff.close()
+        self.assertTrue(retired.is_set())
         self.assertEqual(handoff.sent, 3)
 
     def test_aux_of_another_dtype_is_refused(self):
@@ -636,11 +670,11 @@ class TestPPBufferedHandoffProbe(unittest.TestCase):
         handoff = make_handoff(0, 2, FakeNet())
         patterns = {}
         for rank in range(256):
-            pattern = handoff._probe_pattern(rank, 64, 256, torch.float32)
-            # Every value survives bfloat16 unchanged, at any rank.
-            self.assertTrue(
-                torch.equal(pattern.to(torch.bfloat16).float(), pattern), rank
-            )
+            pattern = handoff._probe_pattern(rank, 64, 256, torch.bfloat16)
+            # Every value is a step of 1/128 in [1, 2), exact in bfloat16.
+            steps = (pattern.double() - 1) * 128
+            self.assertTrue(torch.equal(steps, steps.round()), rank)
+            self.assertTrue(torch.all((steps >= 0) & (steps < 128)), rank)
             patterns[rank] = pattern
         for rank in range(256):
             for other in range(rank + 1, min(rank + 128, 256)):
@@ -648,6 +682,19 @@ class TestPPBufferedHandoffProbe(unittest.TestCase):
         # A transposed square block does not compare equal.
         square = handoff._probe_pattern(15, 128, 128, torch.float32)
         self.assertFalse(torch.equal(square, square.t()))
+        # A tile permutation does not compare equal.
+        wide = handoff._probe_pattern(3, 256, 512, torch.float32)
+        swapped = pp_wire.from_wire_tiles(
+            pp_wire.to_wire_tiles(wide, pp_wire.ROW),
+            rows=256,
+            width=512,
+            order=pp_wire.COL,
+        )
+        self.assertFalse(torch.equal(swapped, wide))
+        # bfloat16: tiles 16 row tiles or 1 column tile apart still differ.
+        narrow = handoff._probe_pattern(3, 256, 512, torch.bfloat16)
+        self.assertFalse(torch.equal(narrow[:128], narrow[128:]))
+        self.assertFalse(torch.equal(narrow[:, :128], narrow[:, 128:256]))
 
 
 class TestPostingThread(unittest.TestCase):
@@ -801,7 +848,9 @@ class TestReceiveProxy(unittest.TestCase):
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(compile_policy=policy)
         )
-        handoff.rows_of = lambda batch: pp_scheduler.pp_forward_rows(scheduler, batch)
+        handoff.rows_of = lambda batch: pp_scheduler.pp_forward_rows(
+            scheduler.tp_worker.model_runner, batch
+        )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             reqs=[object(), object()],
@@ -824,11 +873,7 @@ class TestReceiveProxy(unittest.TestCase):
     def test_decode_rows_follow_the_batch_size(self):
         policy = Mock()
         policy.forward_rows.return_value = 8
-        scheduler = SimpleNamespace(
-            tp_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(compile_policy=policy)
-            ),
-        )
+        model_runner = SimpleNamespace(compile_policy=policy)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             reqs=[object()] * 5,
@@ -836,7 +881,7 @@ class TestReceiveProxy(unittest.TestCase):
             extend_num_tokens=None,
             spec_info=None,
         )
-        self.assertEqual(pp_scheduler.pp_forward_rows(scheduler, batch), 8)
+        self.assertEqual(pp_scheduler.pp_forward_rows(model_runner, batch), 8)
         policy.forward_rows.assert_called_once_with(ForwardMode.DECODE, 5, 5, None)
 
 
@@ -867,6 +912,8 @@ class TestBufferedHandoffWiring(unittest.TestCase):
             )
         )
         policy.model_runner = scheduler.tp_worker.model_runner
+        scheduler.scheduler_extension = TpuSchedulerExtension()
+        scheduler.pp_loop_size = 2
         return scheduler, policy
 
     def _no_cross_rank_padding(self):
@@ -902,12 +949,38 @@ class TestBufferedHandoffWiring(unittest.TestCase):
     def test_wave_stays_the_default(self):
         scheduler, _ = self._scheduler()
         with (
+            # An exported table would need the buffered hand-off.
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
             patch.object(pp_scheduler, "build_pp_buffered_handoff") as handoff,
             patch.object(pp_scheduler, "build_pp_wave") as wave,
         ):
             scheduler._pp_init_wave()
         handoff.assert_not_called()
         wave.assert_called_once()
+
+    def test_a_table_without_the_buffered_handoff_is_refused(self):
+        scheduler, _ = self._scheduler()
+        runner = scheduler.tp_worker.model_runner
+        # An opted-in model at a width the wire carries: the table is enabled.
+        runner.model.pp_wire_tiles = True
+        runner.model_config.hidden_size = WIDE
+        # Enabled, and refused as malformed (the reason is in the message).
+        for table, message in (
+            ("*:row", r"HANDOFF$"),
+            ("0:row", r"HANDOFF \(SGLANG_TPU_PP_WIRE_TILES entry '0:row'"),
+        ):
+            with (
+                tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(False),
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table),
+                patch.object(pp_scheduler, "build_pp_buffered_handoff") as handoff,
+                patch.object(pp_scheduler, "build_pp_wave") as wave,
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "needs SGLANG_TPU_ENABLE_PP_BUFFERED_" + message
+                ):
+                    scheduler._pp_init_wave()
+            handoff.assert_not_called()
+            wave.assert_not_called()
 
     def test_buffered_refuses_dp_attention_and_prefill_cp(self):
         scheduler, _ = self._scheduler()
@@ -955,6 +1028,524 @@ class TestBufferedHandoffWiring(unittest.TestCase):
             self.assertEqual(buffered_proxy[name].dtype, torch.float32)
             # The wave warms row views of its full-height buffer.
             self.assertIsNotNone(wave_proxy[name]._base)
+
+
+WIDE = 256  # a hidden size the tile-ordered wire accepts (a multiple of 128)
+
+
+def _distinct(rows, width, step=0):
+    """Values that differ at every element and are not 128-periodic."""
+    n = torch.arange(rows * width, dtype=torch.float64)
+    return (
+        (torch.remainder(n * 7919 + step * 104729, 1000003) / 8)
+        .float()
+        .reshape(rows, width)
+    )
+
+
+class TestWireTilesMaps(unittest.TestCase):
+    @parameterized.expand(
+        [
+            (f"{order}_{rows}x{width}", order, rows, width)
+            for order, rows in ((pp_wire.ROW, 8), (pp_wire.ROW, 64), (pp_wire.COL, 128))
+            for width in (128, 384)
+        ]
+    )
+    def test_maps_are_exact_inverse_permutations(self, _, order, rows, width):
+        x = _distinct(rows, width)
+        w = pp_wire.to_wire_tiles(x, order)
+        self.assertEqual(tuple(w.shape), (rows * width // 128, 128))
+        back = pp_wire.from_wire_tiles(w, rows=rows, width=width, order=order)
+        self.assertTrue(torch.equal(back, x), (order, rows, width))
+        self.assertTrue(torch.equal(w.flatten().sort()[0], x.flatten().sort()[0]))
+
+    def test_rows_of_the_wire_follow_tile_order(self):
+        rows, width = 16, 384
+        x = _distinct(rows, width)
+        row = pp_wire.to_wire_tiles(x, pp_wire.ROW)
+        # Row tile i, column tile j, sublane k sits at wire row (i * 3 + j) * 8 + k.
+        self.assertTrue(torch.equal(row[(1 * 3 + 2) * 8 + 5], x[8 + 5, 256:384]))
+        x = _distinct(256, width)
+        col = pp_wire.to_wire_tiles(x, pp_wire.COL)
+        # Column-major tiles: 8 hidden columns by 128 tokens, hidden-tile major.
+        self.assertTrue(torch.equal(col[(2 * 2 + 1) * 8 + 3], x[128:256, 2 * 8 + 3]))
+
+
+class TestWireTilesOrder(unittest.TestCase):
+    def setUp(self):
+        # Only the buffered hand-off carries a tile-ordered wire.
+        enter_scope(self, tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
+
+    def test_plain_wire_without_the_handoff_or_at_a_refused_width(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            self.assertEqual(pp_wire.wire_tiles_order(512, 256), pp_wire.ROW)
+            # At 128 columns the plain wire is already tile-ordered
+            # (wire_width_refusal); warmup must not trace an encode there.
+            self.assertIsNone(pp_wire.wire_tiles_order(16, 128))
+            self.assertIsNone(pp_wire.proxy_wire_shape(16, 128))
+            with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(False):
+                self.assertIsNone(pp_wire.wire_tiles_order(512, 256))
+                self.assertIsNone(pp_wire.proxy_wire_shape(512, 256))
+
+    def test_table_default_and_divisibility(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col, *:row"):
+            self.assertTrue(pp_wire.wire_tiles_configured())
+            # 1: the default tiles every multiple of 8; one row travels plain.
+            self.assertEqual(pp_wire.probe_row_counts(8192), (1, 512, 8192))
+            self.assertEqual(pp_wire.wire_tiles_order(8192, 8192), pp_wire.COL)
+            self.assertEqual(pp_wire.wire_tiles_order(4096, 8192), pp_wire.ROW)
+            # Row tiles need rows % 8, and any order a width divisible by 128.
+            self.assertIsNone(pp_wire.wire_tiles_order(12, 8192))
+            self.assertIsNone(pp_wire.wire_tiles_order(64, 100))
+        # With every count up to 512 listed, the default is probed above 512;
+        # the smallest "off" entry stands for the plain wire.
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(
+            "128:off,256:off,384:off,512:off,*:col"
+        ):
+            self.assertEqual(pp_wire.probe_row_counts(1024), (128, 640))
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("64:col"):
+            self.assertIsNone(pp_wire.wire_tiles_order(64, 256))  # col needs rows % 128
+            self.assertIsNone(pp_wire.wire_tiles_order(128, 256))  # no default
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
+            self.assertFalse(pp_wire.wire_tiles_configured())
+            self.assertIsNone(pp_wire.wire_tiles_order(8192, 8192))
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:off,*:off"):
+            self.assertFalse(pp_wire.wire_tiles_configured())
+
+    @parameterized.expand(
+        [
+            (spec,)
+            for spec in (
+                "8192",
+                "8192:diag",
+                "*:col:row",
+                "x:row",
+                "64:row,064:col",
+                "0:row",
+                # The table has entries only, no tag fields.
+                "compiler=0123456789ab;8192:col",
+                ";8192:col",
+            )
+        ]
+    )
+    def test_malformed_table_is_refused(self, spec):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+            with self.assertRaisesRegex(ValueError, "SGLANG_TPU_PP_WIRE_TILES"):
+                pp_wire.wire_tiles_configured()
+            # Forwards and warmup trace the plain wire until the scheduler
+            # refuses the table on every rank together.
+            self.assertIsNone(pp_wire.wire_tiles_order(8, 256))
+
+    def test_probe_takes_each_orders_smallest_and_largest_entry(self):
+        table = "8192:col,4096:col,7680:row,7168:row,1024:row,512:off,*:row"
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table):
+            # 504: the largest unlisted multiple of 8 up to 512 for the default;
+            # 512: the "off" entry, for the plain wire.
+            self.assertEqual(
+                pp_wire.probe_row_counts(8192), (504, 512, 1024, 4096, 7680, 8192)
+            )
+            self.assertEqual(pp_wire.probe_row_counts(6000), (504, 512, 1024, 4096))
+        # Counts that do not tile in their order travel plain: probed as the
+        # plain wire's count, never as a col count.
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("129:col,8192:col,8193:col"):
+            self.assertEqual(pp_wire.probe_row_counts(9000), (129, 8192))
+
+    def test_probe_keeps_one_plain_count(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("512:row,128:off"):
+            self.assertEqual(pp_wire.probe_row_counts(8192), (128, 512))
+        # No off entry and no default: an unlisted count near 512 travels plain.
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col"):
+            self.assertEqual(pp_wire.probe_row_counts(8192), (512, 8192))
+
+    def test_a_compiled_forward_reads_the_order_on_the_host(self):
+        # An opted-in forward asks for the order inside torch.compile.
+        def forward(x):
+            rows, width = x.shape[0], x.shape[1]
+            order = pp_wire.wire_tiles_order(rows, width)
+            if order is None:
+                return x, x
+            wire = pp_wire.to_wire_tiles(x, order)
+            back = pp_wire.from_wire_tiles(wire, rows=rows, width=width, order=order)
+            return wire.reshape(pp_wire.wire_tiles_shape(rows, width)), back
+
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+        # Static shapes, as the decoder compile policy compiles: each bucket
+        # traces with its own row count.
+        compiled = torch.compile(
+            forward, fullgraph=True, backend="eager", dynamic=False
+        )
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col,*:row"):
+            for rows, order in ((16, pp_wire.ROW), (8192, pp_wire.COL)):
+                x = _distinct(rows, WIDE)
+                wire, back = compiled(x)
+                self.assertTrue(torch.equal(wire, pp_wire.to_wire_tiles(x, order)))
+                self.assertTrue(torch.equal(back, x))
+
+
+def make_wide_handoff(rank, size, net, *, max_rows=256, wire_tiles=True, num_aux=0):
+    return PPBufferedHandoff(
+        rank=rank,
+        size=size,
+        pp_ranks=tuple(range(10, 10 + size)),
+        hidden=WIDE,
+        num_aux=num_aux,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        max_rows=max_rows,
+        transport=FakeTransport(net, 10 + rank),
+        wire_tiles=wire_tiles,
+    )
+
+
+def run_wide_stage(handoff, schedule, received, errors):
+    """A stage whose model hands on, and takes, the tile-ordered activation."""
+    try:
+        if not handoff.probe():
+            raise AssertionError(f"stage {handoff.rank}: self-test failed")
+        for step, rows in enumerate(schedule):
+            handoff.begin_iteration(True)
+            got = handoff.receive(rows)
+            if got is not None:
+                hidden = got["hidden_states"]
+                order = pp_wire.wire_tiles_order(rows, WIDE)
+                if order is not None:
+                    if tuple(hidden.shape) != pp_wire.wire_tiles_shape(rows, WIDE):
+                        raise AssertionError(
+                            f"not a wire tensor: {tuple(hidden.shape)}"
+                        )
+                    hidden = pp_wire.from_wire_tiles(
+                        hidden, rows=rows, width=WIDE, order=order
+                    )
+                received.append((step, hidden + got["residual"]))
+            out = None
+            if handoff.rank != handoff.last:
+                x = _distinct(rows, WIDE, step=100 * handoff.rank + step)
+                order = pp_wire.wire_tiles_order(rows, WIDE)
+                out = {
+                    "hidden_states": x
+                    if order is None
+                    else pp_wire.to_wire_tiles(x, order)
+                }
+            handoff.end_iteration(out)
+        handoff.close()
+    except BaseException as exc:  # surfaced by the test thread
+        errors.append(exc)
+
+
+class TestWireTilesHandoff(unittest.TestCase):
+    def setUp(self):
+        enter_scope(self, tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
+
+    def _run(self, handoffs, schedule):
+        received = [[] for _ in handoffs]
+        errors = []
+        threads = [
+            threading.Thread(
+                target=run_wide_stage, args=(h, schedule, received[r], errors)
+            )
+            for r, h in enumerate(handoffs)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertFalse(any(t.is_alive() for t in threads), "a stage hung")
+        return received, errors
+
+    def test_tiled_and_plain_row_counts_arrive_exact(self):
+        schedule = [128, 16, 12, 256, 8]
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("128:col,256:col,*:row"):
+            net = FakeNet()
+            handoffs = [make_wide_handoff(r, 3, net) for r in range(3)]
+            # The explicit col entries, and the default row order at 248, the
+            # largest unlisted multiple of 8 up to min(512, max_rows).
+            # One row, which does not tile, for the plain wire.
+            self.assertEqual(pp_wire.probe_row_counts(256), (1, 128, 248, 256))
+            self.assertEqual(handoffs[0].probe_rows(), (1, 128, 248, 256))
+            received, errors = self._run(handoffs, schedule)
+        self.assertEqual(errors, [])
+        self.assertEqual(net.posted, {}, "receives left unmatched")
+        for rank in (1, 2):
+            for step, got in received[rank]:
+                want = _distinct(schedule[step], WIDE, step=100 * (rank - 1) + step)
+                self.assertTrue(torch.equal(got, want), (rank, step))
+
+    def test_probe_fails_when_peers_disagree_on_the_order(self):
+        class OtherOrder(PPBufferedHandoff):
+            def _tiles(self, rows):
+                order = super()._tiles(rows)
+                return pp_wire.ROW if order == pp_wire.COL else order
+
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("128:col,*:row"):
+            net = FakeNet()
+            sender = make_wide_handoff(0, 2, net)
+            receiver = OtherOrder(
+                rank=1,
+                size=2,
+                pp_ranks=(10, 11),
+                hidden=WIDE,
+                num_aux=0,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                max_rows=256,
+                transport=FakeTransport(net, 11),
+                wire_tiles=True,
+            )
+            waited = []
+            landed = receiver._transport.wait_landed
+            receiver._transport.wait_landed = lambda x: (waited.append(x), landed(x))
+            verdicts = [None, None]
+            probe_rows = receiver.probe_rows()
+
+            def probe(r, h):
+                verdicts[r] = h.probe()
+
+            threads = [
+                threading.Thread(target=probe, args=(r, h))
+                for r, h in enumerate((sender, receiver))
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+        self.assertEqual(verdicts, [True, False])
+        # Receives after the mismatch are still waited on.
+        self.assertEqual(len(waited), len(probe_rows))
+        self.assertEqual(net.posted, {}, "receives left unmatched")
+
+    def test_plain_activation_at_a_tiled_row_count_is_refused(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            handoff = make_wide_handoff(0, 2, FakeNet())
+            with self.assertRaisesRegex(RuntimeError, "wire takes"):
+                handoff._logical_rows(torch.zeros(16, WIDE))
+            self.assertEqual(handoff._logical_rows(torch.zeros(32, 128)), 16)
+            # 3 rows do not tile, so they travel plain and a wire shape is refused.
+            self.assertEqual(handoff._logical_rows(torch.zeros(3, WIDE)), 3)
+            with self.assertRaisesRegex(RuntimeError, "wire takes"):
+                handoff._logical_rows(torch.zeros(6, 128))
+
+    def test_residual_next_to_a_wire_activation_is_refused(self):
+        handoff = make_wide_handoff(0, 2, FakeNet())
+        with self.assertRaisesRegex(ValueError, "residual"):
+            handoff.merge(
+                {
+                    "hidden_states": torch.zeros(32, 128),
+                    "residual": torch.zeros(16, WIDE),
+                }
+            )
+
+    def test_warmup_skips_the_tiled_activation(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            handoff = make_wide_handoff(1, 3, FakeNet())
+            flushed = []
+            handoff._transport.flush = lambda tensors: flushed.append(list(tensors))
+            handoff.warmup_merge([16, 12])
+        # 16 rows tile: nothing to compile; 12 rows travel plain: send and receive.
+        self.assertEqual([len(f) for f in flushed], [0, 2])
+
+    def test_warmup_of_a_tiled_bucket_compiles_only_the_aux_copies(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            handoff = make_wide_handoff(1, 3, FakeNet(), num_aux=2)
+            merge = Mock(wraps=handoff.merge)
+            handoff.merge = merge
+            flushed = []
+            handoff._transport.flush = lambda tensors: flushed.append(list(tensors))
+            handoff.warmup_merge([16])
+        # The aux slots' outgoing and incoming wire copies; no activation sum.
+        merge.assert_not_called()
+        self.assertEqual([len(f) for f in flushed], [2])
+
+    @parameterized.expand([(f"hidden_{HIDDEN}", HIDDEN), ("hidden_128", 128)])
+    def test_hidden_not_a_multiple_of_128_above_it_is_refused(self, _, hidden):
+        with self.assertRaisesRegex(ValueError, "multiple of 128"):
+            PPBufferedHandoff(
+                rank=0,
+                size=2,
+                pp_ranks=(10, 11),
+                hidden=hidden,
+                num_aux=0,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                max_rows=64,
+                transport=FakeTransport(FakeNet(), 10),
+                wire_tiles=True,
+            )
+
+    @parameterized.expand(
+        [
+            ("another_table", ("*:col", "*:col", 64, None), True, None),
+            ("another_max_rows", ("*:row", "*:row", 128, None), True, None),
+            # Only the peer refuses; the tables in force match (both off).
+            ("peer_refuses", ("*:row", "", 64, "no opt-in"), False, None),
+            # Every rank refuses the same table: all of them stop together.
+            ("every_rank_refuses", ("*:row", "", 64, "no opt-in"), False, "no opt-in"),
+        ]
+    )
+    def test_ranks_that_disagree_or_refuse_fail_before_probing(
+        self, _, peer, wire_tiles, error
+    ):
+        from sglang_tpu import pp_buffered
+
+        def gather(out, obj, group):
+            # Raw table, table in force, max_rows, refusal.
+            self.assertEqual(obj[2], 64)
+            out[:] = [obj, peer]
+
+        group = SimpleNamespace(rank_in_group=0, world_size=2, ranks=[0, 1])
+        world = SimpleNamespace(world_size=2, cpu_group=None)
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            with (
+                patch("torch.distributed.all_gather_object", side_effect=gather),
+                patch.object(PPBufferedHandoff, "probe") as probe,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "disagree on or refuse"):
+                    pp_buffered.build_pp_buffered_handoff(
+                        group,
+                        world_group=world,
+                        max_rows=64,
+                        hidden=WIDE,
+                        dtype=torch.float32,
+                        device=torch.device("cpu"),
+                        depth=2,
+                        rows_of=lambda batch: 0,
+                        wire_tiles=wire_tiles,
+                        wire_tiles_error=error,
+                    )
+                probe.assert_not_called()
+
+    def _build(self, peer_verdict):
+        from sglang_tpu import pp_buffered
+
+        def gather(out, obj, group):
+            # The wire-state gather echoes this rank; the verdict gather adds
+            # the peer's self-test verdict.
+            out[:] = [obj, obj if isinstance(obj, tuple) else peer_verdict]
+
+        group = SimpleNamespace(rank_in_group=0, world_size=2, ranks=[0, 1])
+        world = SimpleNamespace(world_size=2, cpu_group=None)
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"),
+            patch("torch.distributed.all_gather_object", side_effect=gather),
+            patch.object(PPBufferedHandoff, "probe", return_value=True) as probe,
+        ):
+            handoff = pp_buffered.build_pp_buffered_handoff(
+                group,
+                world_group=world,
+                max_rows=64,
+                hidden=WIDE,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                depth=2,
+                rows_of=lambda batch: 0,
+                wire_tiles=True,
+            )
+        probe.assert_called_once()
+        return handoff
+
+    def test_ranks_that_agree_build_the_tiled_handoff(self):
+        self.assertTrue(self._build(peer_verdict=True).wire_tiles)
+
+    def test_a_peers_failed_self_test_fails_this_rank(self):
+        with self.assertRaisesRegex(RuntimeError, "self-test failed"):
+            self._build(peer_verdict=False)
+
+
+class TestWireTilesWiring(unittest.TestCase):
+    def test_status_names_why_a_rank_refuses_the_table(self):
+        supporting = SimpleNamespace(pp_wire_tiles=True)
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
+            self.assertEqual(
+                pp_scheduler._wire_tiles_status(supporting, WIDE), (False, None)
+            )
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            self.assertEqual(
+                pp_scheduler._wire_tiles_status(supporting, WIDE), (True, None)
+            )
+            status = pp_scheduler._wire_tiles_status(SimpleNamespace(), WIDE)
+            self.assertFalse(status.enabled)
+            self.assertIn("pp_wire_tiles", status.refusal)
+            status = pp_scheduler._wire_tiles_status(supporting, 128)
+            self.assertIn("multiple of 128", status.refusal)
+
+    @parameterized.expand(
+        [("bad_entry", "0:row"), ("tag_field", "compiler=0123456789ab;*:row")]
+    )
+    def test_a_malformed_table_is_refused_not_turned_off(self, _, spec):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+            status = pp_scheduler._wire_tiles_status(
+                SimpleNamespace(pp_wire_tiles=True), WIDE
+            )
+        self.assertFalse(status.enabled)
+        self.assertIn("SGLANG_TPU_PP_WIRE_TILES", status.refusal)
+
+    def test_shim_accepts_the_wire_activation_at_the_padded_rows(self):
+        wire = PPProxyTensors(
+            {"hidden_states": torch.zeros(32, 128), "residual": torch.zeros(16, WIDE)}
+        )
+        with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+                self.assertIs(_fit_pp_proxy_rows(wire, torch.zeros(16), None), wire)
+            # Without an order for 16 rows the wire shape is a row mismatch.
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
+                with self.assertRaisesRegex(ValueError, "buffered hand-off"):
+                    _fit_pp_proxy_rows(wire, torch.zeros(16), None)
+            # A malformed table passes a plain proxy through warmup; the
+            # scheduler refuses the table on every rank together.
+            plain = PPProxyTensors(
+                {
+                    "hidden_states": torch.zeros(16, WIDE),
+                    "residual": torch.zeros(16, WIDE),
+                }
+            )
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("16:diag"):
+                self.assertIs(_fit_pp_proxy_rows(plain, torch.zeros(16), None), plain)
+
+    def test_warmup_proxy_is_wire_shaped_at_tiled_buckets(self):
+        policy = DecoderTpuCompilePolicy(
+            t_bucketer=Bucketer(name="Token", buckets=[64, 256]),
+            b_bucketer=Bucketer(name="Bs", buckets=[1, 32]),
+        )
+        policy.model_runner = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=False),
+            model_config=SimpleNamespace(hidden_size=WIDE),
+            spec_aux_config=SpecAuxHiddenStateConfig(),
+            model=SimpleNamespace(pp_transfer_dtype=torch.float32, pp_wire_tiles=True),
+            dtype=torch.bfloat16,
+            device="cpu",
+        )
+        with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("64:row"):
+                tiled = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+                plain = policy._pp_warmup_kwargs(256)["pp_proxy_tensors"]
+        self.assertEqual(tuple(tiled["hidden_states"].shape), (128, 128))
+        self.assertEqual(tuple(tiled["residual"].shape), (64, WIDE))
+        self.assertEqual(tuple(plain["hidden_states"].shape), (256, WIDE))
+
+    def test_warmup_proxy_takes_the_transfer_width_and_ignores_a_bad_table(self):
+        policy = DecoderTpuCompilePolicy(
+            t_bucketer=Bucketer(name="Token", buckets=[64, 256]),
+            b_bucketer=Bucketer(name="Bs", buckets=[1, 32]),
+        )
+        # An mHC model hands on every stream: 4 x WIDE columns.
+        policy.model_runner = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=False),
+            model_config=SimpleNamespace(hidden_size=WIDE, hc_hidden_size=4 * WIDE),
+            spec_aux_config=SpecAuxHiddenStateConfig(),
+            model=SimpleNamespace(pp_transfer_dtype=torch.float32, pp_wire_tiles=True),
+            dtype=torch.bfloat16,
+            device="cpu",
+        )
+        with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("64:row"):
+                tiled = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+            # A malformed table warms the plain shape instead of raising here:
+            # the scheduler refuses it on every rank together.
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("64:diag"):
+                plain = policy._pp_warmup_kwargs(64)["pp_proxy_tensors"]
+        self.assertEqual(tuple(tiled["hidden_states"].shape), (512, 128))
+        self.assertEqual(tuple(tiled["residual"].shape), (64, 4 * WIDE))
+        self.assertEqual(tuple(plain["hidden_states"].shape), (64, 4 * WIDE))
 
 
 if __name__ == "__main__":

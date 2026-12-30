@@ -247,17 +247,12 @@ class _ProfilerBase(ABC):
     @staticmethod
     def create(activities, with_stack, record_shapes, **kwargs):
         inners = []
+        wants_torch_profiler = ("CPU" in activities) or ("GPU" in activities)
         if current_platform.is_out_of_tree():
-            if current_platform.get_torch_profiler_activity_str() in activities:
-                inners.append(
-                    _ProfilerTorch(
-                        **kwargs,
-                        activities=activities,
-                        with_stack=with_stack,
-                        record_shapes=record_shapes,
-                    )
-                )
-        if ("CPU" in activities) or ("GPU" in activities):
+            wants_torch_profiler = wants_torch_profiler or (
+                current_platform.get_torch_profiler_activity_str() in activities
+            )
+        if wants_torch_profiler:
             inners.append(
                 _ProfilerTorch(
                     **kwargs,

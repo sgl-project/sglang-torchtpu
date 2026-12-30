@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 import torch
@@ -39,6 +40,40 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def get_shared_slice_bootstrap() -> Any | None:
+    """Return the installed shared-slice bootstrap plugin, if any."""
+    eps = list(entry_points(group="sglang_tpu.shared_slice_bootstrap"))
+    if not eps:
+        return None
+    if len(eps) > 1:
+        names = [ep.name for ep in eps]
+        raise RuntimeError(
+            f"Multiple 'sglang_tpu.shared_slice_bootstrap' plugins installed: {names}"
+        )
+    return eps[0].load()()
+
+
+def _discover_weight_update_handlers() -> dict:
+    handlers: dict[str, Callable[..., Any]] = {}
+    for ep in entry_points(group="sglang_tpu.weight_update_handlers"):
+        provided = ep.load()()
+        overlap = set(handlers).intersection(provided)
+        if overlap:
+            raise RuntimeError(
+                f"Duplicate weight-update handlers from entry point {ep.name!r}: {sorted(overlap)}"
+            )
+        handlers.update(provided)
+    return handlers
+
+
+def _discover_weight_update_receiver(backend: str, *, tp_rank: int):
+    for ep in entry_points(group="sglang_tpu.weight_update_receivers"):
+        receiver = ep.load()(backend, tp_rank=tp_rank)
+        if receiver is not None:
+            return receiver
+    return None
+
+
 # Platform discovery runs before worker bootstrap configures torch_tpu.
 rank_slice = LazyImport("sglang_tpu.rank_local", "rank_slice")
 traced_rank = LazyImport("sglang_tpu.rank_local", "traced_rank")
@@ -47,6 +82,8 @@ _ReplicaGroupCoordinator = LazyImport(
 )
 # The resolving view imports the platform registry, which is still discovering us.
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
+# The published device bag, read by the launch hooks after publish.
+_launch_device = LazyImport("sglang.srt.runtime_context", "get_device")
 
 _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
 _TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE = "tpu.hicache_io_backend"
@@ -228,6 +265,24 @@ def _validate_startup_cleanup_control(server_args, previous):
         )
 
 
+@register_resolution_hook("handle_pd_disaggregation")
+def _default_free_swa_slots_on_tpu(server_args, previous):
+    """Keep out-of-window SWA slot freeing on for TPU.
+
+    Why: upstream muse_spark_hook sets FREE_OUT_OF_WINDOW_SLOTS=False when unset;
+    on TPU, long chunked prefills then hold out-of-window SWA slots until the next
+    stride checkpoint and stall tight --swa-full-tokens-ratio budgets.
+    How: handle_pd_disaggregation runs directly before apply_muse_spark_env_defaults,
+    which only writes unset fields; setting True here keeps the EnvBool(True)
+    default for TPU without affecting non-Muse readers or explicit overrides.
+    Remove when: upstream scopes that Muse Spark default by platform.
+    """
+    previous(server_args)
+    field = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    if _resolving_view(server_args).device == "tpu" and not field.is_set():
+        field.set(True)
+
+
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
@@ -377,6 +432,31 @@ def _check_block_major_disaggregation(cfg) -> None:
             "SGLANG_TPU_USE_BLOCK_MAJOR_KV pairs a pipeline prefill only with a "
             "decode pipeline of the same stage layout; unset "
             "SGLANG_RAIDEN_PIPELINE_TRANSFER or SGLANG_TPU_USE_BLOCK_MAJOR_KV."
+        )
+
+
+def _uses_true_on_policy() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get()
+
+
+def _check_true_on_policy_supported(server_args) -> None:
+    """Refuses configurations the batch-invariant kernels do not cover."""
+    from sglang.srt.arg_groups.overrides import attention_backends_of, resolving_view
+
+    cfg = resolving_view(server_args)
+    # Only batched RPA takes the pinned KV block (rl/true_on_policy/hooks.py pin_kv_block).
+    for backend in (cfg.attention_backend, *attention_backends_of(cfg)):
+        if backend != "pallas_tpu_rpa_batched":
+            raise ValueError(
+                "SGLANG_TPU_ENABLE_TRUE_ON_POLICY requires the pallas_tpu_rpa_batched "
+                f"attention backend for prefill and decode; got {backend!r}."
+            )
+    if cfg.tp_size != 1:
+        raise ValueError(
+            "SGLANG_TPU_ENABLE_TRUE_ON_POLICY serves --tp-size 1 only; got "
+            f"--tp-size {cfg.tp_size}."
         )
 
 
@@ -1204,6 +1284,33 @@ def _register_attention_backends() -> None:
         vision_attention_cls = VisionTpuSplashAttention
     register_vision_attention_backend("tpu", vision_attention_cls)
 
+    # Linear attention: the Pallas GDN and KDA backends replace core's classes
+    # (keyed by their qualified names) for hybrid GDN and KDA models.
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_linear_attention_backend,
+    )
+
+    def create_tpu_gdn_backend(runner):
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+
+        return TpuGDNAttnBackend(runner)
+
+    def create_tpu_kda_backend(runner):
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+        return TpuKDAAttnBackend(runner)
+
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        create_tpu_gdn_backend,
+        "tpu",
+    )
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend",
+        create_tpu_kda_backend,
+        "tpu",
+    )
+
 
 def _register_models() -> None:
     """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
@@ -1525,6 +1632,64 @@ class TpuSRTPlatform(SRTPlatform):
 
         return rewrites_host_order(resolving_view(server_args))
 
+    # Launch hooks: each keeps the resolved --device gate core applied before
+    # the seam, so a launch whose device is not "tpu" gets the core defaults.
+
+    def prepare_launch(self, server_args: ServerArgs) -> None:
+        if _resolving_view(server_args).device != "tpu":
+            return super().prepare_launch(server_args)
+        from sglang_tpu.node_normalization import prepare_tpu_environment
+
+        prepare_tpu_environment(server_args)
+
+    def get_follower_serving_context(
+        self, server_args: ServerArgs, *, reserved_metrics_socket=None
+    ) -> AbstractContextManager[bool]:
+        if _launch_device().device != "tpu":
+            return super().get_follower_serving_context(
+                server_args, reserved_metrics_socket=reserved_metrics_socket
+            )
+        from sglang_tpu.leader_forwarding import forward_normalized_leader
+
+        return forward_normalized_leader(
+            server_args, reserved_metrics_socket=reserved_metrics_socket
+        )
+
+    def get_ray_device_key(self) -> str:
+        if _launch_device().device != "tpu":
+            return super().get_ray_device_key()
+        # Ray advertises TPU hosts as the custom resource "TPU" (and 0 GPU).
+        return "TPU"
+
+    def get_ray_actor_options(self, server_args: ServerArgs) -> dict[str, Any]:
+        if _launch_device().device != "tpu":
+            return super().get_ray_actor_options(server_args)
+        from sglang_tpu.ray_utils import tpu_actor_runtime_env
+
+        return tpu_actor_runtime_env(server_args)
+
+    def prepare_ray_launch(
+        self, server_args: ServerArgs, *, nnodes: int
+    ) -> tuple[ServerArgs, int]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu"):
+            return super().prepare_ray_launch(server_args, nnodes=nnodes)
+        from sglang_tpu.ray_utils import prepare_tpu_ray_launch
+
+        return prepare_tpu_ray_launch(server_args, nnodes)
+
+    def get_ray_bundle_order(
+        self, placement_group, nnodes: int
+    ) -> Optional[tuple[list[int], str]]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu" and nnodes > 1):
+            return super().get_ray_bundle_order(placement_group, nnodes)
+        # Slicebuilder endpoints and MASTER_ADDR follow physical TPU_WORKER_ID
+        # order, which Ray bundle indices do not; probe and order by it.
+        from sglang_tpu.ray_utils import order_tpu_bundles_by_worker_id
+
+        return order_tpu_bundles_by_worker_id(placement_group, nnodes)
+
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
         # through the live declaration view, this hook's own declarations included.
@@ -1555,6 +1720,7 @@ class TpuSRTPlatform(SRTPlatform):
                 "--enable-page-major-kv-layout is a CUDA-only layout flag and is "
                 "not supported on TPU."
             )
+        shared_slice.validate_multi_engine_launch(cfg)
         if cfg.pp_size > 1:
             _validate_pipeline_parallel_args(server_args)
         _resolve_tpu_disagg_transfer_backend(server_args)
@@ -1771,6 +1937,8 @@ class TpuSRTPlatform(SRTPlatform):
             _pin_req_to_token_on_host("--attention-backend flywheel")
         if _uses_block_major_kv():
             _check_block_major_supported(server_args)
+        if _uses_true_on_policy():
+            _check_true_on_policy_supported(server_args)
         _resolve_unified_kv_pool(server_args)
 
     # ------------------------------------------------------------------
@@ -1800,6 +1968,16 @@ class TpuSRTPlatform(SRTPlatform):
     def get_default_vision_attention_backend(self) -> str:
         # Registered by _register_attention_backends().
         return "tpu"
+
+    def get_scheduler_extension_cls(self) -> type:
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        return TpuSchedulerExtension
+
+    def get_mm_embed_policy_cls(self, *, default: type) -> type:
+        from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
+
+        return TpuMultimodalEmbedPolicy
 
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
@@ -1916,16 +2094,10 @@ class TpuSRTPlatform(SRTPlatform):
             )
 
     def get_weight_update_handlers(self) -> dict:
-        from sglang_tpu.rl.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
-
-        return WEIGHT_UPDATE_HANDLERS
+        return _discover_weight_update_handlers()
 
     def create_weight_update_receiver(self, backend: str, *, tp_rank: int):
-        from sglang_tpu import shared_slice
-
-        if backend != shared_slice.BACKEND_NAME:
-            return None
-        return shared_slice.receiver(tp_rank)
+        return _discover_weight_update_receiver(backend, tp_rank=tp_rank)
 
     def get_mamba_pool_cls(self) -> type:
         # Hybrid GDN models (Qwen3.5 / Qwen3-Next) store their recurrent state
@@ -1981,6 +2153,35 @@ class TpuSRTPlatform(SRTPlatform):
         if issubclass(host_cls, (TpuDMAHostKVPool, TpuFusedMHATokenToKVPoolHost)):
             return host_cls
         return None
+
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        # torch_tpu and the TPU DMA backends have no per-layer device streams;
+        # their controllers gate the whole forward on one reload event.
+        if io_backend == "torch_tpu":
+            from sglang_tpu.tpu_cache_controller import TpuHiCacheController
+
+            return TpuHiCacheController
+        if is_tpu_dma_hicache_backend(io_backend):
+            from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+
+            return TpuDMAHiCacheController
+        return None
+
+    def get_hicache_radix_cache_factory(self, ctx):
+        # torch_tpu's HiCache data plane (TpuHiCacheController) lives on
+        # HiRadixCache; the unified tree's HybridCacheController has a TPU
+        # variant for raiden only.
+        from sglang.srt.runtime_context import get_memory
+
+        if get_memory().hicache_io_backend != "torch_tpu" or (
+            ctx.is_hybrid_ssm or ctx.is_hybrid_swa or ctx.is_dsa
+        ):
+            return None
+        from sglang_tpu.hiradix_cache import create_hiradix_cache
+
+        return create_hiradix_cache
 
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         # A TPU DMA backend has no device streams and drives per-pool
@@ -2057,6 +2258,15 @@ class TpuSRTPlatform(SRTPlatform):
 
         return maybe_create_unified_pool_configurator(kvc)
 
+    def get_pool_configurator_cls(self, kvc, *, default):
+        # The in-tree configurators price MXINT8 KV through this platform.
+        from sglang_tpu.mxint8_pool_configurator import (
+            mxint8_pool_configurator_cls,
+            uses_mxint8_kv,
+        )
+
+        return mxint8_pool_configurator_cls(default) if uses_mxint8_kv(kvc) else None
+
     def build_swa_kv_pool(
         self,
         kvc,
@@ -2104,10 +2314,11 @@ class TpuSRTPlatform(SRTPlatform):
 
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
-        # Pipeline stages pad prefill to the same buckets, so host-pad it too. A
-        # PD decode server's prebuilt first token keeps the device placement.
+        # Pipeline stages, DCP and DP attention pad prefill to the same buckets, so
+        # host-pad it too. A PD decode server's prebuilt first token keeps the
+        # device placement.
         staged = _can_stage_forward_metadata(batch) or (
-            _can_stage_forward_metadata(batch, allow_pipeline_parallel=True)
+            _can_stage_forward_metadata(batch, prefill_placement=True)
             and batch.forward_mode == ForwardMode.EXTEND
         )
         checks = (
@@ -2149,6 +2360,10 @@ class TpuSRTPlatform(SRTPlatform):
     def supports_fp8(self) -> bool:
         return False
 
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        # TPU resolves DeepSeek DSA in apply_server_args_defaults.
+        return False
+
     def supports_speculative_dp_attention(self, algorithm: str) -> bool:
         # Every experimental TpuSpecWorker serves DP attention; core's DFlash worker does not.
         # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
@@ -2159,6 +2374,12 @@ class TpuSRTPlatform(SRTPlatform):
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
+
+    def supports_async_h2d_without_pinned_memory(self) -> bool:
+        # torch_tpu copies a non-blocking upload's host bytes during the call
+        # (test_host_upload.py::test_upload_copies_host_bytes_at_call_time),
+        # while a blocking one waits for every program already queued.
+        return True
 
     def supports_async_d2h_without_pinned_memory(self) -> bool:
         # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
@@ -2210,6 +2431,11 @@ class TpuSRTPlatform(SRTPlatform):
         # host-resident req_to_token table hands its segment frees host indices.
         return True
 
+    def swa_pool_page_multiple(self) -> int:
+        # torch.compile decode needs the SWA pool's page count to be a multiple
+        # of the sublane tiling factor; KVCacheConfigurator floors the pool to it.
+        return 8
+
     def supports_overlap_streams(self) -> bool:
         # torch_tpu serialises all device work on a single implicit PJRT queue:
         # cross-stream ordering (wait_stream / wait_event) is a no-op and a
@@ -2224,6 +2450,7 @@ class TpuSRTPlatform(SRTPlatform):
         if not isinstance(model, KimiK3LinearForCausalLM):
             return
         from sglang_tpu.hooks.attn_residual import prepare_attn_residual_kernel
+        from sglang_tpu.kimi_k3.kda_weights import bind_packed_kda_weights
         from sglang_tpu.kimi_k3.logits_gather import (
             bind_logits_allreduce_gather,
             bind_logits_oneshot_gather,
@@ -2232,6 +2459,7 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.kimi_k3.param_layout import store_decode_params
         from sglang_tpu.kimi_k3.static_fp8 import bind_static_fp8
 
+        bind_packed_kda_weights(model)
         prepare_attn_residual_kernel(model)
         bind_static_fp8(model)
         bind_oproj_row(model)
@@ -2250,7 +2478,26 @@ class TpuSRTPlatform(SRTPlatform):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
+        """Bootstrap TorchTPU in this worker: its engine DP replica session, then
+        the per-rank environment PJRT reads, then the backend."""
         cfg = _resolving_view(server_args)
+        if cfg.device != "tpu":
+            return
+        from sglang_tpu.worker_env import (
+            monkey_patch_torch_tpu_env,
+            scope_aot_cache_by_dp_rank,
+        )
+
+        # The replica session drops the engine-local device binding the
+        # environment would otherwise set.
+        self._prepare_dp_replica_session(cfg, tp_rank, pp_rank, dp_rank)
+        monkey_patch_torch_tpu_env(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+        self.init_backend()
+        scope_aot_cache_by_dp_rank()
+
+    def _prepare_dp_replica_session(
+        self, cfg, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
+    ) -> None:
         if cfg.dp_size <= 1:
             return
         dp_replicas.validate_dp_replicas(cfg)
@@ -2272,7 +2519,7 @@ class TpuSRTPlatform(SRTPlatform):
         os.environ.pop("TPU_VISIBLE_DEVICES", None)
 
     def get_group_coordinator_cls(self) -> Type[GroupCoordinator]:
-        if dp_replicas.get_replica_session() is not None:
+        if shared_slice.get_engine_session() is not None:
             return _ReplicaGroupCoordinator._load()
         return super().get_group_coordinator_cls()
 
@@ -2299,14 +2546,28 @@ class TpuSRTPlatform(SRTPlatform):
                     "TorchTPU backend initialization requires worker WORLD_SIZE. "
                     "Initialize it from the scheduler worker bootstrap."
                 )
-            shared = shared_slice.spec()
+            from sglang_tpu.envs import envs as tpu_envs
+
+            multi_engine = tpu_envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get()
+            if multi_engine:
+                self._shared_slice_bootstrap = None
+                slice_owner = shared_slice
+            else:
+                slice_owner = get_shared_slice_bootstrap()
+                self._shared_slice_bootstrap = slice_owner
+                if slice_owner is None and os.environ.get("SGLANG_TPU_SHARED_SLICE"):
+                    raise RuntimeError(
+                        "SGLANG_TPU_SHARED_SLICE is set, but no "
+                        "'sglang_tpu.shared_slice_bootstrap' plugin is installed."
+                    )
+            shared = slice_owner.spec() if slice_owner is not None else None
             if shared is not None:
                 if session is not None:
                     raise ValueError(
                         "TPU engine DP cannot share a slice with a trainer"
                     )
                 # libtpu builds the whole slice, trainer included, from these
-                job = shared_slice.enter_slice_env(shared)
+                job = slice_owner.enter_slice_env(shared)
                 world_size = os.environ["WORLD_SIZE"]
 
             # Keep c10d_functional collectives inside the compiled graph. torch_tpu
@@ -2358,6 +2619,14 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.disaggregation import register_tpu_transfer_backend
+
+            register_tpu_transfer_backend()
+            from sglang_tpu.graph_runner.vision_graph_runners import (
+                register_vision_graph_runners,
+            )
+
+            register_vision_graph_runners()
             from sglang_tpu.quantization.dense_fp8 import register_dense_fp8_methods
 
             register_dense_fp8_methods()
@@ -2368,7 +2637,7 @@ class TpuSRTPlatform(SRTPlatform):
 
                 register_fp8_linear_small_m_op()
             if shared is not None:
-                shared_slice.join(shared, job)
+                slice_owner.join(shared, job)
             # Set before registering: importing the model registry imports model_runner,
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
@@ -2378,6 +2647,11 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.quantization.moe import register_moe_quantization_methods
 
             register_moe_quantization_methods()
+            from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
+                register_fused_moe_decode,
+            )
+
+            register_fused_moe_decode()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:
@@ -2469,11 +2743,10 @@ class TpuSRTPlatform(SRTPlatform):
         return float(total - free)
 
     def get_device(self, device_id: int = 0) -> torch.device:
-        from sglang_tpu import shared_slice
-
         # a worker on a shared slice sees only its own device, at index 0; joining
         # started PJRT, so torch_tpu checks the index against that one device
-        if shared_slice.joined():
+        bootstrap = getattr(self, "_shared_slice_bootstrap", None)
+        if (bootstrap is not None and bootstrap.joined()) or shared_slice.joined():
             return torch.device("tpu", 0)
         return torch.device("tpu", device_id)
 
@@ -2544,3 +2817,72 @@ class TpuSRTPlatform(SRTPlatform):
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
+
+    def get_lm_head_row_bucket_fn(self):
+        # Eager TPU ops compile per shape: power-of-two LM-head rows.
+        from sglang_tpu.row_pad import row_bucket
+
+        return row_bucket
+
+    def get_w8a8_block_fp8_linear_fn(self, *, weight_block_size, act_scale_ue8m0):
+        from sglang_tpu.fp8_linear import (
+            register_tpu_block_fp8_linear,
+            tpu_w8a8_block_fp8_linear,
+        )
+
+        if weight_block_size is not None:
+            # Before torch.compile traces a layer that calls it.
+            register_tpu_block_fp8_linear()
+        return tpu_w8a8_block_fp8_linear
+
+    def get_vendor_profiler(self, activity: str, context):
+        if activity == "TPU":
+            from sglang_tpu.profiler import TpuXprofProfiler
+
+            return TpuXprofProfiler(context)
+        return super().get_vendor_profiler(activity, context)
+
+    def supports_async_weight_loading(self) -> bool:
+        # Threaded host->device parameter copies race torch_tpu's enqueue path.
+        return False
+
+    def after_module_weights_processed(self, module: torch.nn.Module) -> None:
+        # torch_tpu frees lazily, so each module's post-processing transients
+        # (e.g. prepare_tpu_fp8_moe_weights' float32 dequant) would pile up and OOM.
+        self.synchronize()
+
+    def after_model_weights_processed(
+        self, model: torch.nn.Module, target_device: torch.device
+    ) -> None:
+        if target_device.type != "tpu":
+            return
+        from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
+            prepare_model_for_fused_moe_decode,
+        )
+
+        prepare_model_for_fused_moe_decode(model)
+
+    def get_local_expert_reader_factory(self, model: torch.nn.Module):
+        from sglang_tpu.ep_local_expert_reader import (
+            EpLocalExpertReader,
+            tpu_local_routed_expert_range,
+        )
+
+        local_expert_range = tpu_local_routed_expert_range(model)
+        if local_expert_range is None:
+            return None
+
+        def _create_reader(hf_weights_files: list[str], *, disable_mmap: bool):
+            return EpLocalExpertReader.maybe_create(
+                hf_weights_files, local_expert_range, disable_mmap=disable_mmap
+            )
+
+        return _create_reader
+
+
+# Imported for their side effects: register TPU server-argument resolution hooks
+# and the lazy TPU disaggregation transfer backend before load_plugins() runs.
+import sglang_tpu.server_args_resolution  # noqa: E402, F401
+from sglang_tpu.disaggregation import register_tpu_transfer_backend  # noqa: E402
+
+register_tpu_transfer_backend()

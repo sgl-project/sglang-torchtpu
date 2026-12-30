@@ -23,6 +23,9 @@ from test_unified_page_writability import _Bands, _chain  # noqa: E402
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.utils import EmbeddingBatchResult
 from sglang.srt.mem_cache.kv.storage import KVStorage
@@ -206,6 +209,8 @@ class TestOpportunisticCompactionErrors(CustomTestCase):
 
     def _scheduler(self):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_extension = SchedulerExtension()
+        scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
         scheduler.scheduler_stage_metrics = None
         scheduler.enable_unified_memory = True
         scheduler.token_to_kv_pool_allocator = SimpleNamespace(

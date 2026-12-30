@@ -377,7 +377,7 @@ with the reason on hover, config panels still attached.
 
 **Every perf measurement also ends with one framed payload.** After the digest
 lines and the per-number `dump_metric` calls (clean legs only — a failed leg
-complains and dumps a ✕ instead), `sglang.test.tpu.emit_result_payload` prints the
+complains and dumps a ✕ instead), `sglang_tpu.testing.evals.emit_result_payload` prints the
 whole summary between `=== TPU_BENCH_RESULT_JSON BEGIN/END ===` markers, which
 `_tpu-test.yml` lifts into a run artifact + the job summary. The payload is
 pretty-printed on purpose: containerd caps a log record at 16 KiB, and an indent

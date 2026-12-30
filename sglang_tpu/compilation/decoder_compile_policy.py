@@ -53,6 +53,8 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
+from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -90,7 +92,11 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import (
+    num_relayed_aux_slots,
+    pp_transfer_hidden_size,
+    pp_transfer_rows,
+)
 
 logger = get_logger(__name__)
 
@@ -574,7 +580,48 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 (value + attn_tp_size - 1) // attn_tp_size * attn_tp_size
                 for value in global_num_tokens_for_logprob
             ]
+        if self._pads_dp_extend_to_bucket(
+            forward_batch, model_runner, cp_align_size=cp_align_size
+        ):
+            global_num_tokens = self._dp_extend_bucket_counts(
+                global_num_tokens,
+                attn_tp_size=attn_tp_size,
+                max_tokens_per_req=model_runner.req_to_token_pool.req_to_token.shape[1],
+            )
         return global_num_tokens, global_num_tokens_for_logprob
+
+    def _pads_dp_extend_to_bucket(
+        self, forward_batch: ForwardBatch, model_runner: Any, *, cp_align_size: int
+    ) -> bool:
+        # The shim pads a DP extend step to one token bucket on every rank. Padding
+        # to it here, instead of to the cross-rank max, keeps the peers' dummy and
+        # converted rows and the host-staged inputs at bucket shapes only.
+        return (
+            is_dp_attention_enabled()
+            and forward_batch.is_extend_in_batch
+            and forward_batch.spec_info is None
+            and model_runner.spec_algorithm.is_none()
+            and cp_align_size == 1
+            and self._cp_strategy is None
+            and self.t_bucketer is not None
+            and self.b_bucketer is not None
+        )
+
+    def _dp_extend_bucket_counts(
+        self,
+        global_num_tokens: list[int],
+        *,
+        attn_tp_size: int,
+        max_tokens_per_req: int,
+    ) -> list[int]:
+        # Same choice as the shim's DP extend bucket, so its padding is a no-op.
+        pad_b = _extend_batch_cap(self.t_bucketer, self.b_bucketer)
+        pad_t = self.t_bucketer.next_bucket(max(*global_num_tokens, pad_b))
+        # An idle peer runs one dummy request of this many tokens, which must fit
+        # one request's KV page table.
+        if pad_t % attn_tp_size != 0 or pad_t > max_tokens_per_req:
+            return global_num_tokens
+        return [pad_t] * len(global_num_tokens)
 
     def __init__(
         self,
@@ -884,6 +931,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             warmup_async=warmup_async,
         )
         self.model_runner.compile_policy = self
+        if not self.model_runner.is_draft_worker:
+            from sglang_tpu import profile_batch_stats
+
+            profile_batch_stats.set_target_compile_policy(self)
 
         if is_dp_attention_enabled():
             self._install_dp_idle_as_decode()
@@ -1190,9 +1241,16 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             return buffer if buffered else buffer[: shape[0]]
 
+        transfer_rows = pp_transfer_rows(self.model_runner.model, num_tokens)
+        hidden_shape = (transfer_rows, transfer_size)
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if buffered and pp_wire.model_hands_on_wire_tiles(self.model_runner.model):
+            hidden_shape = (
+                pp_wire.proxy_wire_shape(transfer_rows, transfer_size) or hidden_shape
+            )
         proxy = {
-            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
-            "residual": zeros((num_tokens, transfer_size), transfer_dtype),
+            "hidden_states": zeros(hidden_shape, transfer_dtype),
+            "residual": zeros((transfer_rows, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so
         # trace them too or the graph signature differs from the real one.
@@ -1201,7 +1259,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
         if num_aux:
             proxy[AUX_HIDDEN_STATES_PROXY_KEY] = zeros(
-                (num_tokens, hidden_size * num_aux), self.model_runner.dtype
+                (transfer_rows, hidden_size * num_aux), self.model_runner.dtype
             )
         return {"pp_proxy_tensors": PPProxyTensors(proxy)}
 
@@ -1333,6 +1391,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             "extend_seq_lens",
             "extend_prefix_lens",
             "extend_start_loc",
+            # The DP bucket metadata is built on input_ids' device, the host here.
+            *_DP_COUNT_FIELDS,
         ):
             value = getattr(forward_batch, name, None)
             if isinstance(value, torch.Tensor) and value.device.type == "cpu":
@@ -1997,13 +2057,18 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         forward_batch.is_extend_in_batch = mode == ForwardMode.EXTEND
         forward_batch.global_num_tokens_cpu = list(global_num_tokens)
         forward_batch.original_global_num_tokens_cpu = list(global_num_tokens)
+        # Non-blocking uploads, as init_mlp_sync_metadata makes them: the
+        # host-padded spec worker sets this metadata on every DP-attention draft
+        # and verify forward, and a pageable torch.tensor(..., device=) waits
+        # for the device queue, so the host falls behind the device each step.
+        pin_memory = is_pin_memory_available(device)
         forward_batch.global_num_tokens_gpu = torch.tensor(
-            global_num_tokens, dtype=torch.int64, device=device
-        )
+            global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
         forward_batch.global_num_tokens_for_logprob_cpu = [bs] * dp_size
         forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
-            [bs] * dp_size, dtype=torch.int64, device=device
-        )
+            [bs] * dp_size, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
 
     def _dummy_kv_slot(self) -> int:
         """KV-pool slot for dummy ``req_pool_indices``/``out_cache_loc``."""

@@ -198,6 +198,7 @@ def test_keyed_inputs_drop_only_placement_and_secrets():
         "SGLANG_GRPC_PORT": "1",
         "SGLANG_TPU_LOWERED_GRAPH_KEY_SALT": "pod-a",
         "SGLANG_RUN_ID": "sglang-run-1792005736.1178446-98414985",
+        "SGLANG_TPU_ICI_SLICE_ID": "tpu-slice-93ddc72e-5225-40f8-9328-b68ba688374b",
         "HOME": "/root",
         # In a singleton torch world these tell engines on different chips
         # apart; an entry's executable runs only on its own chips.
@@ -264,11 +265,20 @@ def test_real_server_args_are_keyed_by_field_without_the_bundle_flags():
     from sglang.srt.server_args import ServerArgs
 
     def server_args(**overrides):
-        fields = dict(model_path="/mnt/ckpt", tp_size=16, port=30000, host="10.0.0.1")
+        fields = dict(
+            model_path="/mnt/ckpt",
+            tp_size=16,
+            port=30000,
+            host="10.0.0.1",
+            enable_metrics=True,
+            metrics_server_port=9090,
+        )
         return ServerArgs(**{**fields, **overrides})
 
     seed = server_args(unsafe_save_torch_compile_bundle="/dev/shm/c/lowered")
-    consumer = server_args(unsafe_load_torch_compile_bundle="/dev/shm/c/lowered")
+    consumer = server_args(
+        unsafe_load_torch_compile_bundle="/dev/shm/c/lowered", metrics_server_port=9091
+    )
     fields = {field.name for field in msgspec.structs.fields(seed)}
 
     keyed, unstable = cache.keyed_server_args(seed)

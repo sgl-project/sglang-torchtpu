@@ -242,7 +242,9 @@ class Fp8LinearMethod(LinearMethodBase):
             and not envs.SGLANG_DISABLE_GFX1250_FP8_GEMM.get()
         )
 
-        self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
+        self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear(
+            weight_block_size=self.quant_config.weight_block_size
+        )
 
     def create_weights(
         self,

@@ -91,6 +91,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _decode_top_logprob_rows(rows: list) -> list:
+    """Store a decode step's top logprob rows: NumPy arrays when every row is a host
+    tensor of one width, else lists of Python numbers.
+
+    A request keeps one row per output token until it finishes, so lists cost
+    2 * k Python objects per token; under RL top-k collection that is ~10^8
+    objects per scheduler, and garbage collection over them stalls decode.
+    """
+    if not all(torch.is_tensor(r) and r.device.type == "cpu" for r in rows) or (
+        len({r.shape for r in rows}) != 1
+    ):
+        return [r.tolist() for r in rows]
+    # A request can outlive the batch or reuse its pinned buffer. Keep only its row.
+    # NumPy cannot represent BF16 directly. Widening it already makes a copy.
+    return [
+        r.float().numpy() if r.dtype == torch.bfloat16 else r.numpy().copy()
+        for r in rows
+    ]
+
+
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     """Return the padded per-request width in flattened speculative output."""
     stride = result.speculative_output_stride
@@ -163,21 +183,34 @@ class SchedulerBatchResultProcessor:
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
-        use_free_group = get_disagg().disaggregation_decode_enable_radix_cache
+        disagg = get_disagg()
+        use_free_group = disagg.disaggregation_decode_enable_radix_cache
+        stream_on_admission = (
+            disagg.disaggregation_decode_first_token_stream == "admission"
+        )
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_begin()
+        stream_reqs = []
         for req in batch.reqs:
             req.time_stats.set_decode_prebuilt_finish_time()
             req.update_finish_state()
             if req.finished():
                 req.time_stats.set_quick_finish_time()
                 self.request_retirer.release(req, checkpoint=True)
+                stream_reqs.append(req)
+            elif (
+                stream_on_admission
+                # Restored requests also pass through prebuilt admission.
+                and len(req.output_ids) == 1
+                and req.send_token_offset == 0
+                # The streamer only holds back literal stop prefixes. Even when
+                # keeping a regex match, the frontend must trim text after it.
+                and not req.sampling_params.stop_regex_strs
+            ):
+                stream_reqs.append(req)
 
-        # Running requests send the prefill token with their first decode output.
         # Note: Logprobs should be handled on the prefill engine.
-        self.output_streamer.stream_output(
-            [req for req in batch.reqs if req.finished()], batch.return_logprob
-        )
+        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
@@ -1311,12 +1344,12 @@ class SchedulerBatchResultProcessor:
         if batch.return_logprob:
             next_token_logprobs = logits_output.next_token_logprobs.tolist()
             if logits_output.next_token_top_logprobs_val:
-                logits_output.next_token_top_logprobs_val = [
-                    v.tolist() for v in logits_output.next_token_top_logprobs_val
-                ]
-                logits_output.next_token_top_logprobs_idx = [
-                    x.tolist() for x in logits_output.next_token_top_logprobs_idx
-                ]
+                logits_output.next_token_top_logprobs_val = _decode_top_logprob_rows(
+                    logits_output.next_token_top_logprobs_val
+                )
+                logits_output.next_token_top_logprobs_idx = _decode_top_logprob_rows(
+                    logits_output.next_token_top_logprobs_idx
+                )
 
             if logits_output.next_token_token_ids_logprobs_val:
                 logits_output.next_token_token_ids_logprobs_val = [

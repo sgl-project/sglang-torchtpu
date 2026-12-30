@@ -850,10 +850,12 @@ class TestDraftPrecompileOrdering(CustomTestCase):
     def test_precompile_runs_after_draft_init_cuda_graphs(self):
         import contextlib
 
-        from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+        from sglang_tpu.eagle_worker_tpu import (
+            TpuEagleDraftWorker,
+        )
 
         events = []
-        worker = object.__new__(EagleDraftWorker)
+        worker = object.__new__(TpuEagleDraftWorker)
         worker.speculative_num_steps = 3
         from sglang.srt.runtime_context import get_flags
 
@@ -899,10 +901,6 @@ class TestDraftPrecompileOrdering(CustomTestCase):
             patch(
                 "sglang.srt.speculative.eagle_worker_v2.check_cuda_graph_backend",
                 return_value=False,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2._is_tpu",
-                True,
             ),
             patch(
                 "sglang.srt.speculative.eagle_worker_v2.draft_pp_context",
@@ -956,6 +954,7 @@ class TestTorchCompileBundleTracer(CustomTestCase):
     def _init_all_cuda_graphs(self, tracer, *, save=None, load=None):
         from sglang.srt.compilation import torch_compile_bundle
         from sglang.srt.managers.scheduler import Scheduler
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         scheduler = SimpleNamespace(
             server_args=SimpleNamespace(
@@ -966,6 +965,7 @@ class TestTorchCompileBundleTracer(CustomTestCase):
             tp_worker=MagicMock(),
             draft_worker=None,
             attn_dp_enabled=True,
+            scheduler_extension=TpuSchedulerExtension(),
         )
         with (
             patch.object(torch_compile_bundle, "set_fresh_compiler_cache") as fresh,

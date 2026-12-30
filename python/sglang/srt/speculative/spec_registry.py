@@ -103,6 +103,10 @@ class CustomSpecAlgo:
         # Whether target EXTEND has no later speculative shared-buffer reader.
         return False
 
+    def supports_decode_radix_cache(self) -> bool:
+        # Plugin algorithms opt in by overriding this.
+        return False
+
     def supports_ragged_verify(self) -> bool:
         return False
 
@@ -115,8 +119,8 @@ class CustomSpecAlgo:
         return False
 
     def supports_pd_decode_radix_cache(self, config) -> bool:
-        """Whether decode can retain target KV prefixes for this algorithm."""
-        return False
+        """Plugins may narrow or extend their decode radix support for this config."""
+        return self.supports_decode_radix_cache()
 
     def supports_pd_decode_swa_hicache(self) -> bool:
         return False

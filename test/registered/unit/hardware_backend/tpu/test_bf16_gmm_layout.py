@@ -14,8 +14,8 @@ from parameterized import parameterized
 from torch.nn.parameter import Parameter
 
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.quantization.moe import TpuUnquantizedFusedMoEMethod
 from sglang_tpu.rl import bf16_gmm_layout
-from sglang_tpu.rl import bf16_moe_gmm_layout as hooks
 from sglang_tpu.rl.bf16_gmm_layout import _EXPERT_PARAMS
 
 EXPERTS, HIDDEN, INTER, PADDED_INTER = 2, 40, 24, 128
@@ -39,8 +39,9 @@ def _gpt_oss_layer() -> types.SimpleNamespace:
         moe_runner_config=types.SimpleNamespace(
             activation="swigluoai", gate_up_interleaved=True
         ),
+        bf16_gmm_layout_applied=False,
+        tpu_gmm_pad=None,
     )
-    hooks.init_layout_state(None, None, layer)
     return layer
 
 
@@ -79,7 +80,8 @@ class TestBf16GmmLayout(CustomTestCase):
         inputs = [torch.randn(3, HIDDEN, dtype=torch.float64) for _ in range(EXPERTS)]
         expected = [_checkpoint_expert(layer, e, inputs[e]) for e in range(EXPERTS)]
 
-        hooks.process_after_load(None, None, layer)
+        method = TpuUnquantizedFusedMoEMethod()
+        method.process_weights_after_loading(layer)
 
         self.assertEqual(
             tuple(layer.w13_weight.shape), (EXPERTS, 128, 2 * PADDED_INTER)
@@ -97,8 +99,9 @@ class TestBf16GmmLayout(CustomTestCase):
         params = [getattr(layer, name) for name in _EXPERT_PARAMS]
         originals = [p.data.clone() for p in params]
 
-        hooks.process_after_load(None, None, layer)
-        hooks.restore_before_load(None, None, layer)
+        method = TpuUnquantizedFusedMoEMethod()
+        method.process_weights_after_loading(layer)
+        method.restore_weights_before_loading(layer)
 
         for name, param, original in zip(_EXPERT_PARAMS, params, originals):
             self.assertIs(getattr(layer, name), param, name)
@@ -115,16 +118,17 @@ class TestBf16GmmLayout(CustomTestCase):
     def test_a_repeated_call_is_a_no_op(self, _name, calls, in_gmm_layout):
         """Rollback and retry paths repeat a step; the repeat must not transform the
         weights a second time."""
+        method = TpuUnquantizedFusedMoEMethod()
         steps = {
-            "prepare": hooks.process_after_load,
-            "restore": hooks.restore_before_load,
+            "prepare": method.process_weights_after_loading,
+            "restore": method.restore_weights_before_loading,
         }
         expected, layer = _gpt_oss_layer(), _gpt_oss_layer()
         if in_gmm_layout:
-            hooks.process_after_load(None, None, expected)
+            method.process_weights_after_loading(expected)
 
         for call in calls:
-            steps[call](None, None, layer)
+            steps[call](layer)
 
         for name in _EXPERT_PARAMS:
             torch.testing.assert_close(
@@ -193,14 +197,78 @@ class TestBf16GmmLayout(CustomTestCase):
             torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
 
     def test_other_moe_layers_keep_cores_layout(self):
-        """Only gpt-oss's swigluoai experts change path; every other layer runs the original."""
-        layer = types.SimpleNamespace(
-            moe_runner_config=types.SimpleNamespace(activation="silu")
+        self.assertFalse(
+            bf16_gmm_layout.uses_bf16_gmm_layout(
+                types.SimpleNamespace(
+                    moe_runner_config=types.SimpleNamespace(activation="silu")
+                )
+            )
         )
-        original = mock.Mock(return_value="core")
-        for hook in (hooks.process_after_load, hooks.restore_before_load):
-            self.assertEqual(hook(original, "method", layer), "core")
-            original.assert_called_with("method", layer)
+        self.assertFalse(
+            bf16_gmm_layout.uses_bf16_gmm_layout(
+                types.SimpleNamespace(
+                    moe_runner_config=types.SimpleNamespace(is_gated=True)
+                )
+            )
+        )
+        self.assertFalse(bf16_gmm_layout.uses_bf16_gmm_layout(torch.nn.Module()))
+
+    def test_gpt_oss_bf16_ep_hook_slices_full_and_keeps_local(self):
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+        from sglang_tpu.rl.gpt_oss_bf16_ep import slice_bf16_experts_for_ep
+
+        self.assertIn(
+            (
+                "sglang.srt.models.gpt_oss.GptOssForCausalLM._load_normal_weights",
+                slice_bf16_experts_for_ep,
+                HookType.AROUND,
+            ),
+            HOOKS,
+        )
+
+        experts = torch.nn.Module()
+        experts.num_experts = 8
+        experts.num_local_experts = 2
+        experts._expert_storage_rank = 2
+        experts.moe_tp_rank = 1
+
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.model.layers[0].mlp = torch.nn.Module()
+        model.model.layers[0].mlp.experts = experts
+
+        full_w = torch.arange(8 * 4 * 6, dtype=torch.bfloat16).reshape(8, 4, 6)
+        local_w = torch.arange(2 * 6 * 4, dtype=torch.bfloat16).reshape(2, 6, 4)
+        down_bias = torch.ones(8, 4, dtype=torch.bfloat16)
+
+        captured = {}
+
+        def fake_load(_self, weights):
+            captured.update(dict(weights))
+
+        slice_bf16_experts_for_ep(
+            fake_load,
+            model,
+            [
+                ("model.layers.0.mlp.experts.gate_up_proj", full_w),
+                ("model.layers.0.mlp.experts.down_proj", local_w),
+                ("model.layers.0.mlp.experts.down_proj_bias", down_bias),
+            ],
+        )
+
+        torch.testing.assert_close(
+            captured["model.layers.0.mlp.experts.gate_up_proj"], full_w[4:6]
+        )
+        torch.testing.assert_close(
+            captured["model.layers.0.mlp.experts.down_proj"], local_w
+        )
+        torch.testing.assert_close(
+            captured["model.layers.0.mlp.experts.down_proj_bias"],
+            torch.zeros(2, 4, dtype=torch.bfloat16),
+        )
+        torch.testing.assert_close(down_bias, torch.ones(8, 4, dtype=torch.bfloat16))
 
 
 if __name__ == "__main__":

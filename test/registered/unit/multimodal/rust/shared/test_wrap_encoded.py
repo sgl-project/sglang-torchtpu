@@ -28,6 +28,9 @@ from sglang.srt.rust_server.multimodal import (  # noqa: E402
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
+# The input ids each drained request carries.
+INPUT_LEN = 7
+
 
 class TestWrapEncoded(CustomTestCase):
     def setUp(self):
@@ -128,6 +131,28 @@ class TestWrapEncoded(CustomTestCase):
             expected.set_identity(bytes([item_hash] * 32))
             self.assertEqual(item.padding_values(), expected.padding_values())
             self.assertEqual(len(item.padding_values()), 4)
+
+    def test_auxiliary_tensors_ride_beside_the_feature(self):
+        import torch
+
+        features = np.arange(30, dtype=np.float32)
+        mask = np.array([[1, 0]], dtype=np.int64)
+        meta = msgspec.msgpack.decode(self.meta().tobytes())
+        meta["items"][0]["auxiliary_tensor_names"] = ["feature_attention_mask"]
+        buffers = {
+            "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+            "mm.aux.0.0": mask,
+            **self.transport(features),
+        }
+        output = RustMmProcessor.wrap_encoded(self.spec, buffers)
+        first, second = output.mm_items
+        self.assertEqual(first.feature_attention_mask.dtype, torch.int64)
+        self.assertEqual(first.image_grid_thw.tolist(), [[1, 2, 2]])
+        # Zero-copy: a write to the Rust-owned buffer shows through.
+        mask[0, 0] = 0
+        self.assertEqual(first.feature_attention_mask.tolist(), [[0, 0]])
+        self.assertNotIn("feature_attention_mask", second.model_specific_data)
 
 
 class FakeShmBuffer:
@@ -261,7 +286,8 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
     """``RustServer.drain`` must not leak a segment on any rejection path: a
     header that never decodes (the buffers are never looked at) and a request
     whose wrapping fails part-way both end with every segment unlinked and the
-    client told."""
+    client told. Admitted or rejected, each request counts as received for
+    the load snapshot, as the listener counted it as pushed."""
 
     # Reuse the shm fixture only; the inherited cases already ran above.
     test_wraps_and_slices_native_buffers = None
@@ -311,14 +337,19 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
     def _request_buffers(self, meta=None):
         features = np.arange(30, dtype=np.float32)
         return {
+            "input_ids": np.arange(INPUT_LEN, dtype=np.int64),
             "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
             "mm.meta": self.meta() if meta is None else meta,
             **self.transport(features),
         }
 
+    def assert_received_one(self, server):
+        self.assertEqual((server.received.reqs, server.received.tokens), (1, INPUT_LEN))
+
     def test_malformed_header_discards_segments(self):
         server, errors = self._server(b"\xc1", self._request_buffers())
         self.assertEqual(server.drain(8), [])
+        self.assert_received_one(server)
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
         self.assertFalse(any(b.released for b in self._buffers))
 
@@ -334,6 +365,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         )
         self.assertEqual(server.drain(8), [], "rejected, not handed to the scheduler")
         self.assertEqual([rid for rid, _ in errors], ["r1"])
+        self.assert_received_one(server)
         self.assertFalse(any(segment_exists(b.name) for b in self._buffers))
         self.assertFalse(any(b.released for b in self._buffers))
 
@@ -345,6 +377,7 @@ class TestDrainShmOwnership(TestWrapEncodedShm):
         drained = server.drain(8)
         self.assertEqual(errors, [], msg=str(errors))
         (obj,) = drained
+        self.assert_received_one(server)
         self.assertTrue(all(b.released for b in self._buffers))
         # Still there until a receiver materializes: nothing unlinked early.
         self.assertTrue(all(segment_exists(b.name) for b in self._buffers))

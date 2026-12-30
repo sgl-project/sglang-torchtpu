@@ -54,7 +54,9 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         self.is_static_input_scheme = is_static_input_scheme
         self.weight_block_size = self.weight_quant.block_structure
         if self.weight_block_size is not None:
-            self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
+            self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear(
+                weight_block_size=self.weight_block_size
+            )
 
     @classmethod
     def get_min_capability(cls) -> int:

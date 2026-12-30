@@ -22,6 +22,28 @@ from benchmark.tpu.recipe.configs import base, config_eval
 from benchmark.tpu.recipe.configs.base import CONFIG as BASE_CONFIG
 from benchmark.tpu.recipe.configs.qwen3_0_6b import CONFIG
 from scripts.ci.tpu import render_recipe
+from sglang.srt.disaggregation.registry import (
+    TransferBackend,
+    unregister_transfer_backend,
+)
+from sglang_tpu.disaggregation import register_tpu_transfer_backend
+
+_REGISTERED_TPU_TRANSFER_BACKEND = False
+
+
+def setUpModule():
+    global _REGISTERED_TPU_TRANSFER_BACKEND
+    try:
+        TransferBackend("tpu-sync")
+        _REGISTERED_TPU_TRANSFER_BACKEND = False
+    except ValueError:
+        register_tpu_transfer_backend()
+        _REGISTERED_TPU_TRANSFER_BACKEND = True
+
+
+def tearDownModule():
+    if _REGISTERED_TPU_TRANSFER_BACKEND:
+        unregister_transfer_backend("tpu-sync")
 
 
 def _server_argv(command):
@@ -39,11 +61,14 @@ class TestTpuConfigEval(unittest.TestCase):
         self.assertEqual(list(BASE_CONFIG["runtime_env"]), ["SGLANG_PLATFORM"])
 
     def test_inherited_platform_reaches_recipe_servers(self):
-        """A mode-B run (SGLANG_PLATFORM=tpu_oot) must launch mode-B servers;
-        the recipe pinned "tpu", which silently ran them in mode A."""
+        """Recipes default to mode B (tpu_oot) and forward any inherited override."""
         env = {k: v for k, v in os.environ.items() if k != "SGLANG_PLATFORM"}
         try:
-            for inherited, expected in ((None, "tpu"), ("tpu_oot", "tpu_oot")):
+            for inherited, expected in (
+                (None, "tpu_oot"),
+                ("tpu", "tpu"),
+                ("tpu_oot", "tpu_oot"),
+            ):
                 case = (
                     env if inherited is None else {**env, "SGLANG_PLATFORM": inherited}
                 )

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import torch
 
-from sglang_tpu.experimental import is_experimental_chain, uses_host_batch
+from sglang_tpu.experimental import is_experimental_spec, uses_host_batch
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -33,7 +33,7 @@ def device_accept_resolved_tpu(future_map: FutureMap, batch: ScheduleBatch) -> b
     if draft_input is not None and draft_input is getattr(
         future_map, "tpu_handed_off_draft", None
     ):
-        # A chain handoff already installed this round's bonus tokens.
+        # A direct spec handoff already installed this round's bonus tokens.
         future_map.tpu_handed_off_draft = None
         return True
     return (
@@ -95,11 +95,11 @@ def resolve_spec_extras_tpu(future_map: FutureMap, batch: ScheduleBatch) -> bool
     draft_input.dsa_topk_indices = None
 
     from sglang.srt.managers.overlap_utils import (
-        _DEBUG_ASSERT,
         _assert_nonneg_and_invalidate,
+        _consume_asserts,
     )
 
-    if _DEBUG_ASSERT:
+    if _consume_asserts():
         _assert_nonneg_and_invalidate(bonus, future_map.output_tokens_buf, indices)
     return True
 
@@ -119,9 +119,9 @@ class PublishedSeqLens(msgspec.Struct, frozen=True):
 
 
 def defers_publish_tpu(future_map: FutureMap, indices: torch.Tensor) -> bool:
-    """Whether publish leaves its seq_lens store to the chain handoff (or its flush)."""
+    """Whether publish leaves its seq_lens store to the spec handoff (or its flush)."""
     return (
-        is_experimental_chain(future_map.spec_algo)
+        is_experimental_spec(future_map.spec_algo)
         and indices.shape[0] > 0
         and not future_map.needs_confidence_relay
     )
@@ -174,7 +174,7 @@ def stash_tpu(future_map: FutureMap, indices: torch.Tensor, payload: Any) -> boo
     future_map.tpu_published_seq_lens = None
     # A different batch may still need rows from the previous pending result.
     flush_direct_handoff_tpu(future_map)
-    if _chain_handoff(future_map, published, indices, payload):
+    if _spec_handoff(future_map, published, indices, payload):
         future_map.tpu_direct_handoff = DirectHandoff(
             indices=indices,
             payload=payload,
@@ -210,18 +210,18 @@ def stash_tpu(future_map: FutureMap, indices: torch.Tensor, payload: Any) -> boo
     return True
 
 
-def _chain_handoff(
+def _spec_handoff(
     future_map: FutureMap,
     published: PublishedSeqLens | None,
     indices: torch.Tensor,
     payload: Any,
 ) -> bool:
-    """A chain decode round relays only bonus tokens and lengths, which the next
-    round reads in place while its rows are unchanged."""
+    """An experimental spec decode round (chain or block) relays only bonus tokens
+    and lengths, which the next round reads in place while its rows are unchanged."""
     return (
         published is not None
         and published.indices is indices
-        and is_experimental_chain(future_map.spec_algo)
+        and is_experimental_spec(future_map.spec_algo)
         and indices.shape[0] > 0
         and payload.bonus_tokens is not None
         and payload.topk_p is None
@@ -232,7 +232,7 @@ def _chain_handoff(
     )
 
 
-def _resolve_chain_handoff(
+def _resolve_spec_handoff(
     future_map: FutureMap, batch: ScheduleBatch, pending: DirectHandoff
 ) -> bool:
     draft = batch.spec_info
@@ -257,7 +257,7 @@ def resolve_direct_handoff_tpu(future_map: FutureMap, batch: ScheduleBatch) -> b
     if pending is None:
         return False
     if pending.payload.topk_index is None:
-        return _resolve_chain_handoff(future_map, batch, pending)
+        return _resolve_spec_handoff(future_map, batch, pending)
     draft = batch.spec_info
     # filter_batch and merge_batch rebind future_indices and the draft tensors.
     # Never compare device values on the host; the payload tensors are the
@@ -301,7 +301,7 @@ def resolve_device_accept_seq_lens_tpu(
         # The verify window was planned from the committed host lengths; reading
         # the published lengths back would reintroduce the sync it avoids.
         if (
-            is_experimental_chain(future_map.spec_algo)
+            is_experimental_spec(future_map.spec_algo)
             and not future_map.need_topk
             and not future_map.need_hidden_states
             and batch.seq_lens_cpu is not None

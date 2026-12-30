@@ -2621,6 +2621,7 @@ def _swa_transfer_core(
     allocator.swa_req_ring = False
     allocator.hands_out_virtual_ids = unified
     allocator.has_window_pool = True
+    allocator.finer_swa_pages = False
     params = CacheInitParams(
         disable=False,
         req_to_token_pool=Mock(spec=HybridReqToTokenPool) if mamba else None,

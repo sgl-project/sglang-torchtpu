@@ -22,12 +22,11 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use sglang_mm::common::fetch::{ByteBudget, fetch_bytes_budgeted, fetch_local_file_budgeted};
-use sglang_mm::driver::max_request_bytes;
 use tokio::sync::Semaphore;
 
 use crate::message::request::{GenerateRequest, MmData, ProcessorFetch};
 use crate::multi_modality::encoded::MmModality;
-use crate::multi_modality::payload::io_sources;
+use crate::multi_modality::payload::{effective_byte_limit, io_sources};
 use crate::multi_modality::worker::{MediaError, MmProcessor};
 
 /// Global bound on concurrent blocking media fetches across all in-flight
@@ -47,8 +46,9 @@ static PERMITS: LazyLock<Arc<Semaphore>> =
 /// (`TokenizerManager._validate_mm_limits`). Unset means no per-modality limit,
 /// as in Python. Python has no fixed item cap, and neither does this.
 ///
-/// [`max_request_bytes`] is enforced while fetching, here rather than in
-/// `sglang_mm::driver::process`, where every source would already be resident.
+/// The global [`sglang_mm::driver::max_request_bytes`] or a lower processor
+/// limit is enforced while fetching. In `sglang_mm::driver::process` every
+/// source would already be resident.
 /// It bounds buffered media bytes regardless of the item count. The driver
 /// keeps its own byte check as the backstop for callers without a prefetch
 /// layer.
@@ -59,8 +59,10 @@ pub async fn prefetch_all(
 ) -> Result<(), MediaError> {
     // The per-modality limits and the processor's check reject before a
     // single byte is fetched.
-    let plan = |mm: &Option<Box<MmData>>| -> Result<Vec<(String, MmModality)>, MediaError> {
-        let Some(mm) = mm.as_deref() else {
+    let plan = |mm: Option<&MmData>,
+                ids: Option<&[i64]>|
+     -> Result<Vec<(String, MmModality)>, MediaError> {
+        let Some(mm) = mm else {
             return Ok(Vec::new());
         };
         let modalities = [
@@ -85,7 +87,12 @@ pub async fn prefetch_all(
             }
         }
         if let Some(processor) = processor {
-            processor.check_media(mm).map_err(MediaError::Client)?;
+            processor
+                .check_media_with_prompt(mm, ids)
+                .map_err(MediaError::Client)?;
+            if processor.resolves_media(mm) {
+                return Ok(Vec::new());
+            }
         }
         Ok(modalities
             .iter()
@@ -98,12 +105,12 @@ pub async fn prefetch_all(
     };
     let plans = requests
         .iter()
-        .map(|r| plan(&r.mm))
+        .map(|r| plan(r.mm.as_deref(), r.input_ids.as_deref()))
         .collect::<Result<Vec<_>, MediaError>>()?;
-    let total_bytes = max_request_bytes().map_err(MediaError::Server)?;
+    let byte_limit = effective_byte_limit(processor.and_then(|p| p.media_byte_limit()))?;
     let fetches = plans.into_iter().map(|sources| async {
         let started = Instant::now();
-        let fetched = fetch_ordered(sources, total_bytes, processor.cloned(), &PERMITS).await?;
+        let fetched = fetch_ordered(sources, byte_limit, processor.cloned(), &PERMITS).await?;
         Ok::<_, MediaError>((fetched, started.elapsed()))
     });
     let fetched = futures::future::try_join_all(fetches).await?;
@@ -493,6 +500,48 @@ mod tests {
             mm: Some(Box::new(MmData {
                 image_data: vec![src("custom://server")],
                 audio_data: vec![src("custom://server")],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let err = prefetch_all(&mut requests, &[], Some(&processor))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err, MediaError::Client("no audio".into()));
+    }
+
+    /// A processor that resolves its media itself is checked as any other,
+    /// then fetches none of it.
+    #[tokio::test]
+    async fn media_the_processor_resolves_is_checked_but_not_fetched() {
+        struct Resolving;
+        impl MmProcessor for Resolving {
+            fn process(
+                &self,
+                _input_ids: crate::message::types::TokenIds,
+                _mm: MmData,
+            ) -> Result<crate::multi_modality::worker::MmProcessOutput, MediaError> {
+                unreachable!("prefetch never processes")
+            }
+            fn check_media(&self, mm: &MmData) -> Result<(), String> {
+                CustomScheme.check_media(mm)
+            }
+            fn resolves_media(&self, _mm: &MmData) -> bool {
+                true
+            }
+        }
+        let processor: Arc<dyn MmProcessor> = Arc::new(Resolving);
+        // Fetched, the source would fail the request.
+        let mut requests = vec![mm_request(vec![src("http://127.0.0.1:1/nope.png")])];
+        prefetch_all(&mut requests, &[], Some(&processor))
+            .await
+            .unwrap();
+        assert!(requests[0].mm.as_ref().unwrap().prefetched.is_empty());
+
+        let mut requests = vec![GenerateRequest {
+            mm: Some(Box::new(MmData {
+                audio_data: vec![src("http://127.0.0.1:1/nope.wav")],
                 ..Default::default()
             })),
             ..Default::default()

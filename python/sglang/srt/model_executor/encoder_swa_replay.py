@@ -6,6 +6,8 @@ import torch
 
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
 
+MAX_REPLAY_TOKENS = 128
+
 
 class FoldedExtend(msgspec.Struct, frozen=True):
     """An extend batch whose prefix hits start at their replay start."""
@@ -39,7 +41,7 @@ def resets_swa_window(req) -> bool:
 def replay_len(prefix_len: int) -> int:
     """Cached tokens replayed in front of a hit's extend: the last SWA window.
     The prefill budget, the MLP-sync row count and the fold all read this."""
-    return min(prefix_len, 128)
+    return min(prefix_len, MAX_REPLAY_TOKENS)
 
 
 def folded_replay_rows(batch) -> int:

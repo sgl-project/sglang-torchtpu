@@ -44,6 +44,7 @@ from sglang_tpu.kv_free_fence import (
     assert_not_forward_write_target,
     deferred_dma_read,
 )
+from sglang_tpu.shared_slice import SharedSliceStorageGuard
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, CombinedFutureEvent, TransferEvent
 from sglang_tpu.unified_kv_pool import _SharedPagesAllocator
 
@@ -114,7 +115,7 @@ class _FencedDeviceToHostEngine(L2TransferEngine):
         )
 
 
-class TpuDMAHybridCacheController(HybridCacheController):
+class TpuDMAHybridCacheController(SharedSliceStorageGuard, HybridCacheController):
     """Hybrid (multi-pool) HiCache controller whose transfers go through a
     TPU DMA backend, one all-layer call per pool entry."""
 

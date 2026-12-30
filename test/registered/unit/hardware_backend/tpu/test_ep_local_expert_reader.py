@@ -16,10 +16,12 @@ from sglang.srt.configs.load_config import LoadConfig, LoadFormat
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.model_loader import weight_utils
 from sglang.srt.model_loader.loader import DefaultModelLoader
+from sglang.srt.platforms.device_mixin import DeviceMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import ep_local_expert_reader
 from sglang_tpu.envs import envs
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -88,16 +90,24 @@ def _expert_id(name):
 
 
 def _read(files, iterator, expert_range, disable_mmap=True):
+    factory = None
+    if expert_range is not None:
+
+        def factory(hf_weights_files, *, disable_mmap):
+            return ep_local_expert_reader.EpLocalExpertReader.maybe_create(
+                hf_weights_files, expert_range, disable_mmap=disable_mmap
+            )
+
     if iterator == "buffered":
         it = weight_utils.buffered_multi_thread_safetensors_weights_iterator(
             files,
             max_workers=2,
             disable_mmap=disable_mmap,
-            local_expert_range=expert_range,
+            local_expert_reader_factory=factory,
         )
     else:
         it = weight_utils.safetensors_weights_iterator(
-            files, disable_mmap=disable_mmap, local_expert_range=expert_range
+            files, disable_mmap=disable_mmap, local_expert_reader_factory=factory
         )
     return dict(it)
 
@@ -511,7 +521,7 @@ class TestTpuLocalRoutedExpertRange(CustomTestCase):
 
 
 class TestLoaderPassesTheRange(CustomTestCase):
-    def _iterator_kwargs(self, extra_config):
+    def _iterator_kwargs(self, extra_config, factory):
         loader = DefaultModelLoader(
             LoadConfig(
                 load_format=LoadFormat.SAFETENSORS,
@@ -522,7 +532,7 @@ class TestLoaderPassesTheRange(CustomTestCase):
             model_or_path="/dummy",
             revision=None,
             fall_back_to_pt=False,
-            local_expert_range=(2, 4),
+            local_expert_reader_factory=factory,
         )
         server_args = SimpleNamespace(
             weight_loader_disable_mmap=True,
@@ -550,10 +560,13 @@ class TestLoaderPassesTheRange(CustomTestCase):
         return called.call_args.kwargs
 
     def test_both_iterators_get_the_source_range(self):
+        def factory(files, *, disable_mmap):
+            return None
+
         for extra_config in ({}, {"enable_multithread_load": False}):
             with self.subTest(extra_config=extra_config):
-                kwargs = self._iterator_kwargs(extra_config)
-                self.assertEqual(kwargs["local_expert_range"], (2, 4))
+                kwargs = self._iterator_kwargs(extra_config, factory)
+                self.assertIs(kwargs["local_expert_reader_factory"], factory)
 
     def test_init_new_takes_the_range_from_the_model(self):
         model = torch.nn.Module()
@@ -561,18 +574,35 @@ class TestLoaderPassesTheRange(CustomTestCase):
         for tpu in (True, False):
             with (
                 self.subTest(tpu=tpu),
-                patch(f"{_LOADER}._is_tpu", tpu),
+                patch(
+                    f"{_LOADER}.current_platform",
+                    TpuSRTPlatform() if tpu else DeviceMixin(),
+                ),
                 patch(
                     f"{_MOD}.tpu_local_routed_expert_range", return_value=(2, 4)
                 ) as expert_range,
+                patch.object(
+                    ep_local_expert_reader.EpLocalExpertReader,
+                    "maybe_create",
+                    return_value="reader",
+                ) as maybe_create,
             ):
                 source = DefaultModelLoader.Source.init_new(model_config, model)
                 if tpu:
                     expert_range.assert_called_once_with(model)
-                    self.assertEqual(source.local_expert_range, (2, 4))
+                    self.assertIsNotNone(source.local_expert_reader_factory)
+                    self.assertEqual(
+                        source.local_expert_reader_factory(
+                            ["f.safetensors"], disable_mmap=True
+                        ),
+                        "reader",
+                    )
+                    maybe_create.assert_called_once_with(
+                        ["f.safetensors"], (2, 4), disable_mmap=True
+                    )
                 else:
                     expert_range.assert_not_called()
-                    self.assertIsNone(source.local_expert_range)
+                    self.assertIsNone(source.local_expert_reader_factory)
 
 
 class TestQwen35PluginOptInAndRunaiFetchPlan(CustomTestCase):

@@ -27,11 +27,10 @@ from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     TENSORCORE_CACHE_LAYOUT,
-    sparse_attention_owned_rows_dcp,
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.mla_sparse.ragged import (
-    CHUNK_ROWS,
+    MAX_WIDTH,
     sparse_attention_ragged,
 )
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
@@ -315,18 +314,7 @@ def sparse_mla_attention_dcp(
 
     num_tokens, width = topk_indices.shape
     group = max(kpool, 1)
-    # Cap at CHUNK_ROWS (single SparseCore gather + bucketed attention launch,
-    # covering decode/MTP-3 up to bs=16). Above one chunk, multi-chunk ragged
-    # launch overhead exceeds the trimmed per-query path.
-    use_ragged = num_tokens <= CHUNK_ROWS and width % 128 == 0
-    chunk = math.gcd(gather_chunk_tokens, num_tokens)
-    use_trimmed = (
-        not use_ragged
-        and 0 < owned_width < width
-        and chunk > 0
-        and num_tokens % chunk == 0
-    )
-    out_width = -(-width // owned_width) * owned_width if use_trimmed else width
+    del owned_width  # superseded by unified 5-bucket ragged kernel
     if dcp_topk_compact_tc_supported(
         (num_tokens, width),
         page_size=page_size,
@@ -339,16 +327,15 @@ def sparse_mla_attention_dcp(
             page_size=page_size,
             dcp_size=dcp_size,
             group=group,
-            out_width=out_width,
+            out_width=width,
         )
     else:
         local, owns = localize_topk(
             topk_indices, rank, dcp_size=dcp_size, interleave_size=page_size
         )
-        if out_width > width:
-            local = jnp.pad(local, ((0, 0), (0, out_width - width)), constant_values=-1)
 
-    if use_ragged:
+    # width <= 4096 is to make sure VMEM is enough for the ragged kernel
+    if width % pltpu.get_tpu_info().num_lanes == 0 and width <= MAX_WIDTH:
         out, lse = sparse_attention_ragged(
             jnp.concatenate([ql_nope, q_pe], axis=-1),
             cache_nope,
@@ -359,27 +346,11 @@ def sparse_mla_attention_dcp(
             distribution,
             sm_scale=sm_scale,
             k_scale=k_scale,
-            block=128,
-            dcp_size=dcp_size,
             gather_rope=not zero_rope,
-        )
-    elif use_trimmed:
-        out, lse = sparse_attention_owned_rows_dcp(
-            ql_nope,
-            q_pe,
-            cache_nope,
-            cache_rope,
-            local,
-            page_indices,
-            cu_q_lens,
-            distribution,
-            sm_scale=sm_scale,
-            k_scale=k_scale,
-            width=owned_width,
-            chunk=chunk,
-            gather_rope=not zero_rope,
+            chunk_rows=gather_chunk_tokens,
         )
     else:
+        chunk = math.gcd(gather_chunk_tokens, num_tokens)
         local = local.at[:, 0].set(jnp.where(owns, local[:, 0], 0))
         out, lse = sparse_ragged_paged_attention(
             jnp.concatenate([ql_nope, q_pe], axis=-1),

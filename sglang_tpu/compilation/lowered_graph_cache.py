@@ -107,8 +107,9 @@ ENV_PLACEMENT_WORDS = frozenset(
     }
 )
 # Env names whose value is new on every launch and never shapes a graph.
-# SGLANG_RUN_ID is a timestamp and random number set by Engine at startup.
-ENV_PER_LAUNCH = frozenset({"SGLANG_RUN_ID"})
+# The engine run ID and the slice rendezvous UUID change on each launch,
+# independently of graph inputs and the physical rank assignment.
+ENV_PER_LAUNCH = frozenset({"SGLANG_RUN_ID", "SGLANG_TPU_ICI_SLICE_ID"})
 # Env names GKE sets per TPU slice or host. TPU_NAME is the slice's own name,
 # so keying it gives every gang its own namespace. TPU_WORKER_ID is the host's
 # index in the slice; a deployment that orders its hosts can give that host
@@ -176,6 +177,7 @@ VOLATILE_SERVER_ARGS = frozenset(
         "grpc_port",
         "host",
         "load_publish_endpoint",
+        "metrics_server_port",
         "nccl_port",
         "otlp_traces_endpoint",
         "port",

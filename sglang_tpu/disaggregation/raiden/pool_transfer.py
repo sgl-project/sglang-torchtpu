@@ -25,6 +25,13 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
 from sglang_tpu.disaggregation.raiden import pool_ring_engine, pool_side_engine
+from sglang_tpu.disaggregation.raiden.common import (
+    _NULL_CONTEXT,
+    is_profiler_enabled,
+    record_trace_meta,
+    strip_transfer_req_id_prefix,
+    trace_transfer_span,
+)
 from sglang_tpu.disaggregation.raiden.host_pool import (
     StagingAdmission,
     ranks_per_node,
@@ -783,10 +790,15 @@ class RaidenPoolTransfer:
         manager = self.manager
         if manager.attn_cp_size != 1:
             raise ValueError("Raiden pipeline transfer requires attention CP=1")
-        if self.producer and manager.attn_tp_size == 1 and manager.pp_size <= 1:
-            raise ValueError(
-                "Raiden pipeline transfer requires a pipeline producer with "
-                "attention TP=1, or a tensor-parallel one"
+        # Each attention-DP rank of a prefill is a producer of its own: it holds
+        # its requests' KV whole, hosts its own controller, and the decode
+        # hears only the rank that served the request (the common rank
+        # mapping). A pipeline of attention-DP ranks has no such mapping.
+        if self.producer and manager.attn_dp_size > 1 and manager.pp_size > 1:
+            raise NotImplementedError(
+                "Raiden pipeline transfer does not move from a pipeline-parallel "
+                "prefill with attention DP; run the prefill with --pp-size 1 or "
+                "without --enable-dp-attention"
             )
         if manager.attn_tp_size != 1 and manager.pp_size != 1 and not self.producer:
             raise ValueError(
@@ -1468,13 +1480,22 @@ class RaidenPoolTransfer:
                     spans = [
                         entry for entry in spans if not is_last_page_pool(entry.tag)
                     ]
-                self.client.register_request_blocks(
+                with trace_transfer_span(
+                    self.manager,
+                    "KV_Cache_Prefill_Register_Blocks",
+                    room=room,
                     req_id=req_id,
                     uuid=uuid,
-                    unit=self.unit,
-                    block_ids=full,
-                    pool_spans=spans,
-                )
+                    num_blocks=len(full),
+                    emit_room_if_derived=True,
+                ):
+                    self.client.register_request_blocks(
+                        req_id=req_id,
+                        uuid=uuid,
+                        unit=self.unit,
+                        block_ids=full,
+                        pool_spans=spans,
+                    )
             if with_side:
                 pool_side_engine.register_twin(
                     self, req_id=req_id, uuid=uuid, blocks=side, dst_attn_tp=dst_attn_tp
@@ -1718,7 +1739,15 @@ class RaidenPoolTransfer:
             ):
                 return
             entry["registered"] = True
-            if not self._owns_pages(full, room):
+            owns_pages = self._owns_pages(full, room)
+            # Pipeline poll() settles at room granularity under uuid=room.
+            record_trace_meta(
+                mgr,
+                str(room),
+                room,
+                len(entry["full"]) if owns_pages else 0,
+            )
+            if not owns_pages:
                 if not pool_side_engine.settle_half(self, req_id):
                     entry["done"] = True
         payload = self._source_metadata(
@@ -1950,7 +1979,14 @@ class RaidenPoolTransfer:
                 self.retired.add(room)
                 return
             item["registered"] = True
-            if not self._owns_pages(item["full"], room):
+            owns_pages = self._owns_pages(item["full"], room)
+            record_trace_meta(
+                self.manager,
+                str(room),
+                room,
+                (int(item.get("start", 0)) + len(item["full"])) if owns_pages else 0,
+            )
+            if not owns_pages:
                 # No engine reports a transfer this worker has no page of.
                 if not pool_side_engine.settle_half(self, str(room)):
                     self.done_send.add(room)
@@ -2007,6 +2043,7 @@ class RaidenPoolTransfer:
                 prefix_len,
                 len(full),
             )
+        record_trace_meta(mgr, str(room), room, len(full))
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
         page_stripes = self._page_stripes()
         consumer = json.dumps(
@@ -2372,7 +2409,25 @@ class RaidenPoolTransfer:
         clients = self._thread_clients.__dict__.setdefault("by_address", {})
         if address not in clients:
             clients[address] = self.client_type(address)
-        return clients[address].coordinate_transfer(**kwargs)
+        span = _NULL_CONTEXT
+        if is_profiler_enabled():
+            req_id = str(kwargs.get("req_id", ""))
+            try:
+                room: int | None = parse_req_id(strip_transfer_req_id_prefix(req_id))[0]
+            except ValueError:
+                room = None
+            span = trace_transfer_span(
+                self.manager,
+                "KV_Cache_Decode_Submit_Load",
+                room=room,
+                req_id=req_id,
+                uuid=int(kwargs.get("uuid", 0)),
+                # dst_block_counts is per-layer; max gives the KV page count.
+                num_blocks=max(kwargs.get("dst_block_counts") or (), default=0),
+                emit_room_if_derived=True,
+            )
+        with span:
+            return clients[address].coordinate_transfer(**kwargs)
 
     def _start_stages(self, room, request) -> bool:
         """Start each stage group's transfer once all of its stages have

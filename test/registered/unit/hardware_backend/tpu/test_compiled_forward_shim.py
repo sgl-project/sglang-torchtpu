@@ -215,7 +215,7 @@ class TestHostStagedPrefillInputs(CustomTestCase):
             platform = TpuSRTPlatform()
             self.assertEqual(platform.get_batch_input_device(batch), "cpu")
             # Pipeline stages pad prefill to the same buckets; a PD decode
-            # server's prebuilt first token and DP attention still do not.
+            # server's prebuilt first token still does not.
             with get_context().override_server_args(
                 enable_torch_compile=True, pp_size=2
             ):
@@ -224,15 +224,25 @@ class TestHostStagedPrefillInputs(CustomTestCase):
                 batch.forward_mode = ForwardMode.PREBUILT
                 self.assertIsNone(platform.get_batch_input_device(batch))
                 batch.forward_mode = ForwardMode.EXTEND
+            # Decode context parallelism pads prefill to the same buckets too; its
+            # PD decode prebuilt token keeps the device placement.
             with get_context().override_server_args(
-                enable_torch_compile=True, pp_size=2, tp_size=2, attn_dp_size=2
+                enable_torch_compile=True, tp_size=4, dcp_size=4
             ):
-                self.assertFalse(
-                    ordinary_compiled_forward(
-                        batch.model_config, allow_pipeline_parallel=True
-                    )
-                )
+                self.assertEqual(platform.get_batch_input_device(batch), "cpu")
+                batch.forward_mode = ForwardMode.PREBUILT
                 self.assertIsNone(platform.get_batch_input_device(batch))
+                batch.forward_mode = ForwardMode.EXTEND
+            # DP attention pads prefill to one bucket on every rank; decode
+            # staging and the prebuilt first token keep the device contract.
+            with get_context().override_server_args(
+                enable_torch_compile=True, tp_size=2, attn_dp_size=2
+            ):
+                self.assertFalse(ordinary_compiled_forward(batch.model_config))
+                self.assertEqual(platform.get_batch_input_device(batch), "cpu")
+                batch.forward_mode = ForwardMode.PREBUILT
+                self.assertIsNone(platform.get_batch_input_device(batch))
+                batch.forward_mode = ForwardMode.EXTEND
             with get_schedule().override(enable_mixed_chunk=True):
                 self.assertIsNone(platform.get_batch_input_device(batch))
             batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
@@ -2599,6 +2609,22 @@ class TestGatherMatchesRealLogitsProcessor(CustomTestCase):
             if name.startswith("input_")
         }
         self.assertEqual(copied, defined)
+
+
+class TestSkipGuardEval(CustomTestCase):
+    def test_decode_and_target_verify_skip_guards_only_when_frozen(self):
+        from sglang_tpu.compilation.compiled_forward_shim import _skips_guard_eval
+
+        for armed in (True, False):
+            stance = SimpleNamespace(armed=lambda armed=armed: armed)
+            for mode, skips in (
+                (ForwardMode.DECODE, True),
+                (ForwardMode.TARGET_VERIFY, True),
+                (ForwardMode.EXTEND, False),
+                (ForwardMode.IDLE, False),
+            ):
+                with self.subTest(armed=armed, mode=mode):
+                    self.assertEqual(_skips_guard_eval(stance, mode), armed and skips)
 
 
 class _StubLogitsProcessor:

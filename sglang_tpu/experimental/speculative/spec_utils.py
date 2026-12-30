@@ -36,14 +36,29 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
 
 
 # On TPU, is_pin_memory_available("tpu") is False, so the local `padded` CPU
-# staging tensor allocated in padded_h2d() (e.g. verify_plan [pbs, 9] int64 on
-# every decode step) is pageable (padded.is_pinned() == False).
+# staging tensor allocated in padded_h2d() / padded_h2d_with_column() (e.g.
+# verify_plan [pbs, 9] int64 on every decode step) is pageable
+# (padded.is_pinned() == False).
 # Keeping recent unpinned `padded` buffers alive in this 64-entry ring (~140 KB,
 # >30 steps / ~300 ms vs ~0.13 ms H2D DMA) prevents Python from freeing/reusing
 # the host memory before the async DMA completes (the TorchTPU 0.3.0 UAF from
 # #2438), without falling back to blocking H2D (which drains the entire queued
 # TPU stream on torch_tpu and collapses step-to-step overlap).
 _H2D_KEEPALIVE: deque[torch.Tensor] = deque(maxlen=64)
+
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+
+
+def to_int32_checked(rows_cpu: torch.Tensor) -> torch.Tensor:
+    """Host integer rows as int32, raising if any value would not round-trip."""
+    if rows_cpu.dtype == torch.int32:
+        return rows_cpu
+    if rows_cpu.numel():
+        low, high = torch.aminmax(rows_cpu)
+        if int(low) < INT32_MIN or int(high) > INT32_MAX:
+            raise ValueError(f"int32 upload out of range: [{int(low)}, {int(high)}]")
+    return rows_cpu.to(torch.int32)
 
 
 def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
@@ -54,6 +69,40 @@ def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
+    if not padded.is_pinned():
+        _H2D_KEEPALIVE.append(padded)
+    return padded.to(device, non_blocking=True)
+
+
+def padded_h2d_with_column(
+    rows_cpu: torch.Tensor,
+    column_cpu: torch.Tensor,
+    rows: int,
+    device: str,
+    dtype: torch.dtype = torch.int64,
+) -> torch.Tensor:
+    """padded_h2d of [rows_cpu | column_cpu[:, None]]: [bs, C] and [bs] host rows
+    uploaded as one zero-padded [rows, C + 1] tensor of dtype (one H2D instead of
+    two). Both parts are cast to dtype on the host, the dtype warmup builds the
+    upload at: exact for int64; int32 range-checks both parts first."""
+    bs = rows_cpu.shape[0]
+    assert rows_cpu.dim() == 2 and column_cpu.shape == (bs,), (
+        rows_cpu.shape,
+        column_cpu.shape,
+    )
+    assert bs <= rows, (bs, rows)
+    assert not rows_cpu.is_floating_point() and not column_cpu.is_floating_point()
+    if dtype == torch.int32:
+        # The trailing column too: every value of the upload must fit.
+        rows_cpu = to_int32_checked(rows_cpu)
+        column_cpu = to_int32_checked(column_cpu)
+    padded = torch.zeros(
+        (rows, rows_cpu.shape[1] + 1),
+        dtype=dtype,
+        pin_memory=is_pin_memory_available(device),
+    )
+    padded[:bs, :-1] = rows_cpu
+    padded[:bs, -1] = column_cpu
     if not padded.is_pinned():
         _H2D_KEEPALIVE.append(padded)
     return padded.to(device, non_blocking=True)

@@ -20,6 +20,7 @@ from sglang_tpu.graph_runner.vit_tpu_compile_runner import (
     ViTTpuCompileRunner,
     _Qwen3VLRunContext,
 )
+from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
 from sglang_tpu.patches import _register_aten_fallbacks
 
 register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
@@ -109,6 +110,7 @@ class TestDeviceEncoderScatter(unittest.TestCase):
             patch.dict(os.environ),
             patch.object(mm_utils, "_is_tpu", True),
             patch.object(mm_schedule, "_is_tpu", True),
+            patch.object(mm_schedule, "mm_embed_policy", TpuMultimodalEmbedPolicy()),
             patch.object(mm_schedule, "embedding_cache", cache),
             patch.object(
                 mm_embed_tpu, "embed_mm_on_host", wraps=mm_embed_tpu.embed_mm_on_host

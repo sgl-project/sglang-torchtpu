@@ -32,7 +32,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_available_tokens,
     get_cp_sharded_padded_chunk_tokens,
 )
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring, window_page_size_of
 from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     chunk_granule,
     demand_inputs,
     largest_fitting_chunk,
+    retained_window_tokens,
     window_retirement,
 )
 
@@ -323,6 +324,21 @@ class SWAPrefillBudget(PrefillBudget):
         self.all_swa = all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
         self.additive_chunk = True
+        # The window allocation page, scaled like page_size.
+        self.window_page_size = (
+            self.page_size
+            // self.allocator.page_size
+            * window_page_size_of(self.allocator)
+        )
+        # The page a chunk checkpoint retires window rows at: the window page,
+        # but the tree page while a radix tree caches window rows
+        # (SWAComponent retires them at its pages).
+        self.checkpoint_page_size = (
+            self.page_size
+            if self.window_page_size < self.page_size
+            and self.tree_cache.supports_prefix_sharing()
+            else self.window_page_size
+        )
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -363,7 +379,7 @@ class SWAPrefillBudget(PrefillBudget):
             extend_input_len,
             max_new_tokens,
             sliding_window_size=self.tree_cache.sliding_window_size,
-            page_size=self.page_size,
+            page_size=self.window_page_size,
             allocation_limit=chunk_limit,
             host_hit_length=_single_window_hit(window_host_hit_lengths),
             additive_chunk=self.additive_chunk,
@@ -398,13 +414,21 @@ class SWAPrefillBudget(PrefillBudget):
             )
         return cap
 
+    def _checkpoint_headroom(self) -> int:
+        """Window rows a chunk checkpoint can keep behind its frontier, plus one
+        retirement page."""
+        window = self.tree_cache.sliding_window_size
+        if self.checkpoint_page_size > self.window_page_size:
+            # Tree-page retirement keeps max(window, page) rounded up to tree pages.
+            window = retained_window_tokens(window, self.checkpoint_page_size)
+        return window + self.checkpoint_page_size
+
     def _continuation_chunk_cap(self):
         # With overlap scheduling, the preceding chunk's retained window can
         # still appear evictable until its result commits. A continuation must
         # therefore reserve the full window plus allocator page slack, even
         # when the request has fewer than one window of decode tokens left.
-        headroom = self.tree_cache.sliding_window_size + self.page_size
-        cap = int(self.remaining_window_tokens) - headroom
+        cap = int(self.remaining_window_tokens) - self._checkpoint_headroom()
         return max(0, cap // self.page_size * self.page_size)
 
     def check_prefill(
@@ -569,6 +593,11 @@ class SWAPrefillBudget(PrefillBudget):
                 self.ceil_paged_tokens(extend_input_len),
                 max_new_tokens,
                 chunk_limit=chunk_limit,
+            )
+        if is_chunked_continuation and not self.req_ring:
+            # Match `_continuation_chunk_cap`'s checkpoint headroom.
+            self.swa_offset += self._checkpoint_headroom() - (
+                self.tree_cache.sliding_window_size + self.window_page_size
             )
 
 

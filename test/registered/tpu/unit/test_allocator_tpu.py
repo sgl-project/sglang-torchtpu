@@ -6,11 +6,18 @@ register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.disaggregation.decode import alloc_for_decode_prealloc
+from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.kv_free_fence import install_kv_free_fence
 
 
 def _make_allocator(
@@ -832,7 +839,9 @@ class TestAllocatorOnTpuDevice(CustomTestCase):
             need_sort=False,
         )
 
-    def _check_swa_tail_allocation(self, allocator, length, tail_length):
+    def _check_swa_tail_allocation(
+        self, allocator, length, tail_length, return_host=False
+    ):
         allocator.clear()
         mapping = allocator.full_to_swa_index_mapping
         # Nonzero old mappings expose a missing/overbroad clear of the head.
@@ -848,9 +857,10 @@ class TestAllocatorOnTpuDevice(CustomTestCase):
             torch.tensor([-1], dtype=torch.int64, device="tpu"),
             extend_num_tokens=length,
             swa_tail_len=tail_length,
+            return_host=return_host,
         )
 
-        self.assertEqual(result.device.type, "tpu")
+        self.assertEqual(result.device.type, "cpu" if return_host else "tpu")
         self.assertEqual(result.dtype, torch.int32)
         locations = torch.arange(128, 128 + length, dtype=torch.int64)
         self.assertTrue(torch.equal(result.cpu().long(), locations))
@@ -878,6 +888,66 @@ class TestAllocatorOnTpuDevice(CustomTestCase):
         ):
             with self.subTest(length=length, tail_length=tail_length):
                 self._check_swa_tail_allocation(allocator, length, tail_length)
+
+    def test_swa_tail_returns_host_locations_on_request(self):
+        """Catches ``return_host`` uploading the SWA tail's full-attention
+        locations, or handing back different locations, mapping or page
+        accounting than the upload path."""
+        allocator = self._make_swa_allocator()
+        for length, tail_length in (
+            (257, 257),
+            (257, 128),
+            (257, 129),
+        ):
+            with self.subTest(length=length, tail_length=tail_length):
+                self._check_swa_tail_allocation(
+                    allocator, length, tail_length, return_host=True
+                )
+
+    def test_decode_prealloc_gives_a_host_request_table_host_locations(self):
+        """Catches a PD decode preallocation uploading the locations a fenced
+        host-resident request table takes on the host (the upload is read
+        straight back, a read that waits for the forward in flight), or keeping
+        them on the host without the KV free fence, where that read-back is what
+        keeps the peer's KV behind the forward."""
+        allocator = self._make_swa_allocator()
+        table = ReqToTokenPool(
+            size=1, max_context_len=1024, device="tpu", enable_memory_saver=False
+        )
+        self.assertTrue(table.host_resident)
+        for fenced, req_to_token_pool, device in (
+            (False, table, "tpu"),
+            (True, table, "cpu"),
+            (True, None, "tpu"),
+        ):
+            with self.subTest(fenced=fenced, host_table=req_to_token_pool is not None):
+                if fenced and allocator.kv_free_fence is None:
+                    install_kv_free_fence(
+                        allocator,
+                        synchronize_device=torch.accelerator.synchronize,
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                        copies_draft_tail=False,
+                    )
+                allocator.clear()
+                kv_loc = alloc_for_decode_prealloc(
+                    StaticKVStorage(table, allocator),
+                    allocator,
+                    req=SimpleNamespace(kv=ReqKvInfo()),
+                    fill_len=257,
+                    delta_len=257,
+                    prefix_len=0,
+                    total_prefix_len=0,
+                    prefix_indices=None,
+                    uses_swa_tail=True,
+                    window_tails=dict.fromkeys(allocator.window_pool_names(), 129),
+                    req_to_token_pool=req_to_token_pool,
+                    # A peer that writes only pages, as the KV free fence holds.
+                    peer_state_types=(),
+                )
+                self.assertEqual(kv_loc.device.type, device)
+                self.assertTrue(
+                    torch.equal(kv_loc.cpu().long(), torch.arange(128, 128 + 257))
+                )
 
     def test_swa_tail_does_not_compile_request_lengths(self):
         """New prompt lengths must not retain one TPU program per KV-index slice."""

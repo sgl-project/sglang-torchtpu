@@ -22,11 +22,11 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import (
+from sglang_tpu.envs import envs
+from sglang_tpu.testing.utils.server_test_suite import (
     chip_pin_for_test,
     chip_url_for_test,
 )
-from sglang_tpu.envs import envs
 
 register_tpu_ci(
     est_time=110,
@@ -67,8 +67,8 @@ class TestTpuQwen306bSinglehostPromptLogprob(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        # setdefault: mode B runs these suites with SGLANG_PLATFORM=tpu_oot.
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        # setdefault: default to mode B (tpu_oot); callers may still override with tpu.
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         # Prompt logprobs are opt-in: serving them warms the extend graph with
         # FULL capture, which costs every prefill, so the default build rejects
         # the request. override() mutates the real environment, so the server

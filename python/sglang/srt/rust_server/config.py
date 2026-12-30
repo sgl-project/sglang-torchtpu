@@ -62,6 +62,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _request_length_limits(
+    scheduler: Scheduler, num_reserved_tokens: int
+) -> Tuple[int, int]:
+    """The Rust frontend's `(max_req_len, max_req_input_len)` from this fork's
+    scheduler limits.
+
+    Rust checks input + reserved slots + `max_new_tokens` <= `max_req_len`, and
+    input <= `max_req_input_len` with the reserved slots already taken out of
+    it (upstream's `get_request_length_limits`). This fork's `TpWorker` sets
+    `max_req_len = min(context_len, kv_capacity) - 1` and the scheduler refuses
+    an input of `max_req_input_len` tokens or more (`validate_input_length`),
+    without counting the reserved slots.
+    """
+    return (
+        scheduler.max_req_len + 1,
+        scheduler.max_req_input_len - 1 - num_reserved_tokens,
+    )
+
+
 def _build_server_args(
     scheduler: Scheduler,
     *,
@@ -85,6 +104,10 @@ def _build_server_args(
 
     sa = resolving_view(scheduler.server_args)
     mc = scheduler.model_config
+    num_reserved_tokens = compute_num_reserved_tokens()
+    max_req_len, max_req_input_len = _request_length_limits(
+        scheduler, num_reserved_tokens
+    )
     disaggregation_mode = {
         "null": ext.DisaggregationMode.Null,
         "prefill": ext.DisaggregationMode.Prefill,
@@ -222,7 +245,7 @@ def _build_server_args(
         return_hidden_states_mode=sa.return_hidden_states_mode,
         # Not a `server_args` field: `TokenizerManager` derives it, and the
         # rust ingress needs the same number for its total-token check.
-        num_reserved_tokens=compute_num_reserved_tokens(),
+        num_reserved_tokens=num_reserved_tokens,
         tokenizer_model_max_length=_tokenizer_model_max_length(
             scheduler.tokenizer, mc.context_len
         ),
@@ -231,6 +254,8 @@ def _build_server_args(
         # endpoints can serve them statically (no scheduler round-trip).
         version=__version__,
         max_total_num_tokens=scheduler.max_total_num_tokens,
+        max_req_len=max_req_len,
+        max_req_input_len=max_req_input_len,
         deployment_info=json.dumps(deployment_info),
         launch_server_info=_launch_server_info(scheduler),
         launch_model_info=json.dumps(
@@ -408,7 +433,7 @@ def _build_metrics_config(ext: ModuleType):
             return None
         return generate_buckets(rule, [])
 
-    return ext.MetricsConfig(
+    kwargs = dict(
         # Every process writes its prometheus_client samples under this
         # directory (set before the schedulers start); `/metrics` merges them.
         multiproc_dir=os.environ["PROMETHEUS_MULTIPROC_DIR"],
@@ -420,6 +445,10 @@ def _build_metrics_config(ext: ModuleType):
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
     )
+    if obs.metrics_server_port is not None:
+        # Omit the new keyword by default for older prebuilt extensions.
+        kwargs["mount_metrics_route"] = False
+    return ext.MetricsConfig(**kwargs)
 
 
 def _hicache_host_total_tokens(tree_cache: BasePrefixCache) -> Optional[int]:

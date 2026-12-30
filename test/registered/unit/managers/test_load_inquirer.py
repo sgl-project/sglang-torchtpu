@@ -1,10 +1,17 @@
 import unittest
+from array import array
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sglang.srt.disaggregation.decode import DecodeRequest
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.io_struct import (
+    AbortReq,
+    BatchTokenizedGenerateReqInput,
+    TokenizedGenerateReqInput,
+)
+from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.schedule_policy import (
     CacheAwarePolicy,
     SchedulePolicy,
@@ -16,8 +23,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
+from sglang.srt.managers.scheduler_components.request_receiver import (
+    SchedulerRequestReceiver,
+)
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
 from sglang.srt.observability.metrics_collector import SchedulerStats
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue
 
@@ -118,16 +129,9 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                     CacheRequestHandle("waiting", 0)
                 )
 
-    def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
-        """A preallocated request whose input has arrived is ready, with its tokens."""
-        ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
-        prealloc = decode_queue(
-            ListKind.PD_PREALLOC,
-            [
-                DecodeRequest(req=ready, kv_receiver=None, waiting_for_input=True),
-                DecodeRequest(req=pending, kv_receiver=None),
-            ],
-        )
+    def get_full_loads(self, prealloc=(), **overrides):
+        """A decode inquirer's whole snapshot, with ``prealloc`` queued."""
+        prealloc = decode_queue(ListKind.PD_PREALLOC, list(prealloc))
         inquirer = replace(
             self.make_inquirer(disaggregation_mode=DisaggregationMode.DECODE),
             pool_stats_observer=SimpleNamespace(
@@ -148,6 +152,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_total_prefill_uncached_tokens=lambda: 0,
             get_total_prefill_busy_us=lambda: 0,
             get_decode_moment_totals=lambda: (0,),
+            **overrides,
         )
         module = "sglang.srt.managers.scheduler_components.load_inquirer"
         with (
@@ -156,7 +161,17 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             ),
             patch(f"{module}.get_parallel", return_value=SimpleNamespace(dp_rank=0)),
         ):
-            loads = inquirer.get_loads()
+            return inquirer.get_loads()
+
+    def test_decode_loads_count_prealloc_requests_waiting_for_input(self):
+        """A preallocated request whose input has arrived is ready, with its tokens."""
+        ready, pending = FakeReq(seqlen=30), FakeReq(seqlen=70)
+        loads = self.get_full_loads(
+            prealloc=[
+                DecodeRequest(req=ready, kv_receiver=None, waiting_for_input=True),
+                DecodeRequest(req=pending, kv_receiver=None),
+            ]
+        )
 
         self.assertEqual(loads.disaggregation.decode_prealloc_queue_reqs, 2)
         self.assertEqual(loads.queues.prealloc_ready, 1)
@@ -221,6 +236,66 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         )
         self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 120)
 
+    def test_loads_report_the_requests_taken_in_from_the_frontend(self):
+        """The snapshot carries the generation requests, and their input tokens
+        (or embedding rows), that a TokenizerManager counts as sent to this
+        rank: behind the DP controller, the ones naming a rank; batches by
+        request; never control messages. A snapshot without a receiver
+        reports none. It also carries the windowed hit rate the frontend
+        scales those tokens by, unrounded, apart from the per-report one."""
+
+        def generation(num_tokens, routed_dp_rank=None, embeds=False):
+            return TokenizedGenerateReqInput(
+                rid=f"r{num_tokens}",
+                input_text="",
+                input_ids=None if embeds else array("q", range(num_tokens)),
+                input_embeds=[[0.5]] * num_tokens if embeds else None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(max_new_tokens=1),
+                return_logprob=False,
+                logprob_start_len=-1,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+                routed_dp_rank=routed_dp_rank,
+            )
+
+        recv_reqs = [
+            generation(3),
+            generation(5, routed_dp_rank=1),
+            BatchTokenizedGenerateReqInput(
+                batch=[generation(7, routed_dp_rank=1), generation(11)]
+            ),
+            generation(13, routed_dp_rank=1, embeds=True),
+            AbortReq(rid="r3"),
+        ]
+        module = "sglang.srt.managers.scheduler_components.request_receiver"
+        for num_dp_ranks, expected in [(2, (3, 25)), (1, (5, 39))]:
+            receiver = SimpleNamespace(received=IntakeCounter())
+            with patch(
+                f"{module}.get_parallel",
+                return_value=SimpleNamespace(num_dp_ranks=num_dp_ranks),
+            ):
+                SchedulerRequestReceiver._count_received(receiver, recv_reqs)
+            loads = self.get_full_loads(get_received=lambda: receiver.received)
+            self.assertEqual(
+                (loads.total_received_reqs, loads.total_received_tokens),
+                expected,
+                f"num_dp_ranks={num_dp_ranks}",
+            )
+            self.assertEqual(
+                (loads.num_unreceived_reqs, loads.num_unreceived_uncached_tokens),
+                (0, 0),
+            )
+        loads = self.get_full_loads(get_recent_cache_hit_rate=lambda: 0.123456)
+        self.assertEqual(
+            (loads.total_received_reqs, loads.total_received_tokens), (0, 0)
+        )
+        self.assertEqual(
+            (loads.cache_hit_rate, loads.recent_cache_hit_rate), (0.0, 0.123456)
+        )
+
     def test_scheduler_wires_storage_provider(self):
         from sglang.srt.managers.scheduler import Scheduler
 
@@ -242,6 +317,8 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             waiting_queue=[req],
             chunked_req=None,
             request_lists=None,
+            request_receiver=SimpleNamespace(received=IntakeCounter()),
+            rust_server=None,
         )
 
         Scheduler.init_load_inquirer(scheduler)
@@ -250,6 +327,11 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
         self.assertIs(inquirer.get_waiting_storage_span, get_storage_span)
         self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 20)
         get_storage_span.assert_called_once_with(req.cache_request_handle)
+        # Received counts: the receiver's from a TokenizerManager, the embedded
+        # Rust listener's when there is one, whichever receiver class it built.
+        self.assertIs(inquirer.get_received(), scheduler.request_receiver.received)
+        scheduler.rust_server = SimpleNamespace(received=IntakeCounter())
+        self.assertIs(inquirer.get_received(), scheduler.rust_server.received)
 
 
 if __name__ == "__main__":

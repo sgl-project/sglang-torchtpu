@@ -270,6 +270,31 @@ class TestPrefillAbortHandling(unittest.TestCase):
         # must stay rejected. It ages out on its own.
         self.assertTrue(mgr.is_aborted(ROOM))
 
+    def test_peeked_failure_keeps_the_room_until_its_clear(self):
+        """A held abort reports its reason before its sender drains, so reading
+        it must neither conclude nor clear the sender; the later clear drops
+        the reason with the room."""
+        mgr = _prefill_manager()
+        _populate_send_state(mgr, ROOM)
+        mgr._drain_engine = lambda: None
+        mgr.is_dummy_cp_rank = False
+        mgr.bootstrap_timeout = 300
+        sender = RaidenKVSender.__new__(RaidenKVSender)
+        sender.kv_mgr = mgr
+        sender.bootstrap_room = ROOM
+        sender.conclude_state = None
+        sender.init_time = time.time()
+        mgr._dispatch(_abort_frame(ROOM))
+
+        for _ in range(2):
+            self.assertIn("abort", str(sender.peek_failure_exception()).lower())
+        self.assertIsNone(sender.conclude_state)
+        self.assertIn(ROOM, mgr.failure_records)
+        self.assertIn(ROOM, mgr.request_status)
+
+        sender.clear()
+        self.assertNotIn(ROOM, mgr.failure_records)
+
     def _sender_manager(self, dummy_cp_rank=False):
         mgr = _gate_manager()
         mgr._drain_engine = lambda: None

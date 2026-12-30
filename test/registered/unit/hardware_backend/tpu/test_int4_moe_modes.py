@@ -54,7 +54,7 @@ class TestUnpackInt4OffsetBinary(CustomTestCase):
 
 class TestVmemFp8Preparation(CustomTestCase):
     def test_packed_storage_scales_and_idempotence(self):
-        from sglang.srt.environ import envs
+        from sglang_tpu.envs import envs
         from sglang_tpu.w4a16_moe import (
             prepare_tpu_w4a16_moe_weights,
         )
@@ -92,7 +92,7 @@ class TestVmemFp8Preparation(CustomTestCase):
             torch.testing.assert_close(layer.w13_weight_packed, before, rtol=0, atol=0)
 
     def test_unsupported_groups_fail_before_mutation(self):
-        from sglang.srt.environ import envs
+        from sglang_tpu.envs import envs
         from sglang_tpu.w4a16_moe import (
             prepare_tpu_w4a16_moe_weights,
         )
@@ -149,15 +149,14 @@ class TestScaleStorage(CustomTestCase):
         )
 
     def test_vmem_fp8_ignores_the_opt_out(self):
-        from sglang.srt.environ import envs
-        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import envs
         from sglang_tpu.w4a16_moe import (
             prepare_tpu_w4a16_moe_weights,
         )
 
         layer, _ = self._layer()
         with (
-            tpu_envs.SGLANG_TPU_INT4_MOE_FP32_SCALES.override(False),
+            envs.SGLANG_TPU_INT4_MOE_FP32_SCALES.override(False),
             envs.SGLANG_TPU_INT4_MOE_MODE.override("vmem-fp8"),
         ):
             prepare_tpu_w4a16_moe_weights(layer, 32)
@@ -166,8 +165,8 @@ class TestScaleStorage(CustomTestCase):
 
 class TestResolveInt4MoeMode(CustomTestCase):
     def test_unset_and_empty_mean_the_default_w4a16_path(self):
-        from sglang.srt.environ import envs
-        from sglang.srt.layers.moe.tpu_moe_utils import resolve_int4_moe_mode
+        from sglang_tpu.envs import envs
+        from sglang_tpu.moe.int4_mode import resolve_int4_moe_mode
 
         with envs.SGLANG_TPU_INT4_MOE_MODE.override(None):
             self.assertIsNone(resolve_int4_moe_mode())
@@ -175,8 +174,8 @@ class TestResolveInt4MoeMode(CustomTestCase):
             self.assertIsNone(resolve_int4_moe_mode())
 
     def test_named_modes_pass_through(self):
-        from sglang.srt.environ import envs
-        from sglang.srt.layers.moe.tpu_moe_utils import resolve_int4_moe_mode
+        from sglang_tpu.envs import envs
+        from sglang_tpu.moe.int4_mode import resolve_int4_moe_mode
 
         for mode in ("vmem-bf16", "vmem-fp8"):
             with self.subTest(mode=mode):
@@ -184,8 +183,8 @@ class TestResolveInt4MoeMode(CustomTestCase):
                     self.assertEqual(resolve_int4_moe_mode(), mode)
 
     def test_unknown_mode_raises(self):
-        from sglang.srt.environ import envs
-        from sglang.srt.layers.moe.tpu_moe_utils import resolve_int4_moe_mode
+        from sglang_tpu.envs import envs
+        from sglang_tpu.moe.int4_mode import resolve_int4_moe_mode
 
         with envs.SGLANG_TPU_INT4_MOE_MODE.override("w4a8"):
             with self.assertRaisesRegex(ValueError, "Unsupported TPU INT4 MoE mode"):

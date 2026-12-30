@@ -35,7 +35,7 @@ import torch
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kv_free_fence import HeldPages
+from sglang_tpu.kv_free_fence import HeldPages, get_kv_free_fence
 
 # Decode steps where no request starts a new page compute out_cache_loc as
 # last_loc + 1 directly (skips ~8 tiny host torch ops). Identical values.
@@ -188,11 +188,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     def _ensure_free_pages(self, num_pages: int) -> bool:
         """Make ``free_pages`` hold at least ``num_pages``, taking held pages
         when short."""
-        if (
-            self.kv_free_fence is not None
-            and not self.kv_free_fence.in_forward_write_target
-        ):
-            self.kv_free_fence.stats.non_forward_allocs += 1
+        fence = get_kv_free_fence(self)
+        if fence is not None and not fence.in_forward_write_target:
+            fence.stats.non_forward_allocs += 1
         if num_pages > len(self.free_pages):
             self.merge_and_sort_free()
         short = num_pages - len(self.free_pages)
@@ -200,16 +198,17 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             return True
         if short > self.held_pages.num_pages:
             return False
-        if self.kv_free_fence.in_forward_write_target:
+        assert fence is not None
+        if fence.in_forward_write_target:
             # Device compute runs in launch order, so this forward writes last.
-            self.kv_free_fence.stats.pages_borrowed += short
+            fence.stats.pages_borrowed += short
             self.free_pages = torch.cat(
                 (self.held_pages.borrow(short), self.free_pages)
             )
         else:
             # Other allocations may be DMA targets, which are not ordered after
             # the forward that may still write these.
-            self.kv_free_fence.wait_for_in_flight()
+            fence.wait_for_in_flight()
             self.merge_and_sort_free()
         return num_pages <= len(self.free_pages)
 
@@ -445,10 +444,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             page_id.to(device="cpu", dtype=torch.int32) for page_id in page_ids
         )
         self._mark_released(torch.cat(normalized))
+        fence = get_kv_free_fence(self)
         tag = (
             None
-            if self.kv_free_fence is None
-            else self.kv_free_fence.hold_tag(
+            if fence is None
+            else fence.hold_tag(
                 num_pages=sum(page_id.numel() for page_id in normalized)
             )
         )
