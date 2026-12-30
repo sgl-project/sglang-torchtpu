@@ -354,6 +354,7 @@ class ServerArgs:
         "Glm5NextForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
         "Qwen4ExpForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via

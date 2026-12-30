@@ -267,6 +267,14 @@ def _make_active_num_tokens(cu_q_lens: torch.Tensor, non_empty_bs: int) -> torch
     return cu_q_lens[non_empty_bs].clone()
 
 
+def _is_single_row_verify(forward_batch) -> bool:
+    """A verify of one row per request (a speculative step without drafts): a decode step."""
+    return (
+        forward_batch.forward_mode.is_target_verify()
+        and forward_batch.spec_info.num_tokens_per_req == 1
+    )
+
+
 def _is_fixed_width_eagle_refresh(forward_batch) -> bool:
     spec_info = forward_batch.spec_info
     return (
@@ -1106,7 +1114,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         page_size = self.page_size
         device = forward_batch.seq_lens.device
         decode_query_size = self._forward_decode_query_size(forward_batch)
-        is_decode = forward_batch.forward_mode.is_decode() or decode_query_size > 1
+        is_decode = (
+            forward_batch.forward_mode.is_decode()
+            or decode_query_size > 1
+            or _is_single_row_verify(forward_batch)
+        )
         distribution = self._get_cached_rpa_distribution(
             is_decode, non_empty_bs, device
         )
