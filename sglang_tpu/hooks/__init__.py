@@ -66,6 +66,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.hicache_runtime_attach import guard_runtime_attach
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.hyperconnection import eager_gated_residual
@@ -168,6 +169,11 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 # (target, hook, hook_type) triples.
 
 HOOKS: list[tuple] = [
+    (
+        "sglang.srt.managers.scheduler.Scheduler.attach_hicache_storage_wrapped",
+        guard_runtime_attach,
+        HookType.AROUND,
+    ),
     (
         "sglang.srt.state_capturer.base.BaseTopkCapturer.__init__",
         device_cache_on_every_rank,
