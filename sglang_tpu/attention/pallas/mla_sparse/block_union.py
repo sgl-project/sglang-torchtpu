@@ -680,9 +680,10 @@ def union_plan(
     table: ``(ok, rows, mem, cnt, step_block, step_local, step_first, step_last,
     num_valid)``. ``ok`` False: the batch must take the per-query kernel (a block
     spans two requests, a union passes UNION_CAP, or the packed rows overflow
-    ``mean_pieces`` per block). union_attention's ``split`` takes every plan that
-    fits. ``split_slot`` (needs ``mem_strided``): split_slot_layout's pieces, and
-    its ``pairs`` appended to the plan."""
+    ``mean_pieces`` per block). The last request may end inside a block: only
+    padding rows follow it, and they have no picks (-1). union_attention's
+    ``split`` takes every plan that fits. ``split_slot`` (needs ``mem_strided``):
+    split_slot_layout's pieces, and its ``pairs`` appended to the plan."""
     num_tokens = topk_indices.shape[0]
     max_num_seqs = cu_q_lens.shape[0] - 1
     pages_per_seq = page_indices.shape[0] // max_num_seqs
@@ -700,9 +701,9 @@ def union_plan(
     steps = jnp.maximum((cnt + PIECE - 1) // PIECE, 1).astype(jnp.int32)
     off = (jnp.cumsum(steps) - steps).astype(jnp.int32)
     ends = cu_q_lens[1:]
-    real = jnp.arange(max_num_seqs) < distribution[2]
     # Positions are per request: every block must lie in one.
-    aligned = jnp.all(jnp.where(real[:-1], ends[:-1] % BLOCK == 0, True))
+    followed = jnp.arange(max_num_seqs) < distribution[2] - 1
+    aligned = jnp.all(jnp.where(followed, ends % BLOCK == 0, True))
     ok = aligned & (jnp.max(cnt) <= UNION_CAP) & (jnp.sum(steps) <= total_steps)
     first_token = jnp.arange(blocks, dtype=jnp.int32) * BLOCK
     seq = jnp.sum(first_token[:, None] >= ends[None, :], axis=1)

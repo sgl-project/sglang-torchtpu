@@ -59,8 +59,8 @@ def fallback_stats_jax(rows, cu_q_lens, distribution, positions: int):
     steps = jnp.maximum((cnt + union.PIECE - 1) // union.PIECE, 1)
     budget = num_tokens // union.BLOCK * union.mean_pieces()
     ends = cu_q_lens[1:]
-    real = jnp.arange(ends.shape[0]) < distribution[2]
-    aligned = jnp.all(jnp.where(real[:-1], ends[:-1] % union.BLOCK == 0, True))
+    followed = jnp.arange(ends.shape[0]) < distribution[2] - 1
+    aligned = jnp.all(jnp.where(followed, ends % union.BLOCK == 0, True))
     over_cap = jnp.max(cnt) > union.UNION_CAP
     over_pieces = jnp.sum(steps) > budget
     ok = aligned & ~over_cap & ~over_pieces
