@@ -1449,6 +1449,10 @@ class TpuEnvs:
     SGLANG_TPU_HYBRID_DECODE_T_COLD_MAX = EnvInt(32768)
     # TP0-only periodic telemetry log cadence (evaluated requests; 0 disables).
     SGLANG_TPU_HYBRID_DECODE_LOG_EVERY = EnvInt(50)
+    # Lossless host-side radix prefix-match accelerator: zero-copy read-only
+    # prompt views, SIMD/memoryview RadixKey.match_at, and path-verified
+    # O(depth) match_prefix caching with full component validator + LRU replay.
+    SGLANG_TPU_FAST_RADIX_MATCH = EnvBool(True)
 
     @classmethod
     def names(cls) -> list[str]:

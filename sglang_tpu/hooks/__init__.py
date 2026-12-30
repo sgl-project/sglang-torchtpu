@@ -761,6 +761,13 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
 
         hooks.extend(decode_stall_profiler_hooks())
 
+    if envs.SGLANG_TPU_FAST_RADIX_MATCH.get():
+        from sglang_tpu.hooks.fast_radix_match import (
+            hook_specs as fast_radix_match_hooks,
+        )
+
+        hooks.extend(fast_radix_match_hooks())
+
     return _compose_around_hooks(hooks)
 
 
