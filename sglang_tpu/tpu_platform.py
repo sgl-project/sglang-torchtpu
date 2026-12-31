@@ -2580,6 +2580,12 @@ class TpuSRTPlatform(SRTPlatform):
             # After _prepare_tpu_env: the key must see the final LIBTPU_INIT_ARGS.
             add_tpu_kernel_inputs_to_compile_cache_key()
 
+            # Pin process/mempolicy BEFORE `import torch_tpu` allocates the 4 GiB
+            # TPU_PREMAPPED_BUFFER_SIZE host staging pool and scheduler heap.
+            from sglang_tpu.numa_pin import apply_engine_numa_policy
+
+            apply_engine_numa_policy()
+
             import torch_tpu  # noqa: F401
 
             apply_tpu_patches()
