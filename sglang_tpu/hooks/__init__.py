@@ -583,6 +583,11 @@ HOOKS: list[tuple] = [
         skip_q_b,
         HookType.AROUND,
     ),
+    (
+        "sglang.srt.layers.layernorm.RMSNorm.forward_native",
+        rms_norm_forward_native,
+        HookType.AROUND,
+    ),
 ]
 
 HOOKS.extend(dsv4_hooks())
