@@ -26,6 +26,19 @@ MODEL_ARGS="${MODEL_ARGS-}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-30000}"
 
+# Each video request starts an ffmpeg encoder, and the child process closes the
+# stdout and stderr it inherits before it runs ffmpeg. On a network file system
+# that close flushes the file: GCS FUSE (a CDK job's /cdk-outputs) uploads the
+# whole log again, and every server process that writes to it waits. When
+# stdout or stderr is a regular file, a relay process holds the file and the
+# server writes into a pipe.
+if [[ -f /dev/stdout && /dev/stdout -ef /dev/stderr ]]; then
+  exec > >(exec cat) 2>&1
+else
+  if [[ -f /dev/stdout ]]; then exec > >(exec cat); fi
+  if [[ -f /dev/stderr ]]; then exec 2> >(exec cat >&2); fi
+fi
+
 # shellcheck disable=SC2086
 exec python3 -m sglang.multimodal_gen.runtime.launch_server \
   --model-path "${MODEL}" \
