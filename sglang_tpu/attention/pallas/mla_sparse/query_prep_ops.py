@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Torch custom-op wrappers for sparse-MLA fused query preparation kernels."""
 
-from __future__ import annotations
-
+# cpu_export_jax_op reads the op wrappers' jax.Array annotations as objects: no
+# ``from __future__ import annotations`` here (it turns them into strings).
+import jax
 import torch
 
 from sglang_tpu.attention.pallas.mla_sparse.query_prep import (
@@ -26,18 +27,23 @@ def build_padded_query_op(*, head_major: bool = False, token_major: bool = False
         return _OPS[key]
     suffix = ("_hmt" if token_major else "_hm") if head_major else ""
 
-    def _wrapped(q, w_kc, cos_sin, rot):
+    def _wrapped(
+        q: jax.Array, w_kc: jax.Array, cos_sin: jax.Array, rot: jax.Array
+    ) -> jax.Array:
         return absorbed_padded_query(
             q, w_kc, cos_sin, rot, head_major=head_major, token_major_out=token_major
+        )
+
+    def _fake(q, w_kc, cos_sin, rot):
+        return q.new_empty(
+            (q.shape[0], w_kc.shape[0], padded_head_dim(w_kc.shape[2], rot.shape[0]))
         )
 
     op = cpu_export_jax_op(
         f"sglang_tpu_pallas::mla_absorbed_padded_query{suffix}",
         _wrapped,
-        fake_impl=lambda q, w_kc, cos_sin, rot: q.new_empty(
-            (q.shape[0], w_kc.shape[0], padded_head_dim(w_kc.shape[2], rot.shape[0]))
-        ),
     )
+    op.register_fake(_fake)
     _OPS[key] = op
     return op
 
@@ -50,7 +56,13 @@ def build_padded_key_query_op(*, head_major: bool = False, token_major: bool = F
         return _OPS[key]
     suffix = ("_hmt" if token_major else "_hm") if head_major else ""
 
-    def _wrapped(q, w_kc, cos_sin, rot, k_pe):
+    def _wrapped(
+        q: jax.Array,
+        w_kc: jax.Array,
+        cos_sin: jax.Array,
+        rot: jax.Array,
+        k_pe: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
         return absorbed_padded_key_query(
             q,
             w_kc,
@@ -61,10 +73,8 @@ def build_padded_key_query_op(*, head_major: bool = False, token_major: bool = F
             token_major_out=token_major,
         )
 
-    op = cpu_export_jax_op(
-        f"sglang_tpu_pallas::mla_absorbed_padded_key_query{suffix}",
-        _wrapped,
-        fake_impl=lambda q, w_kc, cos_sin, rot, k_pe: (
+    def _fake(q, w_kc, cos_sin, rot, k_pe):
+        return (
             q.new_empty(
                 (
                     q.shape[0],
@@ -73,8 +83,13 @@ def build_padded_key_query_op(*, head_major: bool = False, token_major: bool = F
                 )
             ),
             torch.empty_like(k_pe),
-        ),
+        )
+
+    op = cpu_export_jax_op(
+        f"sglang_tpu_pallas::mla_absorbed_padded_key_query{suffix}",
+        _wrapped,
     )
+    op.register_fake(_fake)
     _OPS[key] = op
     return op
 
@@ -84,13 +99,18 @@ def build_key_rope_op():
     key = ("key_rope",)
     if key in _OPS:
         return _OPS[key]
+
+    def _wrapped(k_pe: jax.Array, cos_sin: jax.Array, rot: jax.Array) -> jax.Array:
+        return roped_key(k_pe, cos_sin, rot)
+
+    def _fake(k_pe, cos_sin, rot):
+        return k_pe.new_empty(k_pe.shape, dtype=cos_sin.dtype)
+
     op = cpu_export_jax_op(
         "sglang_tpu_pallas::mla_key_rope",
-        roped_key,
-        fake_impl=lambda k_pe, cos_sin, rot: k_pe.new_empty(
-            k_pe.shape, dtype=cos_sin.dtype
-        ),
+        _wrapped,
     )
+    op.register_fake(_fake)
     _OPS[key] = op
     return op
 
@@ -115,20 +135,31 @@ def build_padded_heads_query_op(with_key: bool):
         )
 
     if with_key:
-        op = cpu_export_jax_op(
-            op_name,
-            lambda q, w_kc, cos_sin, rot, k_pe: _heads(q, w_kc, cos_sin, rot, k_pe),
-            fake_impl=lambda q, w_kc, cos_sin, rot, k_pe: (
-                _qfake(q, w_kc, rot),
-                torch.empty_like(k_pe),
-            ),
-        )
+
+        def _wrapped(
+            q: jax.Array,
+            w_kc: jax.Array,
+            cos_sin: jax.Array,
+            rot: jax.Array,
+            k_pe: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return _heads(q, w_kc, cos_sin, rot, k_pe)
+
+        def _fake(q, w_kc, cos_sin, rot, k_pe):
+            return _qfake(q, w_kc, rot), torch.empty_like(k_pe)
+
     else:
-        op = cpu_export_jax_op(
-            op_name,
-            lambda q, w_kc, cos_sin, rot: _heads(q, w_kc, cos_sin, rot, None)[0],
-            fake_impl=lambda q, w_kc, cos_sin, rot: _qfake(q, w_kc, rot),
-        )
+
+        def _wrapped(
+            q: jax.Array, w_kc: jax.Array, cos_sin: jax.Array, rot: jax.Array
+        ) -> jax.Array:
+            return _heads(q, w_kc, cos_sin, rot, None)[0]
+
+        def _fake(q, w_kc, cos_sin, rot):
+            return _qfake(q, w_kc, rot)
+
+    op = cpu_export_jax_op(op_name, _wrapped)
+    op.register_fake(_fake)
     _OPS[key] = op
     return op
 
@@ -138,12 +169,17 @@ def build_window_query_unpack_op():
     key = ("window_query_unpack",)
     if key in _OPS:
         return _OPS[key]
+
+    def _wrapped(x: jax.Array) -> jax.Array:
+        return unpack_window_queries(x)
+
+    def _fake(x):
+        return x.new_empty((x.shape[1], x.shape[0] * x.shape[2], x.shape[3]))
+
     op = cpu_export_jax_op(
         "sglang_tpu_pallas::mla_unpack_window_queries",
-        unpack_window_queries,
-        fake_impl=lambda x: x.new_empty(
-            (x.shape[1], x.shape[0] * x.shape[2], x.shape[3])
-        ),
+        _wrapped,
     )
+    op.register_fake(_fake)
     _OPS[key] = op
     return op

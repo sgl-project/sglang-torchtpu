@@ -807,6 +807,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         forward_batch: ForwardBatch,
         q_rope: Optional[torch.Tensor],
         k_rope: Optional[torch.Tensor],
+        kv_lens: Optional[torch.Tensor] = None,
+        page_indices: Optional[torch.Tensor] = None,
+        q_head_num: Optional[int] = None,
     ) -> tuple:
         if q.shape[-1] == layer.v_head_dim:
             return super()._mla_kernel_args(
@@ -816,6 +819,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 forward_batch=forward_batch,
                 q_rope=q_rope,
                 k_rope=k_rope,
+                kv_lens=kv_lens,
+                page_indices=page_indices,
+                q_head_num=q_head_num,
             )
         args = super()._mla_kernel_args(
             q=q[..., : layer.v_head_dim],
@@ -824,6 +830,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             forward_batch=forward_batch,
             q_rope=q_rope,
             k_rope=k_rope,
+            kv_lens=kv_lens,
+            page_indices=page_indices,
+            q_head_num=q_head_num,
         )
         if self._fused_q_min_rows:
             return (q.contiguous(), *args[1:])
