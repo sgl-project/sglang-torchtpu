@@ -23,6 +23,7 @@ from sglang_tpu.compilation.recompilation_checker import (
 )
 from sglang_tpu.compilation.warmup_queue import current_warmup_queue
 from sglang_tpu.dflash_utils_tpu import register_argmax_draft_top_k
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental import runs_draft_prompt_pass
 from sglang_tpu.experimental.compilation.spec_compile_policy import (
     TpuSpecDecodeCompilePolicyMixin,
@@ -49,7 +50,11 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
 
     def target_verify_logits_output_modes(self) -> tuple[LogitsOutputMode, ...]:
         # TpuBlockSpecWorker.verify_top_k_width reads the same negotiated width.
-        if self.is_draft_worker or self._distributed_top_k_width() is None:
+        if (
+            self.is_draft_worker
+            or tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get()
+            or self._distributed_top_k_width() is None
+        ):
             return (LogitsOutputMode.FULL_VOCAB,)
         return (LogitsOutputMode.FULL_VOCAB, LogitsOutputMode.DISTRIBUTED_TOP_K)
 
@@ -63,6 +68,9 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         """Compile the draft block forward and the draft KV writer."""
         if not self.is_draft_worker:
             raise ValueError("precompile_draft runs on the draft runner only.")
+        if tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get():
+            # DFlash2Megakernel.warmup compiles the fused Pallas step/seed/extend programs.
+            return
         if self.b_bucketer is None:
             raise ValueError("b_bucketer must be initialized before precompile_draft.")
         start = time.perf_counter()
