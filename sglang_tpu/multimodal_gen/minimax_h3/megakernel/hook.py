@@ -78,6 +78,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 import weakref
 
 import torch
@@ -161,6 +162,7 @@ class Options:
     levers: frozenset = frozenset()
     tiling_overrides: tuple = ()
     vouch_margin: float | None = None
+    sum_vouch_margin: float = 8.0
     shard_adaln: bool = False
     rows: tuple = ()
     span_q_tiles: bool = False
@@ -225,6 +227,13 @@ def read_options() -> Options:
     """
     structured = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.get()
     margin = VOUCH_MARGIN if envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get() else None
+    sum_margin = float(envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH_MARGIN.get())
+    if not math.isfinite(sum_margin) or sum_margin < 0.0:
+        raise ValueError(
+            "SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH_MARGIN must be a finite "
+            f"number >= 0; got {sum_margin!r}"
+        )
+    sum_margin = 0.0 if sum_margin == 0.0 else sum_margin
     levers, overrides = frozenset(), ()
     if structured:
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
@@ -241,6 +250,7 @@ def read_options() -> Options:
         levers=levers,
         tiling_overrides=overrides,
         vouch_margin=margin,
+        sum_vouch_margin=sum_margin,
         shard_adaln=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get(),
         rows=parse_rows(envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get()),
         span_q_tiles=_image_span_q_tiles(),
@@ -1077,6 +1087,7 @@ def _op_for(config, devices: int, options: Options):
         devices,
         options.structured,
         options.vouch_margin,
+        options.sum_vouch_margin,
         options.levers,
         options.tiling_overrides,
         options.span_q_tiles,
@@ -1090,6 +1101,7 @@ def _op_for(config, devices: int, options: Options):
             devices,
             structured=options.structured,
             vouch_margin=options.vouch_margin,
+            sum_vouch_margin=options.sum_vouch_margin,
             levers=options.levers,
             tiling_overrides=options.tiling_overrides,
             span_q_tiles=options.span_q_tiles,
@@ -1170,13 +1182,10 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
     if options.vouch_margin is None:
         vouched = ""
     elif "sum_vouch" in options.levers:
-        # Levers come with the static-structure option, which imports op.
-        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
-
         vouched = (
             "; from each request's second step, also at a fixed max the online "
             "layers' heads whose softmax row sums at a fixed max stayed "
-            f"2^{stack_op.SUM_VOUCH_MARGIN:g} inside [2^-60, 2^104] in the request's "
+            f"2^{options.sum_vouch_margin:g} inside [2^-60, 2^104] in the request's "
             "previous step, checked on each step's own row sums (the step "
             "recomputed with the proven layers when one is out; structured calls "
             "at the sum_vouch row counts)"
