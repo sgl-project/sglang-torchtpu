@@ -2061,6 +2061,32 @@ class ServingChatTestCase(CustomTestCase):
         self.assertEqual(response.usage.total_tokens, 2073)
         self.assertEqual(response.usage.prompt_tokens_details.image_tokens, 2035)
 
+    def test_kimi_k3_cached_tokens_stay_within_prompt_tokens(self):
+        # A 130-token input: its page-aligned 128-token cache hit covers one stub token.
+        _use_chat_encoding(self.chat, "kimi_k3")
+        ret = [
+            {
+                "text": "Answer",
+                "meta_info": {
+                    "id": "chatcmpl-kimi-k3-cached",
+                    "prompt_tokens": 130,
+                    "completion_tokens": 1,
+                    "cached_tokens": 128,
+                    "finish_reason": {"type": "stop", "matched": None},
+                    "weight_version": "default",
+                },
+            }
+        ]
+
+        # The chat route builds the response with the K3 wire.
+        wire = self.chat.chat_wire.new_response(self.basic_req, created=123)
+        response = self.chat._build_chat_response(
+            self.basic_req, ret, created=123, wire=wire
+        )
+
+        self.assertEqual(response.usage.prompt_tokens, 127)
+        self.assertEqual(response.usage.prompt_tokens_details.cached_tokens, 127)
+
     def test_kimi_tool_call_keeps_default_reasoning(self):
         self.template_manager.reasoning_config = ReasoningToggleConfig(
             toggle_param="thinking", default_enabled=True
@@ -6587,6 +6613,26 @@ class K3StreamSpecConformanceTestCase(unittest.TestCase):
             usage["prompt_tokens_details"]["cached_tokens"],
         )
         self.assertEqual(usage["prompt_tokens"], 10 - self._STUB)
+
+    def test_cached_tokens_stay_within_prompt_tokens(self):
+        # A 130-token input: its page-aligned 128-token cache hit covers one stub token.
+        req = self._req(stream_options={"include_usage": True})
+        event = self._event(
+            prompt_tokens=130,
+            cached_tokens=128,
+            finish={"type": "stop", "matched": None},
+        )
+        with envs.SGLANG_USAGE_HEADER_PREFIX.override("X-Test-Usage"):
+            frames = self._frames(self._stream([event], req))
+            headers = self.wire.headers()
+        end = [f for f in frames if f["choices"] and f["choices"][0]["finish_reason"]]
+        summary = [f for f in frames if f["choices"] == []]
+        for usage in (end[0]["choices"][0]["usage"], summary[0]["usage"]):
+            self.assertEqual(usage["prompt_tokens"], 130 - self._STUB)
+            self.assertEqual(
+                usage["prompt_tokens_details"]["cached_tokens"], 130 - self._STUB
+            )
+        self.assertEqual(int(headers["X-Test-Usage-Cached-Tokens"]), 130 - self._STUB)
 
     # ------------- constant response id -------------
     def test_wire_id_is_constant_across_frames_with_n_gt_1(self):

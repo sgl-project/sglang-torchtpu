@@ -32,6 +32,13 @@ GENERATION_STUB_TOKENS = 3
 _FINISH_REASONS = {"abort": "server_interrupted"}
 
 
+def _reported_cached_tokens(cached_tokens: Optional[int], prompt_tokens: int) -> int:
+    """A prefix-cache hit can reach into the generation stub, which the reported
+    prompt tokens leave out. Every cached token past them is a stub token, so the
+    cached count stays within the reported prompt tokens."""
+    return min(int(cached_tokens or 0), prompt_tokens)
+
+
 def _wants_internal_content(request: ChatCompletionRequest) -> bool:
     return bool(
         request.stream
@@ -112,12 +119,11 @@ class KimiK3WireResponse:
         usage.completion_tokens_details = CompletionTokensDetails(
             reasoning_tokens=int(usage.reasoning_tokens or 0)
         )
+        cached = _reported_cached_tokens(cached_tokens, usage.prompt_tokens)
         if usage.prompt_tokens_details is None:
-            usage.prompt_tokens_details = PromptTokensDetails(
-                cached_tokens=int(cached_tokens or 0)
-            )
+            usage.prompt_tokens_details = PromptTokensDetails(cached_tokens=cached)
         else:
-            usage.prompt_tokens_details.cached_tokens = int(cached_tokens or 0)
+            usage.prompt_tokens_details.cached_tokens = cached
         return usage
 
     def choice_usage(
@@ -210,7 +216,7 @@ class KimiK3WireResponse:
         if not prefix:
             return {}
         prompt = reported_prompt_tokens(meta_info, GENERATION_STUB_TOKENS)
-        cached = meta_info.get("cached_tokens", 0) or 0
+        cached = _reported_cached_tokens(meta_info.get("cached_tokens"), prompt)
         return {
             f"{prefix}-Prompt-Tokens": str(prompt),
             f"{prefix}-Cached-Tokens": str(cached),
