@@ -1533,9 +1533,9 @@ def test_static_verify_segment_matches_mixed_pass(kv_layout):
 def test_batched_verify_pass_matches_mixed_pass(decode_query_size, page_table_in_hbm):
     """Two four-sequence verify tiles on the batched pass (sorted longest first,
     `decode_query_size` rows per sequence packed per head) give the mixed pass's
-    top-k. The lengths mix 1 to 4 KV blocks per tile and one sequence with no
-    compressed position, so members of a tile and of a packed group run out at
-    different steps."""
+    top-k. The lengths mix 1 to 4 KV blocks per tile and one sequence of
+    `decode_query_size` tokens (no compressed position below 4), so members of a
+    tile and of a packed group run out at different steps."""
     qw = decode_query_size
     S_list = (4096, 1024, 3600, qw, 2400, 520, 4000, 1200)
     T_list = (qw,) * len(S_list)

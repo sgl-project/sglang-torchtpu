@@ -48,11 +48,17 @@ _LANE_BYTES = 128
 _TOKENS_PER_ROW = 4
 # Upstream act_quant / the kpool writer floor the absolute max before scaling.
 _AMAX_FLOOR = 1e-4
-# Pools per StreamIndex KV block for its (decode, prefill, mixed) passes. The kernel's
-# per-step schedule is a scalar-prefetch (SMEM) operand of seqs x query blocks x KV
-# blocks entries: at a 1M context with 8-page blocks it is 513 KB for 16 sequences and
-# the mixed pass fails to compile; 32-page blocks keep it under 128 KB.
+# Pools per StreamIndex KV block for its prefill and mixed passes (the decode passes
+# take _NUM_DECODE_POOLS_PER_BLOCK). The kernel's per-step schedule is a
+# scalar-prefetch (SMEM) operand of seqs x query blocks x KV blocks entries: at a 1M
+# context with 8-page blocks it is 513 KB for 16 sequences and the mixed pass fails to
+# compile; 32-page blocks keep it under 128 KB.
 _NUM_POOLS_PER_BLOCK = 1024
+# The decode passes' KV block when the page table stays in HBM. Their schedule stays
+# short at any block size, and each pipeline step carries a fixed cost, so fewer,
+# larger blocks pay it less often. With the table in SMEM, whose padded rows already
+# near the SMEM limit at long contexts, they keep _NUM_POOLS_PER_BLOCK.
+_NUM_DECODE_POOLS_PER_BLOCK = 4096
 _NUM_QUERIES_PER_BLOCK = (1, 128, 128)
 # Query rows per scoring chunk: the kernel's score buffer is rows x positions.
 _CHUNK_TOKENS = 2048
@@ -480,8 +486,14 @@ def kpool_score_step(
     # page table. Pad each row to whole kernel blocks so no block reads past it;
     # page 0 is never a real page and kv_lens masks the padding.
     pages_per_seq = page_indices.shape[0] // num_seqs
+    page_table_in_hbm = tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get()
     block_pages = max(1, _NUM_POOLS_PER_BLOCK // pool_page_size)
-    pool_pages = _align(pages_per_seq, block_pages)
+    decode_block_pages = block_pages
+    if page_table_in_hbm:
+        decode_block_pages = max(
+            block_pages, _NUM_DECODE_POOLS_PER_BLOCK // pool_page_size
+        )
+    pool_pages = _align(pages_per_seq, decode_block_pages)
     pool_page_indices = jnp.pad(
         page_indices.reshape(num_seqs, pages_per_seq),
         ((0, 0), (0, pool_pages - pages_per_seq)),
@@ -512,13 +524,13 @@ def kpool_score_step(
         k=n_pick,
         compression_ratio=kpool,
         causal_offset=kpool - 1,
-        num_kv_pages_per_block=(block_pages,) * 3,
+        num_kv_pages_per_block=(decode_block_pages, block_pages, block_pages),
         num_queries_per_block=_NUM_QUERIES_PER_BLOCK,
         decode_query_size=decode_query_size,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
         # GLM-5.3-Flash only; the DeepSeek-V4.1 indexer keeps the prefetched table.
-        page_table_in_hbm=tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get(),
+        page_table_in_hbm=page_table_in_hbm,
         chunk_tokens=_CHUNK_TOKENS if chunked else None,
         overlap_chunks=False,
         **(
