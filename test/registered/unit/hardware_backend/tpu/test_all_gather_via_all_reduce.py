@@ -185,7 +185,7 @@ class TestLogitsGatherHooks(CustomTestCase):
     def test_draft_vocab_gather_under_dynamo_uses_the_all_reduce_and_crops(self):
         blocks = _blocks(8, (2, 16), torch.bfloat16)
         group = _SimulatedGroup(blocks, 1)
-        lm_head = SimpleNamespace(org_vocab_size=120)
+        lm_head = SimpleNamespace(org_vocab_size=120, use_attn_tp_group=False)
         original = mock.Mock()
 
         def traced(local_logits):
@@ -200,12 +200,33 @@ class TestLogitsGatherHooks(CustomTestCase):
     def test_draft_vocab_gather_in_eager_uses_the_original(self):
         group = mock.Mock(world_size=8)
         original = mock.Mock(return_value="native")
-        logits, lm_head = torch.ones(2, 16), SimpleNamespace(org_vocab_size=120)
+        logits, lm_head = (
+            torch.ones(2, 16),
+            SimpleNamespace(org_vocab_size=120, use_attn_tp_group=False),
+        )
         with mock.patch.object(agar, "get_parallel", return_value=_parallel(group)):
             got = agar.gather_and_crop_vocab_around(original, logits, lm_head)
         self.assertEqual(got, "native")
         original.assert_called_once_with(logits, lm_head)
         group.all_reduce.assert_not_called()
+
+    def test_draft_vocab_gather_of_a_dp_local_head_skips_the_tp_group(self):
+        """Under Dynamo the hook must gather over the head's own group, not TP."""
+        tp_group = mock.Mock(world_size=8, rank_in_group=0)
+        tp_group.all_reduce.side_effect = lambda t: t
+        attn_group = mock.Mock(world_size=1)
+        original = mock.Mock(return_value="native")
+        lm_head = SimpleNamespace(org_vocab_size=120, use_attn_tp_group=True)
+        logits = torch.ones(2, 16)
+        parallel = SimpleNamespace(tp_group=tp_group, attn_tp_group=attn_group)
+        with (
+            mock.patch.object(agar, "get_parallel", return_value=parallel),
+            mock.patch.object(torch.compiler, "is_dynamo_compiling", return_value=True),
+        ):
+            got = agar.gather_and_crop_vocab_around(original, logits, lm_head)
+        self.assertEqual(got, "native")
+        original.assert_called_once_with(logits, lm_head)
+        tp_group.all_reduce.assert_not_called()
 
     def test_init_hook_wraps_the_logits_gatherer_once(self):
         inner = mock.Mock()
@@ -216,6 +237,42 @@ class TestLogitsGatherHooks(CustomTestCase):
 
         self.assertIsInstance(processor._logits_gatherer, agar.TpuLogitsGatherer)
         self.assertIs(processor._logits_gatherer._fallback, inner)
+
+
+class TestDraftVocabGather(CustomTestCase):
+    def test_dp_local_head_gathers_over_attention_tp_only(self):
+        """Under --enable-dp-lm-head the draft head shards over attention TP and rows are
+        DP-rank local; a TP-wide gather handed every rank DP rank 0's logits."""
+        from sglang.srt.models import dspark
+
+        blocks = _blocks(8, (2, 16), torch.float32)
+        for attn_tp in (1, 2):
+            with self.subTest(attn_tp=attn_tp):
+                tp_gather = mock.Mock(
+                    side_effect=lambda x, dim: torch.cat(blocks, dim=dim)
+                )
+                attn_group = mock.Mock(world_size=attn_tp)
+                attn_group.all_gather.side_effect = lambda x, dim: torch.cat(
+                    [x] * attn_tp, dim=dim
+                )
+                lm_head = SimpleNamespace(
+                    org_vocab_size=12 * attn_tp, use_attn_tp_group=True, tp_size=attn_tp
+                )
+                with (
+                    mock.patch.object(
+                        dspark, "tensor_model_parallel_all_gather", tp_gather
+                    ),
+                    mock.patch.object(
+                        dspark,
+                        "get_parallel",
+                        return_value=SimpleNamespace(attn_tp_group=attn_group),
+                        create=True,
+                    ),
+                ):
+                    got = dspark.gather_and_crop_vocab(blocks[3], lm_head)
+                tp_gather.assert_not_called()
+                want = torch.cat([blocks[3]] * attn_tp, dim=-1)[..., : 12 * attn_tp]
+                self.assertTrue(torch.equal(got, want))
 
 
 class TestHookRegistration(CustomTestCase):

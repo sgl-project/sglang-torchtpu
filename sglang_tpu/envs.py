@@ -979,6 +979,19 @@ class TpuEnvs:
     # smaller ones untouched. -1 = no cap; 0 = every slot rebuilds. Same bits either way.
     SGLANG_TPU_GLM_LOOP_PREFIX_STASH_MIB = EnvInt(-1)
 
+    # With the two-level all-reduce on: TP all-reduces of more rows than it takes,
+    # up to this many, run the flat two-shot Pallas all-reduce
+    # (kernels/twoshot_all_reduce.py: column reduce-scatter + all-gather by remote
+    # DMA, f32 sums); 0 keeps XLA's. Payloads above 1 MiB per rank keep XLA's too.
+    # Not bit-exact with XLA's all-reduce (sum order); the two-shot sum is correctly
+    # rounded.
+    SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS = EnvInt(0)
+    # That all-reduce: the most rows it takes; larger batches keep XLA's all-reduce.
+    SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS = EnvInt(1)
+    # Attention DP: after each warmup forward, run the eager sampler on its logits at
+    # every live row count (the host-padding warmup is off under attention DP). Opt-in.
+    SGLANG_TPU_DP_ATTN_SAMPLING_WARMUP = EnvBool(False)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
