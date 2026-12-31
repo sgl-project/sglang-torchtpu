@@ -298,6 +298,15 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
 
     def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
         super().prepare_forward_batch(forward_batch)
+        # Reloading invalidates mHC state. Rebuild it before Dynamo checks the warmed graph.
+        if self.is_v41 and not self.model_runner.is_draft_worker:
+            for layer in self.model_runner.model.model.layers:
+                if (
+                    getattr(layer, "hc_pre_from_prev_sublayer", False)
+                    and layer.local_boundary is None
+                ):
+                    layer._init_boundaries()
+                    _ = layer._can_fuse_attn_mhc, layer._can_fuse_ffn_mhc
         # Enqueue outside-graph embedding on TPU before attention planning and
         # host Engram staging so the TPU gather overlaps with overlap-token
         # resolution and NumPy row packing.
