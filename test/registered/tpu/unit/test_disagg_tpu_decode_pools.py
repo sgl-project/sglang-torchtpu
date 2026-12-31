@@ -26,7 +26,6 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.disaggregation import decode_schedule_batch_mixin
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
@@ -78,21 +77,21 @@ class TestPrepareForPrebuiltTpuPadding(CustomTestCase):
 
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
         batch = MockScheduleBatch()
-        orig_is_tpu = decode_schedule_batch_mixin._is_tpu
-        try:
-            decode_schedule_batch_mixin._is_tpu = True
-            batch.prepare_for_prebuilt()
-            self.assertIsNotNone(batch.out_cache_loc)
-            self.assertEqual(batch.out_cache_loc.shape[0], 100)
-            self.assertEqual(batch.out_cache_loc.device.type, "cpu")
+        # Host-resident req_to_token keeps out_cache_loc on CPU even if batch.device
+        # is a non-CPU device (e.g. TPU); device-resident req_to_token keeps it on
+        # req_to_token's device.
+        batch.prepare_for_prebuilt()
+        self.assertIsNotNone(batch.out_cache_loc)
+        self.assertEqual(batch.out_cache_loc.shape[0], 100)
+        self.assertEqual(batch.out_cache_loc.device.type, "cpu")
 
-            # Test non-TPU path
-            decode_schedule_batch_mixin._is_tpu = False
-            batch.prepare_for_prebuilt()
-            self.assertIsNotNone(batch.out_cache_loc)
-            self.assertEqual(batch.out_cache_loc.shape[0], 100)
-        finally:
-            decode_schedule_batch_mixin._is_tpu = orig_is_tpu
+        batch.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.empty((10, 500), dtype=torch.int32, device="meta")
+        )
+        batch.prepare_for_prebuilt()
+        self.assertIsNotNone(batch.out_cache_loc)
+        self.assertEqual(batch.out_cache_loc.shape[0], 100)
+        self.assertEqual(batch.out_cache_loc.device.type, "meta")
 
 
 class TestTpuPagedTokenToKVPoolAllocatorCpuAssertion(CustomTestCase):

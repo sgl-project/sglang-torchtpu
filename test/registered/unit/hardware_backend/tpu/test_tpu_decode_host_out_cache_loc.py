@@ -176,7 +176,6 @@ def _extend_batch(allocator, pool, device):
 class TestAllocHostResidentPool(CustomTestCase):
     def setUp(self):
         for target, name, value in (
-            (allocation, "_is_tpu", True),
             (swa, "current_platform", TpuSRTPlatform()),
             # write_cache_indices skips Triton for torch_native, as it does for
             # the Pallas backends once sglang_tpu.patches has run.
@@ -297,8 +296,7 @@ class TestAllocHostResidentPool(CustomTestCase):
             "cpu",
         )
 
-        with patch.object(allocation, "_is_tpu", False):
-            out = allocation.alloc_for_decode(batch, token_per_req=1)
+        out = allocation.alloc_for_decode(batch, token_per_req=1)
 
         self.assertIs(out, result)
         args, kwargs = allocator.alloc_decode.call_args

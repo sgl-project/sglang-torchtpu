@@ -3523,18 +3523,21 @@ class KVCacheConfigurator:
                 self._check_finer_swa_page(swa_page_size)
                 finer_swa_page_size = swa_page_size
         if token_to_kv_pool_allocator is None:
-            if current_platform.is_tpu() and not self.is_hybrid_swa:
-                # Hybrid SWA on TPU takes the unified arm below or falls through
-                # to the generic SWA allocator arms -- the sub-pools are TPU-fused
-                # but the allocator just bookkeeps token slots and the full<->swa
-                # mapping (queried by pallas_backend in _build_metadata).
+            if (
+                not self.is_hybrid_swa
+                and (AllocatorCls := current_platform.get_paged_allocator_cls())
+                is not None
+            ):
+                # Hybrid SWA takes the unified arm below or falls through to
+                # the generic SWA allocator arms -- the sub-pools may be
+                # platform-fused while the allocator tracks token slots and the
+                # full<->swa mapping.
                 # Under DCP the allocator is virtual: it hands out locations in
                 # a space widened by attn_dcp_size, where a location's physical
                 # slot is loc // attn_dcp_size and its physical page is
                 # loc // (page_size * attn_dcp_size) -- the same page id on
                 # every rank of the DCP group, while the pool keeps the
                 # physical size and page (pool_page_size).
-                AllocatorCls = current_platform.get_paged_allocator_cls()
                 token_to_kv_pool_allocator = AllocatorCls(
                     sizes.max_total_num_tokens * get_parallel().attn_dcp_size,
                     page_size=get_schedule().page_size * get_parallel().attn_dcp_size,
@@ -3692,11 +3695,9 @@ class KVCacheConfigurator:
                             need_sort=need_sort,
                         )
                     else:
-                        paged_allocator_cls = (
-                            current_platform.get_paged_allocator_cls()
-                            or PagedTokenToKVPoolAllocator
-                        )
-                        token_to_kv_pool_allocator = paged_allocator_cls(
+                        # Platforms overriding get_paged_allocator_cls() already
+                        # took the top arm above.
+                        token_to_kv_pool_allocator = PagedTokenToKVPoolAllocator(
                             sizes.max_total_num_tokens * get_parallel().attn_dcp_size,
                             page_size=get_schedule().page_size
                             * get_parallel().attn_dcp_size,
@@ -3766,11 +3767,9 @@ class KVCacheConfigurator:
         return token_to_kv_pool_allocator
 
     def _profile_available_bytes(self, pre_model_load_memory: int) -> int:
-        if current_platform.is_tpu():
-            # Dummy initialization and weight postprocessing can still be deferred.
-            # Drain after target/draft post-load barriers: synchronizing inside a
-            # loader can deadlock distributed draft initialization.
-            current_platform.synchronize()
+        # Drain deferred weight-loading / postprocessing work after target/draft
+        # post-load barriers before measuring free memory (no-op on CPU/base).
+        current_platform.synchronize()
 
         # KV pool budget = currently-free GPU memory minus the non-static runtime
         # slack (pre_model_load_memory * (1 - mem_fraction_static)). Whatever is

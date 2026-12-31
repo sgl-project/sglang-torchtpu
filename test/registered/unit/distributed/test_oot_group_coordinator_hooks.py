@@ -62,21 +62,22 @@ def test_base_platform_defaults():
 
 
 @pytest.mark.parametrize(
-    "out_of_tree, platform_pynccl, explicit, expected",
+    "out_of_tree, platform_pynccl, backend, explicit, expected",
     [
-        (True, False, None, False),
-        (True, True, None, True),
-        (False, False, None, True),
-        (True, False, True, True),
-        (False, True, False, False),
+        (True, False, "gloo", None, False),
+        (True, True, "gloo", None, True),
+        (False, False, "gloo", None, False),
+        (False, True, "nccl", None, True),
+        (False, True, "mooncake", None, False),
+        (True, False, "gloo", True, True),
+        (False, True, "nccl", False, False),
     ],
 )
-def test_pynccl_default(out_of_tree, platform_pynccl, explicit, expected):
+def test_pynccl_default(out_of_tree, platform_pynccl, backend, explicit, expected):
     platform = _platform(out_of_tree=out_of_tree, pynccl=platform_pynccl)
+    platform.is_cuda_alike.return_value = platform_pynccl
     with (
         _with_platform(platform),
-        patch.object(parallel_state, "_is_npu", False),
-        patch.object(parallel_state, "_is_xpu", False),
         patch.object(parallel_state, "GroupCoordinator") as coordinator,
     ):
         # The fork builds the coordinator through the platform hook.
@@ -84,10 +85,33 @@ def test_pynccl_default(out_of_tree, platform_pynccl, explicit, expected):
         parallel_state.init_model_parallel_group(
             group_ranks=[[0, 1]],
             local_rank=0,
-            backend="gloo",
+            backend=backend,
             use_pynccl=explicit,
         )
     assert coordinator.call_args.kwargs["use_pynccl"] is expected
+
+
+@pytest.mark.parametrize("cuda_alike", [False, True])
+def test_cuda_only_communicators_follow_is_cuda_alike(cuda_alike):
+    platform = _platform(out_of_tree=False, pynccl=cuda_alike)
+    platform.is_cuda_alike.return_value = cuda_alike
+    with (
+        _with_platform(platform),
+        patch.object(parallel_state, "_ENABLE_CUSTOM_ALL_REDUCE", True),
+        patch.object(parallel_state, "_ENABLE_MSCCLPP", True),
+        patch.object(parallel_state, "_ENABLE_TORCH_SYMM_MEM_ALL_REDUCE", True),
+        patch.object(parallel_state, "GroupCoordinator") as coordinator,
+    ):
+        platform.get_group_coordinator_cls.return_value = coordinator
+        parallel_state.init_model_parallel_group(
+            group_ranks=[[0, 1]],
+            local_rank=0,
+            backend="tpu_dist" if not cuda_alike else "nccl",
+        )
+    kwargs = coordinator.call_args.kwargs
+    assert kwargs["use_custom_allreduce"] is cuda_alike
+    assert kwargs["use_mscclpp"] is cuda_alike
+    assert kwargs["use_torch_symm_mem_all_reduce"] is cuda_alike
 
 
 @pytest.mark.parametrize("out_of_tree, key", [(True, "PrivateUse1"), (False, "CUDA")])

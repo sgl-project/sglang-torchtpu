@@ -77,6 +77,123 @@ def _reconcile_batch_limits(server_args: Any, previous: Callable[[Any], None]) -
     _declare_reconciled_batch_limits(server_args)
 
 
+@register_resolution_hook("handle_pd_disaggregation")
+def _default_tpu_decode_retraction_backup(
+    server_args: Any, previous: Callable[[Any], None]
+) -> None:
+    """Default TPU PD decode retraction backup to per-request CPU tensors.
+
+    TPU host pools need page_first_fused + a TPU IO backend and reserve a
+    device-pool-sized host slab per rank. Run after core's step so explicit
+    ``host_pool`` and ``disaggregation_decode_host_receive_threshold < 1`` keep
+    ``host_pool``.
+    """
+    previous(server_args)
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+
+    cfg = resolving_view(server_args)
+    if (
+        cfg.device == "tpu"
+        and cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_retraction_backup is None
+    ):
+        declare_resolution(
+            server_args,
+            "_default_tpu_decode_retraction_backup",
+            disaggregation_decode_retraction_backup="cpu_tensor",
+        )
+
+
+@register_resolution_hook("handle_moe_kernel_config")
+def _default_tpu_spec_moe_runner_backend(
+    server_args: Any, previous: Callable[[Any], None]
+) -> None:
+    """Fallback TPU speculative MoE runner from auto to pallas_tpu.
+
+    Runs before core's step so post-process constraints and validations see
+    ``pallas_tpu``. TODO(sglang-torchtpu#308): Remove once fused-RS supports
+    speculative decoding.
+    """
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
+
+    cfg = resolving_view(server_args)
+    if (
+        cfg.device == "tpu"
+        and cfg.moe_runner_backend == "auto"
+        and getattr(cfg, "speculative_algorithm", None) is not None
+    ):
+        declare_resolution(
+            server_args,
+            "_default_tpu_spec_moe_runner_backend",
+            moe_runner_backend="pallas_tpu",
+        )
+        logger.info("Speculative decoding on TPU: moe_runner_backend=pallas_tpu.")
+    previous(server_args)
+
+
+@register_resolution_hook("handle_speculative_decoding")
+def _validate_tpu_speculative_args_hook(
+    server_args: Any, previous: Callable[[Any], None]
+) -> None:
+    """Validate TPU-specific constraints for EAGLE/STANDALONE speculation.
+
+    Resolves uppercase and Gemma4 draft aliases before pre-checking explicit
+    flags so Gemma4 EAGLE/NEXTN still promote to FROZEN_KV_MTP while invalid
+    TPU EAGLE/NEXTN/STANDALONE flags report TPU's error before core's generic
+    page-tree or rejection-sampling checks can mask it. Re-checks after core
+    resolves auto-chosen defaults.
+    """
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.speculative_hook import (
+        _resolve_speculative_algorithm_alias,
+    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    def _validate(cfg, algorithm: str | None, *, require_topk_set: bool) -> None:
+        if cfg.device != "tpu" or algorithm is None:
+            return
+        algo = SpeculativeAlgorithm.from_string(algorithm)
+        # Match SpeculativeAlgorithm.handle_server_args: FROZEN_KV_MTP reports
+        # is_eagle() == True but dispatches to _handle_frozen_kv_mtp instead of
+        # _handle_eagle_family.
+        if algo.is_frozen_kv_mtp() or not (algo.is_eagle() or algo.is_standalone()):
+            return
+        if (
+            cfg.speculative_eagle_topk is not None or require_topk_set
+        ) and cfg.speculative_eagle_topk != 1:
+            raise ValueError(
+                "TPU speculative decoding requires --speculative-eagle-topk=1."
+            )
+        if cfg.speculative_use_rejection_sampling:
+            raise ValueError(
+                "TPU speculative decoding does not support rejection sampling."
+            )
+        if cfg.kv_canary != "none":
+            raise ValueError("TPU speculative decoding does not support KV canary.")
+
+    pre_cfg = resolving_view(server_args)
+    if pre_cfg.device == "tpu" and pre_cfg.speculative_algorithm is not None:
+        raw_algo = pre_cfg.speculative_algorithm.upper()
+        if raw_algo in ("EAGLE", "EAGLE3", "NEXTN", "STANDALONE"):
+            alias_kwargs = {}
+            override_config_file = pre_cfg.decrypted_draft_config_file
+            if override_config_file and override_config_file.strip():
+                alias_kwargs["_configuration_file"] = override_config_file.strip()
+            resolved_algo = _resolve_speculative_algorithm_alias(
+                raw_algo,
+                pre_cfg.speculative_draft_model_path,
+                trust_remote_code=pre_cfg.trust_remote_code,
+                kwargs=alias_kwargs,
+            )
+            _validate(pre_cfg, resolved_algo, require_topk_set=False)
+
+    previous(server_args)
+    post_cfg = resolving_view(server_args)
+    _validate(post_cfg, post_cfg.speculative_algorithm, require_topk_set=True)
+
+
 def _check_tpu_layout_io(server_args: Any) -> None:
     from sglang.srt.arg_groups.model_override_base import (
         attention_backends_of,

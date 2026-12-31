@@ -296,8 +296,12 @@ class TestTpuOOTPlatformContract(CustomTestCase):
                     )
                 )
 
-    def test_default_draft_backend_matches_the_core_default(self):
-        """Must match the in-tree default in speculative_hook.py."""
+    def test_default_draft_backend_matches_between_mode_a_and_mode_b(self):
+        """Both Mode A (TpuSRTPlatform) and Mode B (TpuOOTPlatform) supply the
+        same DFLASH draft backend allowlist and default via platform hooks."""
+        from sglang.srt.arg_groups import speculative_hook
+        from sglang.srt.arg_groups.overrides import resolution_result
+        from sglang.srt.server_args import ServerArgs
         from sglang_tpu.platform import (
             _DEFAULT_DRAFT_ATTENTION_BACKEND,
             _SUPPORTED_DRAFT_ATTENTION_BACKENDS,
@@ -306,12 +310,34 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         self.assertIn(
             _DEFAULT_DRAFT_ATTENTION_BACKEND, _SUPPORTED_DRAFT_ATTENTION_BACKENDS
         )
-        self.assertEqual(
-            self.platform.get_default_speculative_draft_attention_backend("DFLASH"),
-            _DEFAULT_DRAFT_ATTENTION_BACKEND,
-        )
-        source = self._read_core("arg_groups/speculative_hook.py")
-        self.assertIn(f'"{_DEFAULT_DRAFT_ATTENTION_BACKEND}"', source)
+        for platform_cls in (self.TpuSRTPlatform, self.TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                platform = platform_cls()
+                self.assertEqual(
+                    platform.get_default_speculative_draft_attention_backend("DFLASH"),
+                    _DEFAULT_DRAFT_ATTENTION_BACKEND,
+                )
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    speculative_algorithm="DFLASH",
+                    speculative_draft_model_path="draft",
+                    speculative_num_draft_tokens=4,
+                    speculative_draft_attention_backend=None,
+                )
+                with (
+                    patch.object(speculative_hook, "current_platform", platform),
+                    patch.object(
+                        speculative_hook,
+                        "attention_backends_of",
+                        return_value=(None, None),
+                    ),
+                ):
+                    speculative_hook._resolve_dflash_draft_attention_backend(args)
+                self.assertEqual(
+                    resolution_result(args, "speculative_draft_attention_backend"),
+                    _DEFAULT_DRAFT_ATTENTION_BACKEND,
+                )
 
     def test_speculative_queries_reject_unsupported_inputs(self):
         self.assertFalse(self.platform.supports_speculative_algorithm("NGRAM"))

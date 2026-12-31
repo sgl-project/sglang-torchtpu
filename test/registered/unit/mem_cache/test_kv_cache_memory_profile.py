@@ -82,14 +82,14 @@ class TestKVCacheMemoryProfile(unittest.TestCase):
             "tpu", 0, distributed=True, cpu_group=self.world_group.cpu_group
         )
 
-    def test_non_tpu_does_not_add_synchronization(self):
+    def test_non_tpu_also_synchronizes_via_platform_before_profiling(self):
         self.configurator.device = "cuda"
         self.platform.is_tpu.return_value = False
 
         budget = self.configurator._profile_available_bytes(pre_model_load_memory=128)
 
         self.assertEqual(budget, 28 * (1 << 30))
-        self.platform.synchronize.assert_not_called()
+        self.platform.synchronize.assert_called_once_with()
         self.collect.assert_called_once_with()
 
     def test_synchronization_failure_prevents_memory_profiling(self):

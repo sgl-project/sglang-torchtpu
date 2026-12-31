@@ -1257,8 +1257,6 @@ class HiCacheController:
         device_indices = self.mem_pool_device_allocator.alloc(len(host_indices))
         if device_indices is None:
             return None
-        if self.io_backend == "torch_tpu":
-            device_indices = device_indices.cpu()
         self.load_queue.append(
             CacheOperation(host_indices, device_indices, node_id, priority)
         )
@@ -1303,8 +1301,6 @@ class HiCacheController:
                     host_indices = to_device_no_sync(host_indices, self.device)
                 return host_indices, device_indices
             return host_indices, device_indices.cpu()
-        elif self.io_backend == "torch_tpu":
-            return host_indices.cpu(), device_indices.to(self.device, non_blocking=True)
         else:
             raise ValueError(f"Unsupported io backend")
 

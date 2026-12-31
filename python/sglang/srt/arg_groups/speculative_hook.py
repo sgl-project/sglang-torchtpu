@@ -89,22 +89,6 @@ def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     )
 
 
-def _validate_tpu_speculative_args(server_args: ServerArgs) -> None:
-    cfg = resolving_view(server_args)
-    if cfg.device != "tpu":
-        return
-    if cfg.speculative_eagle_topk != 1:
-        raise ValueError(
-            "TPU speculative decoding requires --speculative-eagle-topk=1."
-        )
-    if cfg.speculative_use_rejection_sampling:
-        raise ValueError(
-            "TPU speculative decoding does not support rejection sampling."
-        )
-    if cfg.kv_canary != "none":
-        raise ValueError("TPU speculative decoding does not support KV canary.")
-
-
 def _resolve_speculative_algorithm_alias(
     speculative_algorithm: Optional[str],
     speculative_draft_model_path: Optional[str],
@@ -318,10 +302,12 @@ def _handle_dflash(server_args: ServerArgs) -> None:
     if current_platform.is_out_of_tree():
         is_supported = current_platform.supports_speculative_algorithm(algorithm)
     else:
+        # Platforms opting in via supports_speculative_algorithm (e.g. TPU)
+        # join the in-tree CUDA/NPU/XPU backends without device-name checks.
         is_supported = (
-            cfg.device.startswith("cuda")
+            current_platform.supports_speculative_algorithm(algorithm)
+            or cfg.device.startswith("cuda")
             or cfg.device == "npu"
-            or cfg.device == "tpu"
             or cfg.device == "xpu"
         )
     if not is_supported:
@@ -710,7 +696,16 @@ def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
 def _handle_dspark(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     _is_npu = cfg.device.startswith("npu")
-    if not cfg.device.startswith(("cuda", "npu", "xpu", "tpu")):
+    algorithm = "DSPARK"
+    if current_platform.is_out_of_tree():
+        is_supported = current_platform.supports_speculative_algorithm(algorithm)
+    else:
+        # Platforms opting in via supports_speculative_algorithm (e.g. TPU)
+        # join the in-tree CUDA/NPU/XPU backends without device-name checks.
+        is_supported = current_platform.supports_speculative_algorithm(
+            algorithm
+        ) or cfg.device.startswith(("cuda", "npu", "xpu"))
+    if not is_supported:
         raise ValueError(
             "DSpark speculative decoding only supports CUDA, NPU, XPU, or TPU device."
         )
@@ -979,14 +974,21 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
     draft modes).
     """
     from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
-    from sglang.srt.utils import is_tpu
 
     cfg = resolving_view(server_args)
 
     supported_draft_backends = DRAFT_ATTENTION_BACKEND_CHOICES
 
+    def _uses_platform_draft_hooks() -> bool:
+        # OOT platforms and in-tree platforms implementing speculative hooks
+        # (e.g. TPU) supply their own draft attention backend allowlist/default.
+        return (
+            current_platform.is_out_of_tree()
+            or current_platform.supports_speculative_algorithm("DFLASH")
+        )
+
     def is_supported_backend(backend: str) -> bool:
-        if current_platform.is_out_of_tree():
+        if _uses_platform_draft_hooks():
             return current_platform.supports_speculative_draft_attention_backend(
                 "DFLASH", backend
             )
@@ -1002,7 +1004,7 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
         return backend in supported_draft_backends
 
     def get_fallback_backend() -> str:
-        if current_platform.is_out_of_tree():
+        if _uses_platform_draft_hooks():
             try:
                 fallback_backend = (
                     current_platform.get_default_speculative_draft_attention_backend(
@@ -1021,9 +1023,7 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
-        # Use Triton on ROCm/XPU, FlashInfer on CUDA, and Pallas on TPU.
-        if is_tpu():
-            return "pallas_tpu_rpa_v3"
+        # Use Triton on ROCm/XPU and FlashInfer on CUDA.
         return (
             "triton"
             if (get_platform().is_xpu or get_platform().is_hip)
@@ -1400,8 +1400,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             raise ValueError(
                 "trtllm_mha backend only supports topk = 1 for speculative decoding."
             )
-
-    _validate_tpu_speculative_args(server_args)
 
     # ROCm/HIP has no CUDA/MUSA sampling-verify kernels, so EAGLE verify would
     # otherwise fall back to greedy (argmax) and silently ignore temperature and

@@ -13,23 +13,20 @@ import os
 import torch
 
 from sglang.srt.platforms.device_mixin import PlatformEnum
-from sglang_tpu.tpu_platform import TpuSRTPlatform
+from sglang_tpu.tpu_platform import (
+    _DEFAULT_DRAFT_ATTENTION_BACKEND as _DEFAULT_DRAFT_ATTENTION_BACKEND,
+)
+from sglang_tpu.tpu_platform import (
+    _SUPPORTED_DRAFT_ATTENTION_BACKENDS as _SUPPORTED_DRAFT_ATTENTION_BACKENDS,
+)
+from sglang_tpu.tpu_platform import (
+    _SUPPORTED_SPEC_ALGORITHMS as _SUPPORTED_SPEC_ALGORITHMS,
+)
+from sglang_tpu.tpu_platform import (
+    TpuSRTPlatform,
+)
 
 logger = logging.getLogger(__name__)
-
-# Builtin speculative algorithms served by TpuSpecWorker.
-_SUPPORTED_SPEC_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "DFLASH", "DSPARK"})
-
-# The draft backends speculative/draft_utils.py and DRAFT_ATTENTION_BACKEND_CHOICES
-# support on TPU.
-_SUPPORTED_DRAFT_ATTENTION_BACKENDS = frozenset(
-    {
-        "pallas_tpu_rpa_v3",
-        "pallas_tpu_rpa_batched",
-        "pallas_tpu_mla",
-    }
-)
-_DEFAULT_DRAFT_ATTENTION_BACKEND = "pallas_tpu_rpa_v3"
 
 # Set by worker_env.monkey_patch_torch_tpu_env in the scheduler worker;
 # unlike WORLD_SIZE, no launcher exports it into the parent environment.
@@ -57,24 +54,6 @@ class TpuOOTPlatform(TpuSRTPlatform):
     def get_full_graph_backend_cls(self) -> None:
         # The upstream default; TPU compiles whole graphs through TpuGraphRunner.
         return None
-
-    def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        return str(algorithm).upper() in _SUPPORTED_SPEC_ALGORITHMS
-
-    def supports_speculative_draft_attention_backend(
-        self, algorithm: str, backend: str
-    ) -> bool:
-        if not self.supports_speculative_algorithm(algorithm):
-            return False
-        return backend in _SUPPORTED_DRAFT_ATTENTION_BACKENDS
-
-    def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
-        if not self.supports_speculative_algorithm(algorithm):
-            raise ValueError(
-                f"Speculative algorithm {algorithm!r} is not supported on TPU; "
-                f"supported: {sorted(_SUPPORTED_SPEC_ALGORITHMS)}."
-            )
-        return _DEFAULT_DRAFT_ATTENTION_BACKEND
 
     def get_torch_profiler_activity_str(self) -> str:
         # Activity name routed by profiler_manager; torch_tpu aliases

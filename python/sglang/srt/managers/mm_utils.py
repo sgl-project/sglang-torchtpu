@@ -442,9 +442,6 @@ def _scatter_mm_embedding(
 ) -> None:
     # mask: [num_tokens, 1] bool; src: [num_mm_tokens, width] in sequence order.
     src = src.to(dest.device, dest.dtype)
-    if dest.device.type == "tpu":
-        dest.masked_scatter_(mask.to(dest.device).expand_as(dest), src)
-        return
     num_src_rows = src.size(0)
     flat_mask = mask.view(-1)
     ranks = torch.cumsum(flat_mask, dim=0) - 1

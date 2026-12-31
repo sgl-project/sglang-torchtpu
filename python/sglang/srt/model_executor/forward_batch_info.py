@@ -68,7 +68,6 @@ from sglang.srt.utils import (
     is_cpu,
     is_hip,
     is_npu,
-    is_tpu,
     support_triton,
 )
 from sglang.srt.utils.device import (
@@ -96,7 +95,6 @@ if TYPE_CHECKING:
 _skip_attn_backend_init_warned = False
 
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 _is_cpu = is_cpu()
 _is_hip = is_hip()
 
@@ -1021,6 +1019,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if isinstance(model_runner, ModelRunner)
             else None
         )
+        r2t_tensor = getattr(
+            getattr(batch, "req_to_token_pool", None), "req_to_token", None
+        )
+        r2t_on_host = (
+            isinstance(r2t_tensor, torch.Tensor) and r2t_tensor.device.type == "cpu"
+        )
         ret = cls(
             # Required core inputs
             forward_mode=batch.forward_mode,
@@ -1033,9 +1037,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Inputs aliased by reference from ScheduleBatch
             seq_lens_cpu=seq_lens_cpu,
             max_seq_len_host=getattr(batch, "max_seq_len_host", None),
+            # Host-resident req_to_token pools (e.g. TPU) read host row indices
+            # on decode/verify too so they avoid D2H copies.
             req_pool_indices_cpu=(
                 getattr(batch, "req_pool_indices_cpu", None)
-                if _is_tpu or batch.forward_mode.is_extend_without_speculative()
+                if r2t_on_host or batch.forward_mode.is_extend_without_speculative()
                 else None
             ),
             orig_seq_lens=batch.orig_seq_lens,
@@ -1824,6 +1830,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_parallel().attn_tp_size
         # Every remaining CP strategy performs its own padding.
+        orig_logprob_counts = list(self.global_num_tokens_for_logprob_cpu)
         (
             global_num_tokens,
             self.global_num_tokens_for_logprob_cpu,
@@ -2049,7 +2056,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.global_num_tokens_gpu.copy_(
                 global_num_tokens_pinned, non_blocking=self.use_pin_memory
             )
-        if _is_tpu and self.global_num_tokens_for_logprob_gpu is not None:
+        # Refresh the device tensor only when compile_policy rewrote the counts
+        # (e.g. TPU DP padding); unchanged policies avoid an extra H2D copy.
+        if (
+            self.global_num_tokens_for_logprob_gpu is not None
+            and list(self.global_num_tokens_for_logprob_cpu) != orig_logprob_counts
+        ):
             self.global_num_tokens_for_logprob_gpu.copy_(
                 torch.tensor(
                     self.global_num_tokens_for_logprob_cpu,

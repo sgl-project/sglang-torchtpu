@@ -164,6 +164,12 @@ class _TpuResolveCase(CustomTestCase):
                     platform_instance,
                 )
             )
+            stack.enter_context(
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.current_platform",
+                    platform_instance,
+                )
+            )
             # Builds the slice environment of a real TPU worker.
             stack.enter_context(patch("sglang_tpu.patches._prepare_tpu_env"))
             if wrap_kimi_defaults is not None:
@@ -465,6 +471,339 @@ class TestTpuBatchLimitsUnderAttentionDp(CustomTestCase):
     def test_other_devices_keep_their_limits(self):
         args = self._resolve("xpu")
         self.assertEqual(resolution_result(args, "tpu_compile_bs"), [1, 2, 4])
+
+
+class TestTpuDecodeRetractionBackupDefault(CustomTestCase):
+    """TPU PD decode defaults retraction backup to cpu_tensor via resolution hook."""
+
+    def test_tpu_decode_defaults_unset_backup_to_cpu_tensor(self):
+        from sglang.srt.arg_groups.pd_disaggregation_hook import (
+            handle_pd_disaggregation,
+        )
+
+        for platform_cls in _TPU_PLATFORMS:
+            with (
+                self.subTest(platform=platform_cls.__name__),
+                patch.object(platforms, "_current_platform", platform_cls()),
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend="tpu-sync",
+                    disaggregation_decode_retraction_backup=None,
+                )
+                run_hook(handle_pd_disaggregation, args)
+                self.assertEqual(
+                    resolution_result(args, "disaggregation_decode_retraction_backup"),
+                    "cpu_tensor",
+                )
+
+    def test_tpu_decode_preserves_explicit_host_pool_and_host_receive(self):
+        from sglang.srt.arg_groups.pd_disaggregation_hook import (
+            handle_pd_disaggregation,
+        )
+
+        for extra in (
+            dict(disaggregation_decode_retraction_backup="host_pool"),
+            dict(disaggregation_decode_host_receive_threshold=0.5),
+        ):
+            with self.subTest(extra=extra):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend="tpu-sync",
+                    **extra,
+                )
+                run_hook(handle_pd_disaggregation, args)
+                self.assertEqual(
+                    resolution_result(args, "disaggregation_decode_retraction_backup"),
+                    "host_pool",
+                )
+
+    def test_non_tpu_decode_leaves_retraction_backup_unset(self):
+        from sglang.srt.arg_groups.pd_disaggregation_hook import (
+            handle_pd_disaggregation,
+        )
+
+        args = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            disaggregation_mode="decode",
+            disaggregation_decode_retraction_backup=None,
+        )
+        run_hook(handle_pd_disaggregation, args)
+        self.assertIsNone(
+            resolution_result(args, "disaggregation_decode_retraction_backup")
+        )
+
+
+class TestTpuSpeculativeMoeAndValidationHooks(CustomTestCase):
+    """TPU speculative MoE runner default and EAGLE validations live in plugin hooks."""
+
+    def test_tpu_speculative_moe_runner_defaults_auto_to_pallas_tpu(self):
+        from sglang.srt.arg_groups.moe_hook import handle_moe_kernel_config
+
+        for platform_cls in _TPU_PLATFORMS:
+            with (
+                self.subTest(platform=platform_cls.__name__),
+                patch.object(platforms, "_current_platform", platform_cls()),
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    moe_runner_backend="auto",
+                    speculative_algorithm="EAGLE3",
+                )
+                run_hook(handle_moe_kernel_config, args)
+                self.assertEqual(
+                    resolution_result(args, "moe_runner_backend"), "pallas_tpu"
+                )
+
+        # Explicit TPU backend, non-speculative TPU, and non-TPU stay untouched.
+        for fields, expected in (
+            (
+                dict(
+                    device="tpu",
+                    moe_runner_backend="pallas_tpu_fused_rs",
+                    speculative_algorithm="EAGLE3",
+                ),
+                "pallas_tpu_fused_rs",
+            ),
+            (
+                dict(
+                    device="tpu",
+                    moe_runner_backend="auto",
+                    speculative_algorithm=None,
+                ),
+                "auto",
+            ),
+            (
+                dict(
+                    device="cuda",
+                    moe_runner_backend="auto",
+                    speculative_algorithm="EAGLE3",
+                ),
+                "auto",
+            ),
+        ):
+            with self.subTest(fields=fields):
+                args = ServerArgs(model_path="dummy", **fields)
+                run_hook(handle_moe_kernel_config, args)
+                self.assertEqual(
+                    resolution_result(args, "moe_runner_backend"), expected
+                )
+
+    def test_tpu_eagle_validation_rejects_unsupported_flags_and_allows_valid(self):
+        from sglang.srt.arg_groups.speculative_hook import (
+            handle_speculative_decoding,
+        )
+
+        for bad_fields, pattern in (
+            (
+                dict(speculative_eagle_topk=2),
+                "requires --speculative-eagle-topk=1",
+            ),
+            (
+                dict(speculative_use_rejection_sampling=True),
+                "does not support rejection sampling",
+            ),
+            (
+                dict(kv_canary="full"),
+                "does not support KV canary",
+            ),
+        ):
+            for platform_cls in _TPU_PLATFORMS:
+                with (
+                    self.subTest(platform=platform_cls.__name__, bad_fields=bad_fields),
+                    patch.object(platforms, "_current_platform", platform_cls()),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    args = ServerArgs(
+                        model_path="dummy",
+                        device="tpu",
+                        speculative_algorithm="EAGLE3",
+                        speculative_num_steps=3,
+                        speculative_num_draft_tokens=4,
+                        **bad_fields,
+                    )
+                    if "speculative_eagle_topk" not in bad_fields:
+                        args.speculative_eagle_topk = 1
+                    run_hook(handle_speculative_decoding, args)
+
+    def test_disabled_adaptive_preserves_explicit_non_unit_topk_rejection_on_tpu(self):
+        """Moved from test_server_args.py with _validate_tpu_speculative_args."""
+        from sglang.srt.arg_groups.speculative_hook import (
+            handle_speculative_decoding,
+        )
+
+        for platform_cls in _TPU_PLATFORMS:
+            with (
+                self.subTest(platform=platform_cls.__name__),
+                patch.object(platforms, "_current_platform", platform_cls()),
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    speculative_algorithm="EAGLE3",
+                    speculative_adaptive=True,
+                    speculative_eagle_topk=4,
+                    speculative_num_steps=3,
+                    speculative_num_draft_tokens=8,
+                )
+                args._model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        architectures=["LlamaForCausalLM"],
+                        get_text_config=lambda: SimpleNamespace(),
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, "speculative-eagle-topk=1"):
+                    run_hook(handle_speculative_decoding, args)
+
+    def test_dflash_and_dspark_algorithm_gate_uses_platform_hooks_in_both_modes(self):
+        from sglang.srt.arg_groups import speculative_hook
+
+        for platform_cls in _TPU_PLATFORMS:
+            platform = platform_cls()
+            with (
+                self.subTest(platform=platform_cls.__name__, algorithm="DFLASH"),
+                patch.object(speculative_hook, "current_platform", platform),
+                self.assertRaisesRegex(
+                    ValueError, "requires setting --speculative-draft-model-path"
+                ),
+            ):
+                speculative_hook._handle_dflash(
+                    ServerArgs(
+                        model_path="dummy",
+                        device="tpu",
+                        speculative_algorithm="DFLASH",
+                    )
+                )
+
+            with (
+                self.subTest(platform=platform_cls.__name__, algorithm="DSPARK"),
+                patch.object(speculative_hook, "current_platform", platform),
+                patch.object(
+                    speculative_hook,
+                    "_target_checkpoint_bundles_dspark_draft",
+                    return_value=False,
+                ),
+                self.assertRaisesRegex(
+                    ValueError, "requires setting --speculative-draft-model-path"
+                ),
+            ):
+                speculative_hook._handle_dspark(
+                    ServerArgs(
+                        model_path="dummy",
+                        device="tpu",
+                        speculative_algorithm="DSPARK",
+                    )
+                )
+
+        with (
+            patch.object(speculative_hook, "current_platform", CpuSRTPlatform()),
+            self.assertRaisesRegex(ValueError, "not supported"),
+        ):
+            speculative_hook._handle_dflash(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    speculative_algorithm="DFLASH",
+                )
+            )
+
+        with (
+            patch.object(speculative_hook, "current_platform", CpuSRTPlatform()),
+            self.assertRaisesRegex(ValueError, "only supports CUDA, NPU, XPU, or TPU"),
+        ):
+            speculative_hook._handle_dspark(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    speculative_algorithm="DSPARK",
+                )
+            )
+
+        # An OOT platform that declines DSPARK is rejected even on device="cuda".
+        oot_no_dspark = MagicMock()
+        oot_no_dspark.is_out_of_tree.return_value = True
+        oot_no_dspark.supports_speculative_algorithm.return_value = False
+        with (
+            patch.object(speculative_hook, "current_platform", oot_no_dspark),
+            self.assertRaisesRegex(ValueError, "only supports CUDA, NPU, XPU, or TPU"),
+        ):
+            speculative_hook._handle_dspark(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cuda",
+                    speculative_algorithm="DSPARK",
+                )
+            )
+
+    def test_tpu_speculative_hook_handles_gemma4_promotion_lowercase_and_nextn(self):
+        """Regression tests for _validate_tpu_speculative_args_hook:
+        1. Gemma4 assistant draft promotes both EAGLE and NEXTN to FROZEN_KV_MTP
+           without triggering spurious TPU EAGLE topk/kv_canary errors.
+        2. Lowercase eagle3 / standalone and non-Gemma4 NEXTN with page_size=16
+           report TPU's topk=1 error before core's generic page-tree error.
+        """
+        from sglang.srt.arg_groups.speculative_hook import (
+            handle_speculative_decoding,
+        )
+
+        gemma4_draft = SimpleNamespace(architectures=["Gemma4AssistantForCausalLM"])
+        for algo in ("EAGLE", "eagle", "NEXTN", "nextn"):
+            with (
+                self.subTest(case="gemma4_promotion", algorithm=algo),
+                patch(
+                    "sglang.srt.hf_transformers.get_config",
+                    return_value=gemma4_draft,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook._handle_frozen_kv_mtp"
+                ) as frozen_handler,
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    speculative_algorithm=algo,
+                    speculative_draft_model_path="gemma4-draft",
+                    speculative_eagle_topk=2,
+                    kv_canary="full",
+                )
+                run_hook(handle_speculative_decoding, args)
+                self.assertEqual(
+                    resolution_result(args, "speculative_algorithm"),
+                    "FROZEN_KV_MTP",
+                )
+                frozen_handler.assert_called_once_with(args)
+
+        llama_draft = SimpleNamespace(architectures=["LlamaForCausalLM"])
+        for algo in ("eagle3", "NEXTN", "nextn", "standalone"):
+            with (
+                self.subTest(case="tpu_topk_before_page_tree", algorithm=algo),
+                patch(
+                    "sglang.srt.hf_transformers.get_config",
+                    return_value=llama_draft,
+                ),
+                self.assertRaisesRegex(
+                    ValueError,
+                    "TPU speculative decoding requires --speculative-eagle-topk=1",
+                ),
+            ):
+                args = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    speculative_algorithm=algo,
+                    speculative_draft_model_path="llama-draft",
+                    speculative_eagle_topk=4,
+                    speculative_num_steps=3,
+                    speculative_num_draft_tokens=8,
+                    page_size=16,
+                    attention_backend="pallas_tpu_rpa_v3",
+                )
+                run_hook(handle_speculative_decoding, args)
 
 
 if __name__ == "__main__":

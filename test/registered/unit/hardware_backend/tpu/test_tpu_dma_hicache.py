@@ -214,6 +214,35 @@ class TestTpuDMAKVTransfer(CustomTestCase):
                     platform.get_hybrid_cache_controller_cls(io_backend), hybrid
                 )
 
+    def test_torch_tpu_controller_owns_load_and_move_indices(self):
+        controller = TpuHiCacheController.__new__(TpuHiCacheController)
+        controller.device = torch.device("cpu")
+        controller.io_backend = "torch_tpu"
+        controller.load_queue = []
+        allocated = torch.tensor([10, 11, 12], dtype=torch.int32)
+        controller.mem_pool_device_allocator = SimpleNamespace(
+            alloc=Mock(side_effect=[allocated, None])
+        )
+        host_indices = torch.tensor([1, 2, 3], dtype=torch.int64)
+        out = controller.load(host_indices, priority=5, node_id=42)
+        self.assertIsNotNone(out)
+        self.assertEqual(out.device.type, "cpu")
+        self.assertEqual(len(controller.load_queue), 1)
+        self.assertEqual(controller.load_queue[0].node_ids, [42])
+        self.assertIsNone(controller.load(host_indices))
+
+        moved_host, moved_dev = controller.move_indices(host_indices, out)
+        self.assertEqual(moved_host.device.type, "cpu")
+        self.assertEqual(moved_dev.device.type, "cpu")
+        self.assertTrue(torch.equal(moved_host, host_indices))
+        self.assertTrue(torch.equal(moved_dev, allocated))
+
+        # Base HiCacheController no longer handles io_backend="torch_tpu".
+        base = HiCacheController.__new__(HiCacheController)
+        base.io_backend = "torch_tpu"
+        with self.assertRaisesRegex(ValueError, "Unsupported io backend"):
+            base.move_indices(host_indices, out)
+
     def test_host_pool_copies_whole_pages_through_its_engine(self):
         device_pool = SimpleNamespace(
             store_dtype=torch.bfloat16,

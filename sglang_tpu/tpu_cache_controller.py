@@ -72,6 +72,29 @@ class TpuHiCacheController(SharedSliceStorageGuard, HiCacheController):
         self.mem_pool_device_allocator.free(device_indices)
         return len(device_indices)
 
+    def load(
+        self,
+        host_indices: torch.Tensor,
+        priority: Optional[int] = None,
+        node_id: int = -1,
+    ) -> Optional[torch.Tensor]:
+        # Keep allocated device indices on host so the H2D worker and radix-tree
+        # bookkeeping avoid device readbacks during load staging.
+        device_indices = self.mem_pool_device_allocator.alloc(len(host_indices))
+        if device_indices is None:
+            return None
+        device_indices = device_indices.cpu()
+        self.load_queue.append(
+            CacheOperation(host_indices, device_indices, node_id, priority)
+        )
+        return device_indices
+
+    def move_indices(
+        self, host_indices: torch.Tensor, device_indices: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Host pool indexes on CPU; device gather/scatter expects TPU indices.
+        return host_indices.cpu(), device_indices.to(self.device, non_blocking=True)
+
     def start_writing(self) -> None:
         if len(self.write_queue) == 0:
             return

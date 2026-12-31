@@ -257,9 +257,15 @@ def test_align_pipeline_layers_uses_absolute_indices():
         )
 
 
-@pytest.mark.parametrize("device,expect_runner", [("cuda", False), ("tpu", True)])
-def test_pd_prefill_target_skip_is_cuda_only(monkeypatch, device, expect_runner):
-    """A speculative PD prefill target skips capture on CUDA but not on TPU.
+@pytest.mark.parametrize(
+    "device,supports_torch_compile,expect_runner",
+    [("cuda", False, False), ("tpu", True, True)],
+)
+def test_pd_prefill_target_skip_is_cuda_only(
+    monkeypatch, device, supports_torch_compile, expect_runner
+):
+    """A speculative PD prefill target skips capture on non-compiled platforms
+    but installs the compiled graph runner when supports_torch_compile() is True.
 
     TPU has no capture/replay; this hook is where it installs torch.compile and
     precompiles the EXTEND buckets. Skipping it for a PD prefill target left the
@@ -285,7 +291,11 @@ def test_pd_prefill_target_skip_is_cuda_only(monkeypatch, device, expect_runner)
     monkeypatch.setattr(
         cuda_graph_setup, "get_batch_sizes_to_capture", lambda *_: ([1], None)
     )
-    monkeypatch.setattr(cuda_graph_setup.current_platform, "is_tpu", lambda: True)
+    monkeypatch.setattr(
+        cuda_graph_setup.current_platform,
+        "supports_torch_compile",
+        lambda: supports_torch_compile,
+    )
     monkeypatch.setattr(
         cuda_graph_setup.current_platform,
         "get_graph_runner_cls",

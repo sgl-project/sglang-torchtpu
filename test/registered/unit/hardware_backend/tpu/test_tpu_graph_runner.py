@@ -720,14 +720,19 @@ class TestDraftTorchCompileInstall(CustomTestCase):
             maybe_init_uocr_greedy_graph=lambda: None,
         )
 
-    def _call(self, device, enable_torch_compile):
+    def _call(self, device, enable_torch_compile, *, platform=None):
         from sglang.srt.model_executor.model_runner_components.cuda_graph_setup import (
             capture_cuda_graphs,
         )
+        from sglang.srt.platforms.cpu import CpuSRTPlatform
         from sglang.srt.runtime_context import get_flags
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         runner = self._runner(device)
+        if platform is None:
+            platform = TpuSRTPlatform() if device == "tpu" else CpuSRTPlatform()
         with (
+            patch(f"{self._SETUP_MOD}.current_platform", platform),
             patch(f"{self._SETUP_MOD}.GraphSharedOutput.create_for_model_runner"),
             patch(f"{self._SETUP_MOD}.EagerRunner"),
             patch(f"{self._SETUP_MOD}.capture_prefill_graph"),
@@ -739,8 +744,13 @@ class TestDraftTorchCompileInstall(CustomTestCase):
         return decode_capture
 
     def test_installs_on_tpu_when_compile_enabled(self):
-        decode_capture = self._call("tpu", True)
-        decode_capture.assert_called_once()
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                decode_capture = self._call("tpu", True, platform=platform_cls())
+                decode_capture.assert_called_once()
 
     def test_noop_when_torch_compile_disabled(self):
         decode_capture = self._call("tpu", False)
@@ -755,32 +765,41 @@ class TestDraftTorchCompileInstall(CustomTestCase):
             capture_cuda_graphs,
         )
         from sglang.srt.runtime_context import get_flags
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
 
-        runner = self._runner("tpu")
-        events = []
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                runner = self._runner("tpu")
+                events = []
 
-        with (
-            patch(f"{self._SETUP_MOD}.GraphSharedOutput.create_for_model_runner"),
-            patch(f"{self._SETUP_MOD}.EagerRunner"),
-            patch(
-                f"{self._SETUP_MOD}.register_forward_hooks",
-                side_effect=lambda *_: events.append("hooks"),
-            ),
-            patch(
-                f"{self._SETUP_MOD}.capture_prefill_graph",
-                side_effect=lambda **_: events.append("prefill") or MagicMock(),
-            ),
-            patch(f"{self._SETUP_MOD}.prealloc_symmetric_memory_pool"),
-            patch(
-                f"{self._SETUP_MOD}.capture_decode_graph",
-                side_effect=lambda **_: events.append("decode") or MagicMock(),
-            ),
-            get_context().override_server_args(forward_hooks=[{"name": "capture"}]),
-            get_flags().capture.override(enable_torch_compile=True),
-        ):
-            capture_cuda_graphs(model_runner=runner)
+                with (
+                    patch(f"{self._SETUP_MOD}.current_platform", platform_cls()),
+                    patch(
+                        f"{self._SETUP_MOD}.GraphSharedOutput.create_for_model_runner"
+                    ),
+                    patch(f"{self._SETUP_MOD}.EagerRunner"),
+                    patch(
+                        f"{self._SETUP_MOD}.register_forward_hooks",
+                        side_effect=lambda *_: events.append("hooks"),
+                    ),
+                    patch(
+                        f"{self._SETUP_MOD}.capture_prefill_graph",
+                        side_effect=lambda **_: events.append("prefill") or MagicMock(),
+                    ),
+                    patch(f"{self._SETUP_MOD}.prealloc_symmetric_memory_pool"),
+                    patch(
+                        f"{self._SETUP_MOD}.capture_decode_graph",
+                        side_effect=lambda **_: events.append("decode") or MagicMock(),
+                    ),
+                    get_context().override_server_args(
+                        forward_hooks=[{"name": "capture"}]
+                    ),
+                    get_flags().capture.override(enable_torch_compile=True),
+                ):
+                    capture_cuda_graphs(model_runner=runner)
 
-        self.assertEqual(events, ["hooks", "prefill", "decode"])
+                self.assertEqual(events, ["hooks", "prefill", "decode"])
 
 
 class TestTorchCompileBundleTracer(CustomTestCase):

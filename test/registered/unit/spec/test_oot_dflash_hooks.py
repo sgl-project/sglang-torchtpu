@@ -142,6 +142,7 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
         args = _make_dflash_args(draft_backend)
         platform = Mock(spec=SRTPlatform)
         platform.is_out_of_tree.return_value = False
+        platform.supports_speculative_algorithm.return_value = False
         config = SimpleNamespace(
             num_hidden_layers=1,
             is_causal=True,

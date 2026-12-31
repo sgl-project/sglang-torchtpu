@@ -1728,15 +1728,6 @@ def _moe_runner_backend_quant_constraints(view: Any) -> dict:
         raise ValueError(
             f"--moe-runner-backend {moe_runner_backend} requires --device tpu"
         )
-    # TODO(sglang-torchtpu#308): Remove this fallback once fused-RS supports
-    # speculative decoding.
-    if (
-        moe_runner_backend == "auto"
-        and getattr(view, "speculative_algorithm", None) is not None
-        and view.device == "tpu"
-    ):
-        moe_runner_backend = "pallas_tpu"
-        logger.info("Speculative decoding on TPU: moe_runner_backend=pallas_tpu.")
     if view.quantization == "nvfp4_online":
         use_megamoe_w4a16 = (
             view.moe_a2a_backend == "flashinfer_megamoe"
