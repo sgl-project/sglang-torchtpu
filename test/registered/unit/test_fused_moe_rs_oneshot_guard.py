@@ -9,14 +9,22 @@ from pathlib import Path
 import pytest
 import torch
 
-OP_PATH = Path(__file__).resolve().parents[3] / "sglang_tpu/moe/pallas/fused_moe_rs_op.py"
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+OP_PATH = (
+    Path(__file__).resolve().parents[3] / "sglang_tpu/moe/pallas/fused_moe_rs_op.py"
+)
 
 
 def _load_op_module(monkeypatch):
     expert_tp_mod = types.ModuleType("sglang_tpu.moe.expert_tp")
     expert_tp_mod.is_fused_moe_rs_expert_tp = lambda ep, mtp, tp: False
     monkeypatch.setitem(sys.modules, "sglang_tpu", types.ModuleType("sglang_tpu"))
-    monkeypatch.setitem(sys.modules, "sglang_tpu.moe", types.ModuleType("sglang_tpu.moe"))
+    monkeypatch.setitem(
+        sys.modules, "sglang_tpu.moe", types.ModuleType("sglang_tpu.moe")
+    )
     monkeypatch.setitem(sys.modules, "sglang_tpu.moe.expert_tp", expert_tp_mod)
     spec = importlib.util.spec_from_file_location("_test_fused_moe_rs_op", OP_PATH)
     mod = importlib.util.module_from_spec(spec)
@@ -25,7 +33,15 @@ def _load_op_module(monkeypatch):
     return mod
 
 
-def _run_prepare(monkeypatch, *, expert_tp: bool, tp_size: int, moe_ep_size: int, tp_rank: int, moe_ep_rank: int):
+def _run_prepare(
+    monkeypatch,
+    *,
+    expert_tp: bool,
+    tp_size: int,
+    moe_ep_size: int,
+    tp_rank: int,
+    moe_ep_rank: int,
+):
     op_mod = _load_op_module(monkeypatch)
 
     parallel = types.SimpleNamespace(
@@ -47,7 +63,9 @@ def _run_prepare(monkeypatch, *, expert_tp: bool, tp_size: int, moe_ep_size: int
     oneshot_mod.get_oneshot_all_gather_op = lambda sz: oneshot_called.append(sz)
     monkeypatch.setitem(sys.modules, "sglang_tpu.oneshot_collectives", oneshot_mod)
 
-    monkeypatch.setattr(op_mod, "is_fused_moe_rs_expert_tp", lambda ep, mtp, tp: expert_tp)
+    monkeypatch.setattr(
+        op_mod, "is_fused_moe_rs_expert_tp", lambda ep, mtp, tp: expert_tp
+    )
     monkeypatch.setattr(op_mod, "_build_fused_moe_rs_op", lambda *a, **kw: None)
 
     layer = torch.nn.Module()
