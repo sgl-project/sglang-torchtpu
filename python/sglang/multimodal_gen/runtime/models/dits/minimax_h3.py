@@ -76,6 +76,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
+    QKNormBatch,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
@@ -1329,7 +1330,9 @@ class MiniMaxH3Attention(nn.Module):
             use_precomputed_cache=False,
         )
 
-    def _set_attention_backend(self, backend) -> None:
+    def _set_attention_backend(
+        self, backend, *, batch: QKNormBatch | None = None
+    ) -> None:
         if (
             backend.get_enum() is AttentionBackendEnum.CUBE_SPARSE_ATTN
             and not self._cube_sparse_capable
@@ -1349,6 +1352,16 @@ class MiniMaxH3Attention(nn.Module):
             prefix=self.prefix,
             packed_trailing_padding=True,
         )
+        norms = QKNormBatch() if batch is None else batch
+        norms.add(
+            self._attention_impl,
+            q_weights=(self.q_norm.weight,),
+            k_weights=(self.k_norm.weight,),
+            rope_dim=self.rotary_emb.rotary_dim,
+            rope_style="neox",
+        )
+        if batch is None:
+            norms.configure()
         # Ring only supports _RING_ATTENTION_BACKENDS; keep the resolved enum
         # alongside the impl instance instead of a second get_attn_backend()
         # call at the ring gate.
@@ -2431,12 +2444,17 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             _reject_adaln_lora(layer_names)
 
     def validate_weight_update_source(self, *, weights_path: str | None) -> None:
-        """Reject a weight update the AdaLN cache cannot follow.
+        """Reject updates incompatible with attention specialization or AdaLN.
 
         Runs before any weight is written: cached AdaLN outputs are derived
         from adaln_proj, so an update this cache cannot follow would pair new
         transformer weights with the previous checkpoint's conditioning.
         """
+        for module in self.modules():
+            if not isinstance(module, MiniMaxH3Attention):
+                continue
+            if module._attention_impl is not None:
+                module._attention_impl.validate_weight_update()
         cache = self.adaln_cache
         if cache is None:
             return
@@ -2877,9 +2895,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 f"MiniMax H3 deferred attention requires {required_backend.name.lower()}, "
                 f"but selected {backend.get_enum().name.lower()}"
             )
+        batch = QKNormBatch()
         for module in self.modules():
             if isinstance(module, MiniMaxH3Attention):
-                module._set_attention_backend(backend)
+                module._set_attention_backend(backend, batch=batch)
+        batch.configure()
         self._resolved_attention_backend = backend.get_enum()
 
     def _attention_reads_live_length(self) -> bool:
