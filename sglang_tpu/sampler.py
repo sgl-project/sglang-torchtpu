@@ -673,6 +673,34 @@ class TpuOutputLogprobProcessor(OutputLogprobProcessor):
         )
 
 
+def sync_tpu_token_ids_across_tp(
+    batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
+) -> None:
+    """Broadcast sampled token IDs from rank 0 on TPU without eager deferral.
+
+    TPU does not support MIN all-reduce (used by core ``Sampler``), and
+    deferred in-place broadcasts under ``DEFER_AND_FUSE`` corrupt or hang.
+    Shared by ``TpuSampler`` and the ``sampler_sync_undeferred`` hook on core
+    ``Sampler`` (used when ``--sampling-backend pytorch`` is active).
+    """
+    if not (SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars):
+        return
+    parallel = get_parallel()
+    if is_dp_attention_enabled():
+        # A TPU subgroup collective launches on every device of the slice, and
+        # only some DP groups hold grammar requests: a grammar-only sync hangs.
+        if not SYNC_TOKEN_IDS_ACROSS_TP:
+            return
+        tp_group = parallel.attn_tp_group
+    else:
+        tp_group = parallel.tp_group
+    if not hasattr(torch, "tpu"):
+        import torch_tpu  # noqa: F401
+
+    with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
+        tp_group.broadcast(batch_next_token_ids, src=0)
+
+
 class TpuSampler(Sampler):
     """Consume a pre-gather global TopK for eligible TPU sampling batches.
     Every other batch delegates to the full-vocabulary sampler implementation."""
@@ -810,24 +838,7 @@ class TpuSampler(Sampler):
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
-        if not (SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars):
-            return
-        parallel = get_parallel()
-        if is_dp_attention_enabled():
-            # A TPU subgroup collective launches on every device of the slice, and
-            # only some DP groups hold grammar requests: a grammar-only sync hangs.
-            if not SYNC_TOKEN_IDS_ACROSS_TP:
-                return
-            tp_group = parallel.attn_tp_group
-        else:
-            tp_group = parallel.tp_group
-        # As in SpecTpSync, deferred in-place broadcasts can return corrupted
-        # tokens or hang. Materialize this collective without changing the
-        # surrounding sampling mode, tensor dtype, or caller-owned storage.
-        import torch_tpu  # noqa: F401
-
-        with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
-            tp_group.broadcast(batch_next_token_ids, src=0)
+        sync_tpu_token_ids_across_tp(batch_next_token_ids, sampling_info)
 
     def _sample_from_probs(
         self,

@@ -760,17 +760,6 @@ class Sampler(nn.Module):
             # sampling_renorm.py). Enable this when TP ranks still desynchronize. Grammar
             # always syncs: xgrammar makes it likely.
             #
-            # Use broadcast because TPU MIN all-reduce is unsupported.
-            if batch_next_token_ids.device.type == "tpu":
-                parallel = get_parallel()
-                tp_group = (
-                    parallel.attn_tp_group
-                    if is_dp_attention_enabled()
-                    else parallel.tp_group
-                )
-                tp_group.broadcast(batch_next_token_ids, src=0)
-                return
-
             # A 1-rank all-reduce is the identity, but its first call lazily creates
             # the communicator, which stalls the first grammar batch after startup.
             if dist.get_world_size(self.tp_sync_group) > 1:

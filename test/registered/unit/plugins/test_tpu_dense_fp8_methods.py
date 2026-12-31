@@ -332,5 +332,235 @@ class TestBlockFp8LinearDispatch(unittest.TestCase):
                         )
 
 
+class TestTpuBlockScaleLoaders(unittest.TestCase):
+    """Real parallel linear layers load TPU sub-block & tail-padded scales via OOT method."""
+
+    def setUp(self):
+        _isolate_oot_registry(self)
+
+    @staticmethod
+    def _logical_parallel(tp_rank: int, tp_size: int):
+        return SimpleNamespace(
+            tp_group=None,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+            attn_tp_group=None,
+            attn_tp_rank=tp_rank,
+            attn_tp_size=tp_size,
+        )
+
+    def test_merged_column_parallel_subblock_and_tail_pad_scale_loading(self):
+        from sglang.srt.layers import linear as linear_module
+        from sglang.srt.layers.linear import MergedColumnParallelLinear
+
+        register_dense_fp8_methods()
+        cfg = _config()  # block_size = [128, 128]
+        # output_sizes=[384, 384] at tp_size=2 -> local 192 per shard (sub-block!)
+        gate_scale = torch.arange(1, 7, dtype=torch.float32).reshape(3, 2)
+        up_scale = torch.arange(11, 17, dtype=torch.float32).reshape(3, 2)
+        fused_scale = torch.cat([gate_scale, up_scale], dim=0)
+
+        for tp_rank, expected in (
+            (0, torch.cat([gate_scale[0:2], up_scale[0:2]], dim=0)),
+            (1, torch.cat([gate_scale[1:3], up_scale[1:3]], dim=0)),
+        ):
+            with patch.object(
+                linear_module,
+                "get_parallel",
+                return_value=self._logical_parallel(tp_rank, 2),
+            ):
+                layer = MergedColumnParallelLinear(
+                    input_size=256,
+                    output_sizes=[384, 384],
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=cfg,
+                )
+            self.assertIsInstance(layer.quant_method, TpuDenseFp8LinearMethod)
+            self.assertEqual(tuple(layer.weight_scale_inv.shape), (4, 2))
+            # Per-shard loading
+            layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, gate_scale, 0)
+            layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, up_scale, 1)
+            torch.testing.assert_close(layer.weight_scale_inv.data, expected)
+            # Fused-in-checkpoint loading
+            layer.weight_scale_inv.data.zero_()
+            layer.weight_scale_inv.weight_loader(
+                layer.weight_scale_inv, fused_scale, None
+            )
+            torch.testing.assert_close(layer.weight_scale_inv.data, expected)
+
+        # Tail-padded checkpoint (checkpoint has only 2 rows instead of 3 on rank 1).
+        short_gate = gate_scale[:2]
+        with patch.object(
+            linear_module,
+            "get_parallel",
+            return_value=self._logical_parallel(1, 2),
+        ):
+            layer = MergedColumnParallelLinear(
+                input_size=256,
+                output_sizes=[384, 384],
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=cfg,
+            )
+        layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, short_gate, 0)
+        torch.testing.assert_close(
+            layer.weight_scale_inv.data[:2],
+            torch.cat([gate_scale[1:2], torch.zeros(1, 2)], dim=0),
+        )
+
+    def test_qkv_parallel_subblock_and_replicated_kv_scale_loading(self):
+        from sglang.srt.layers import linear as linear_module
+        from sglang.srt.layers.linear import QKVParallelLinear
+
+        register_dense_fp8_methods()
+        cfg = _config()  # block_size = [128, 128]
+        # total_num_heads=6 (head_size=64 -> Q=384, local 192 at tp=2),
+        # total_num_kv_heads=1 (replicated across tp=2 -> local K=V=64, 1 block each).
+        q_scale = torch.arange(1, 7, dtype=torch.float32).reshape(3, 2)
+        k_scale = torch.tensor([[21.0, 22.0]])
+        v_scale = torch.tensor([[31.0, 32.0]])
+        fused_scale = torch.cat([q_scale, k_scale, v_scale], dim=0)
+
+        for tp_rank, q_slice in ((0, q_scale[0:2]), (1, q_scale[1:3])):
+            expected = torch.cat([q_slice, k_scale, v_scale], dim=0)
+            with patch.object(
+                linear_module,
+                "get_parallel",
+                return_value=self._logical_parallel(tp_rank, 2),
+            ):
+                layer = QKVParallelLinear(
+                    hidden_size=256,
+                    head_size=64,
+                    total_num_heads=6,
+                    total_num_kv_heads=1,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=cfg,
+                )
+            self.assertEqual(tuple(layer.weight_scale_inv.shape), (4, 2))
+            layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, q_scale, "q")
+            layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, k_scale, "k")
+            layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, v_scale, "v")
+            torch.testing.assert_close(layer.weight_scale_inv.data, expected)
+
+            layer.weight_scale_inv.data.zero_()
+            layer.weight_scale_inv.weight_loader(
+                layer.weight_scale_inv, fused_scale, None
+            )
+            torch.testing.assert_close(layer.weight_scale_inv.data, expected)
+
+    def test_row_parallel_subblock_and_tail_pad_scale_loading_and_non_tpu_untouched(
+        self,
+    ):
+        from sglang.srt.layers import linear as linear_module
+        from sglang.srt.layers.linear import RowParallelLinear
+
+        register_dense_fp8_methods()
+        cfg = _config()  # block_size = [128, 128]
+        # input_size=384 at tp=2 -> local 192 (sub-block along K!)
+        full_scale = torch.arange(1, 7, dtype=torch.float32).reshape(2, 3)
+
+        for tp_rank, expected in ((0, full_scale[:, 0:2]), (1, full_scale[:, 1:3])):
+            with patch.object(
+                linear_module,
+                "get_parallel",
+                return_value=self._logical_parallel(tp_rank, 2),
+            ):
+                layer = RowParallelLinear(
+                    input_size=384,
+                    output_size=256,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=cfg,
+                )
+            self.assertEqual(tuple(layer.weight_scale_inv.shape), (2, 2))
+            layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, full_scale)
+            torch.testing.assert_close(layer.weight_scale_inv.data, expected)
+
+        # Tail-padded checkpoint on rank 1 (only 2 K-blocks instead of 3).
+        with patch.object(
+            linear_module,
+            "get_parallel",
+            return_value=self._logical_parallel(1, 2),
+        ):
+            layer = RowParallelLinear(
+                input_size=384,
+                output_size=256,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=cfg,
+            )
+        layer.weight_scale_inv.weight_loader(layer.weight_scale_inv, full_scale[:, :2])
+        torch.testing.assert_close(
+            layer.weight_scale_inv.data,
+            torch.cat([full_scale[:, 1:2], torch.zeros(2, 1)], dim=1),
+        )
+
+        # Non-TPU (without OOT registration) keeps core weight_loader_v2.
+        _isolate_oot_registry(self)
+        with patch.object(
+            linear_module,
+            "get_parallel",
+            return_value=self._logical_parallel(0, 2),
+        ):
+            non_tpu_layer = RowParallelLinear(
+                input_size=512,
+                output_size=256,
+                bias=False,
+                params_dtype=torch.bfloat16,
+                quant_config=cfg,
+            )
+        self.assertIs(type(non_tpu_layer.quant_method), Fp8LinearMethod)
+        self.assertEqual(
+            non_tpu_layer.weight_scale_inv.weight_loader,
+            non_tpu_layer.weight_loader_v2,
+        )
+
+    def test_compressed_tensors_block_qkv_binds_tpu_scale_loader(self):
+        from sglang.srt.layers import linear as linear_module
+        from sglang.srt.layers.linear import QKVParallelLinear
+
+        register_dense_fp8_methods()
+        scheme = TpuCompressedTensorsW8A8Fp8(
+            QuantizationArgs(
+                strategy=QuantizationStrategy.BLOCK, block_structure=[128, 128]
+            ),
+            False,
+        )
+        # Construct an unquantized QKVParallelLinear shell and attach block
+        # compressed-tensors weights on rank 1 with tail-padded Q scale.
+        with patch.object(
+            linear_module,
+            "get_parallel",
+            return_value=self._logical_parallel(1, 2),
+        ):
+            layer = QKVParallelLinear(
+                hidden_size=256,
+                head_size=128,
+                total_num_heads=4,
+                total_num_kv_heads=2,
+                bias=False,
+                params_dtype=torch.bfloat16,
+            )
+        scheme.create_weights(
+            layer,
+            input_size_per_partition=256,
+            output_partition_sizes=layer.output_partition_sizes,
+            input_size=256,
+            output_size=layer.output_size,
+            params_dtype=torch.bfloat16,
+            weight_loader=layer.weight_loader_v2,
+        )
+        self.assertNotEqual(layer.weight_scale.weight_loader, layer.weight_loader_v2)
+        # Rank 1 owns Q blocks [2, 4); checkpoint with only 3 rows tail-pads row 3.
+        short_q_scale = torch.arange(1, 7, dtype=torch.float32).reshape(3, 2)
+        layer.weight_scale.weight_loader(layer.weight_scale, short_q_scale, "q")
+        torch.testing.assert_close(
+            layer.weight_scale.data[:2],
+            torch.cat([short_q_scale[2:3], torch.zeros(1, 2)], dim=0),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

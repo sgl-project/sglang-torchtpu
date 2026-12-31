@@ -14,6 +14,7 @@ from torch import nn
 from torch.nn.parameter import Parameter, UninitializedParameter
 
 from sglang.kernels.kernel_api_logging import wrap_method_with_debug_kernel_once
+from sglang.srt import platforms
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_gather,
@@ -41,10 +42,9 @@ from sglang.srt.layers.parameter import (
 )
 from sglang.srt.layers.utils import pad_or_narrow_weight
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.platforms import current_platform
 from sglang.srt.plugins.oot_classes import oot_base_class
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu, is_tpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.parallel_state import GroupCoordinator
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     )
 
 _is_hip = is_hip()
-_is_tpu = is_tpu()
 _disable_hip_linear_quant = _is_hip and get_bool_env_var(
     "SGLANG_ROCM_DISABLE_LINEARQUANT"
 )
@@ -233,22 +232,6 @@ def adjust_shard_offsets(shard_offsets, loaded_weight, dim):
             new_offset += actual_shard_size
         return new_shard_offsets
     return shard_offsets
-
-
-def pad_block_scale_tail(loaded_weight: torch.Tensor, dim: int, blocks: int):
-    # Blockwise scale counterpart of pad_or_narrow_weight: when a TP-sharded
-    # parameter was padded to block alignment (fp8 blockwise, intermediate
-    # sizes such as 1280 at TP8), the ranks past the checkpoint tail read scale
-    # rows that do not exist. Padding conventions must match the weight side:
-    # zeros appended at the tail. Zero scales are inert because the padded
-    # weight rows they cover are zeros too.
-    shortfall = blocks - loaded_weight.size(dim)
-    if shortfall <= 0:
-        return loaded_weight
-    pad_shape = list(loaded_weight.shape)
-    pad_shape[dim] = shortfall
-    pad = torch.zeros(pad_shape, dtype=loaded_weight.dtype, device=loaded_weight.device)
-    return torch.cat([loaded_weight, pad], dim=dim)
 
 
 class LinearBase(torch.nn.Module):
@@ -993,33 +976,6 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         block_n, _ = weight_block_size[0], weight_block_size[1]
         block_n = 1 if getattr(param, "format_ue8m0", False) else block_n
 
-        if _is_tpu and not getattr(param, "format_ue8m0", False):
-            tp_rank, tp_size = get_group_rank_size(self.tp_group)
-            param_offset = 0
-            loaded_block_offsets = [0]
-            for output_size in self.output_sizes[:-1]:
-                loaded_block_offsets.append(
-                    loaded_block_offsets[-1] + (output_size + block_n - 1) // block_n
-                )
-            for shard_id, output_size in enumerate(self.output_sizes):
-                local_size = output_size // tp_size
-                global_start = tp_rank * local_size
-                block_start = global_start // block_n
-                block_end = (global_start + local_size + block_n - 1) // block_n
-                block_count = block_end - block_start
-                param_data = param.data.narrow(
-                    param.output_dim, param_offset, block_count
-                )
-                loaded_weight_shard = loaded_weight.narrow(
-                    param.output_dim,
-                    loaded_block_offsets[shard_id] + block_start,
-                    block_count,
-                )
-                assert param_data.shape == loaded_weight_shard.shape
-                param_data.copy_(loaded_weight_shard)
-                param_offset += block_count
-            return
-
         # Calculate block sizes for each shard
         shard_block_sizes = []
         shard_block_offsets = []
@@ -1120,46 +1076,12 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             weight_block_size = self.quant_method.quant_config.weight_block_size
             raw_block_n, _ = weight_block_size[0], weight_block_size[1]
             block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
-            if _is_tpu and not getattr(param, "format_ue8m0", False):
-                local_size = self.output_sizes[loaded_shard_id] // tp_size
-                global_start = tp_rank * local_size
-                shard_offset = sum(
-                    (
-                        tp_rank * self.output_sizes[i] // tp_size
-                        + self.output_sizes[i] // tp_size
-                        + block_n
-                        - 1
-                    )
-                    // block_n
-                    - (tp_rank * self.output_sizes[i] // tp_size) // block_n
-                    for i in range(loaded_shard_id)
-                )
-                shard_size = (
-                    global_start + local_size + block_n - 1
-                ) // block_n - global_start // block_n
-                loaded_weight = pad_block_scale_tail(
-                    loaded_weight,
-                    param.output_dim,
-                    global_start // block_n + shard_size,
-                )
-                loaded_weight = loaded_weight.narrow(
-                    param.output_dim, global_start // block_n, shard_size
-                )
-                param_data = param.data.narrow(
-                    param.output_dim, shard_offset, shard_size
-                )
-                assert param_data.shape == loaded_weight.shape
-                param_data.copy_(loaded_weight)
-                return
-            else:
-                shard_offset = (
-                    (sum(self.output_sizes[:loaded_shard_id]) + block_n - 1) // block_n
-                ) // tp_size
-                shard_size = (
-                    (self.output_sizes[loaded_shard_id] + block_n - 1)
-                    // block_n
-                    // tp_size
-                )
+            shard_offset = (
+                (sum(self.output_sizes[:loaded_shard_id]) + block_n - 1) // block_n
+            ) // tp_size
+            shard_size = (
+                (self.output_sizes[loaded_shard_id] + block_n - 1) // block_n // tp_size
+            )
         else:
             shard_offset = sum(self.output_sizes[:loaded_shard_id]) // tp_size
             shard_size = self.output_sizes[loaded_shard_id] // tp_size
@@ -1346,46 +1268,6 @@ class QKVParallelLinear(ColumnParallelLinear):
     ):
         block_n, _ = self.quant_method.quant_config.weight_block_size
 
-        if _is_tpu and not getattr(param, "format_ue8m0", False):
-            tp_rank, tp_size = get_group_rank_size(self.tp_group)
-            kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
-            param_offset = 0
-            loaded_block_offsets = [0]
-            loaded_output_sizes = [
-                self.total_num_heads * self.head_size,
-                self.total_num_kv_heads * self.head_size,
-                self.total_num_kv_heads * self.v_head_size,
-            ]
-            for output_size in loaded_output_sizes[:-1]:
-                loaded_block_offsets.append(
-                    loaded_block_offsets[-1] + (output_size + block_n - 1) // block_n
-                )
-            for shard_idx, (shard_id, output_size) in enumerate(
-                zip(("q", "k", "v"), self.output_sizes)
-            ):
-                local_size = output_size // tp_size
-                source_rank = (
-                    tp_rank
-                    if shard_id == "q"
-                    else kv_tp_rank // self.num_kv_head_replicas
-                )
-                global_start = source_rank * local_size
-                block_start = global_start // block_n
-                block_end = (global_start + local_size + block_n - 1) // block_n
-                block_count = block_end - block_start
-                param_data = param.data.narrow(
-                    param.output_dim, param_offset, block_count
-                )
-                loaded_weight_shard = loaded_weight.narrow(
-                    param.output_dim,
-                    loaded_block_offsets[shard_idx] + block_start,
-                    block_count,
-                )
-                assert param_data.shape == loaded_weight_shard.shape
-                param_data.copy_(loaded_weight_shard)
-                param_offset += block_count
-            return
-
         q_size = self.total_num_heads * self.head_size // block_n
         k_size = self.total_num_kv_heads * self.head_size // block_n
         v_size = self.total_num_kv_heads * self.v_head_size // block_n
@@ -1454,48 +1336,8 @@ class QKVParallelLinear(ColumnParallelLinear):
             weight_block_size = self.quant_method.quant_config.weight_block_size
             raw_block_n, _ = weight_block_size[0], weight_block_size[1]
             block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
-            if _is_tpu and not getattr(param, "format_ue8m0", False):
-                tp_rank, tp_size = get_group_rank_size(self.tp_group)
-                kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
-                shard_idx = {"q": 0, "k": 1, "v": 2}[loaded_shard_id]
-                local_size = self.output_sizes[shard_idx] // tp_size
-                source_rank = (
-                    tp_rank
-                    if loaded_shard_id == "q"
-                    else kv_tp_rank // self.num_kv_head_replicas
-                )
-                global_start = source_rank * local_size
-                param_offset = sum(
-                    (
-                        tp_rank * self.output_sizes[i] // tp_size
-                        + self.output_sizes[i] // tp_size
-                        + block_n
-                        - 1
-                    )
-                    // block_n
-                    - (tp_rank * self.output_sizes[i] // tp_size) // block_n
-                    for i in range(shard_idx)
-                )
-                shard_size = (
-                    global_start + local_size + block_n - 1
-                ) // block_n - global_start // block_n
-                loaded_weight = pad_block_scale_tail(
-                    loaded_weight,
-                    param.output_dim,
-                    global_start // block_n + shard_size,
-                )
-                loaded_weight = loaded_weight.narrow(
-                    param.output_dim, global_start // block_n, shard_size
-                )
-                param_data = param.data.narrow(
-                    param.output_dim, param_offset, shard_size
-                )
-                assert param_data.shape == loaded_weight.shape
-                param_data.copy_(loaded_weight)
-                return
-            else:
-                shard_offset = (shard_offset + block_n - 1) // block_n
-                shard_size = (shard_size + block_n - 1) // block_n
+            shard_offset = (shard_offset + block_n - 1) // block_n
+            shard_size = (shard_size + block_n - 1) // block_n
 
         kv_tp_rank, _ = get_group_rank_size(self.kv_tp_group)
         tp_rank, _ = get_group_rank_size(self.tp_group)
@@ -1900,28 +1742,6 @@ class RowParallelLinear(LinearBase):
             loaded_weight = loaded_weight.reshape(1)
 
         tp_rank, _ = get_group_rank_size(self.tp_group)
-        if (
-            isinstance(param, BlockQuantScaleParameter)
-            and _is_tpu
-            and not getattr(param, "format_ue8m0", False)
-        ):
-            _, block_k = self.quant_method.quant_config.weight_block_size
-            global_start = tp_rank * self.input_size_per_partition
-            block_start = global_start // block_k
-            block_end = (
-                global_start + self.input_size_per_partition + block_k - 1
-            ) // block_k
-            block_count = block_end - block_start
-            loaded_weight = pad_block_scale_tail(
-                loaded_weight, param.input_dim, block_end
-            )
-            loaded_weight = loaded_weight.narrow(
-                param.input_dim, block_start, block_count
-            )
-            assert param.data.shape == loaded_weight.shape
-            param.data.copy_(loaded_weight)
-            return
-
         if isinstance(param, RowvLLMParameter):
             # This `BasevLLMParameter` is defined in sglang/srt/layers/parameter.py,
             # It supports additional parameters like tp_rank and use_presharded_weights.
@@ -1955,24 +1775,24 @@ class RowParallelLinear(LinearBase):
         if self.input_is_parallel:
             input_parallel = input_
         else:
-            input_parallel = current_platform.slice_tensor_for_rank(
+            input_parallel = platforms.current_platform.slice_tensor_for_rank(
                 input_, -1, tp_size, tp_rank
             )
 
         # Matrix multiply.
         assert self.quant_method is not None
-        # On TPU, defer the bias only when this call performs the TP all-reduce;
-        # that keeps all ranks' compiled graphs structurally identical without
-        # changing the rank-0-only bias semantics of unreduced paths.
-        defer_tpu_bias = (
-            _is_tpu
+        # On rank-uniform platforms, defer bias until after the TP all-reduce
+        # so every rank traces the same graph without changing unreduced paths.
+        # Check self.bias first to skip platforms.__getattr__ on bias-free layers.
+        defer_bias = (
+            self.bias is not None
+            and not self.skip_bias_add
             and self.reduce_results
             and tp_size > 1
             and not skip_all_reduce
-            and not self.skip_bias_add
-            and self.bias is not None
+            and platforms.current_platform.capabilities.rank_uniform_graphs
         )
-        if defer_tpu_bias:
+        if defer_bias:
             bias_ = None
         else:
             bias_ = None if (tp_rank > 0 or self.skip_bias_add) else self.bias
@@ -2044,7 +1864,7 @@ class RowParallelLinear(LinearBase):
         else:
             output = output_parallel
 
-        if defer_tpu_bias:
+        if defer_bias:
             output = output + self.bias
 
         output_bias = self.bias if self.skip_bias_add else None
