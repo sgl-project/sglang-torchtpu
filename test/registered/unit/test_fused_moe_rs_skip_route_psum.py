@@ -9,15 +9,25 @@ from pathlib import Path
 
 import torch
 
-OP_PATH = Path(__file__).resolve().parents[3] / "sglang_tpu/moe/pallas/fused_moe_rs_op.py"
-MOE_PATH = Path(__file__).resolve().parents[3] / "sglang_tpu/moe/pallas/fused_rs/fused_moe.py"
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+OP_PATH = (
+    Path(__file__).resolve().parents[3] / "sglang_tpu/moe/pallas/fused_moe_rs_op.py"
+)
+MOE_PATH = (
+    Path(__file__).resolve().parents[3] / "sglang_tpu/moe/pallas/fused_rs/fused_moe.py"
+)
 
 
 def _load_op_module(monkeypatch):
     expert_tp_mod = types.ModuleType("sglang_tpu.moe.expert_tp")
     expert_tp_mod.is_fused_moe_rs_expert_tp = lambda ep, mtp, tp: False
     monkeypatch.setitem(sys.modules, "sglang_tpu", types.ModuleType("sglang_tpu"))
-    monkeypatch.setitem(sys.modules, "sglang_tpu.moe", types.ModuleType("sglang_tpu.moe"))
+    monkeypatch.setitem(
+        sys.modules, "sglang_tpu.moe", types.ModuleType("sglang_tpu.moe")
+    )
     monkeypatch.setitem(sys.modules, "sglang_tpu.moe.expert_tp", expert_tp_mod)
     spec = importlib.util.spec_from_file_location("_test_fused_moe_rs_op_pr08", OP_PATH)
     mod = importlib.util.module_from_spec(spec)
@@ -40,11 +50,15 @@ def test_skip_moe_route_psum_post_import_env_isolates_op_cache(monkeypatch):
             self.fake_fn = fake_fn
 
     dummy_pallas = types.SimpleNamespace(
-        jax_op=lambda name, fn, **kw: registered.append((name, fn)) or _DummyOp(name, fn)
+        jax_op=lambda name, fn, **kw: (
+            registered.append((name, fn)) or _DummyOp(name, fn)
+        )
     )
     dummy_tpu = types.SimpleNamespace(pallas=dummy_pallas)
     monkeypatch.setattr(torch, "tpu", dummy_tpu, raising=False)
-    monkeypatch.setattr(op_mod, "_get_mesh", lambda: types.SimpleNamespace(shape={"model": 2}))
+    monkeypatch.setattr(
+        op_mod, "_get_mesh", lambda: types.SimpleNamespace(shape={"model": 2})
+    )
 
     fake_fused_mod = types.ModuleType("sglang_tpu.moe.pallas.fused_rs.fused_moe")
 
@@ -53,10 +67,20 @@ def test_skip_moe_route_psum_post_import_env_isolates_op_cache(monkeypatch):
         return kw["hidden_states"]
 
     fake_fused_mod.fused_moe_func_rs = _fake_fused_moe_func_rs
-    monkeypatch.setitem(sys.modules, "sglang_tpu.moe.pallas", types.ModuleType("sglang_tpu.moe.pallas"))
-    monkeypatch.setitem(sys.modules, "sglang_tpu.moe.pallas.fused_rs", types.ModuleType("sglang_tpu.moe.pallas.fused_rs"))
-    monkeypatch.setitem(sys.modules, "sglang_tpu.moe.pallas.fused_rs.fused_moe", fake_fused_mod)
-    monkeypatch.setattr(op_mod, "pad_moe_tokens", lambda h, w, i, padded_tokens: (h, w, i))
+    monkeypatch.setitem(
+        sys.modules, "sglang_tpu.moe.pallas", types.ModuleType("sglang_tpu.moe.pallas")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang_tpu.moe.pallas.fused_rs",
+        types.ModuleType("sglang_tpu.moe.pallas.fused_rs"),
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang_tpu.moe.pallas.fused_rs.fused_moe", fake_fused_mod
+    )
+    monkeypatch.setattr(
+        op_mod, "pad_moe_tokens", lambda h, w, i, padded_tokens: (h, w, i)
+    )
 
     # 1. Default ("0") registers standard op name
     monkeypatch.delenv("SGLANG_TPU_SKIP_MOE_ROUTE_PSUM", raising=False)
@@ -81,7 +105,11 @@ def test_skip_moe_route_psum_post_import_env_isolates_op_cache(monkeypatch):
 
 def test_fused_moe_exposes_skip_route_psum_as_static_arg():
     tree = ast.parse(MOE_PATH.read_text())
-    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "fused_moe_func_rs")
+    fn = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "fused_moe_func_rs"
+    )
     arg_names = [a.arg for a in fn.args.args] + [a.arg for a in fn.args.kwonlyargs]
     assert "skip_route_psum" in arg_names
     dec_src = " ".join(ast.unparse(d) for d in fn.decorator_list)

@@ -15,6 +15,8 @@ _FUSED_MOE_RS_OPS: dict[bool, object] = {}
 
 def _skip_moe_route_psum() -> bool:
     return os.environ.get("SGLANG_TPU_SKIP_MOE_ROUTE_PSUM", "0") == "1"
+
+
 _FUSED_RS_ROUTED_ROW_ALIGNMENT = 16
 # Mirrors fused_rs.fused_moe._FUSED_RS_MAX_SAFE_SIZE_M (kernel SMEM bound on
 # routed rows); kept here so the Torch wrapper need not import JAX.
