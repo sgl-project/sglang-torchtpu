@@ -15,7 +15,7 @@ import unittest
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.models.kimi_k25 import _bicubic_pos_embed_interpolate
+from sglang_tpu.hooks.kimi_k25_vision import _bicubic_pos_embed_interpolate
 
 
 def _reference(weight: torch.Tensor, h: int, w: int) -> torch.Tensor:

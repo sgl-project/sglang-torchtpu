@@ -59,14 +59,12 @@ from sglang.srt.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from sglang.srt.models.deepseek_common.utils import (
-    _is_cuda,
+    _is_cpu,
     _is_fp8_fnuz,
     _is_hip,
     _is_musa,
     _is_npu,
     _is_sail,
-    _is_tpu,
-    _is_xpu,
     _use_aiter_gfx95,
     awq_dequantize_func,
     enable_nextn_moe_bf16_cast_to_fp8,
@@ -74,6 +72,7 @@ from sglang.srt.models.deepseek_common.utils import (
     is_wint4afp8_or_wint4a16_config,
 )
 from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils import log_info_on_rank0
 
 if _use_aiter_gfx95:
@@ -127,13 +126,6 @@ def mla_absorbed_weight_layout(
     """Lay out ``w_kc`` [heads, qk_nope, kv_lora] and ``w_vc`` [heads, v_head,
     kv_lora], split from ``kv_b_proj``, for the absorbed-MLA bmm: ``w_kc`` keeps
     its shape, ``w_vc`` becomes [heads, kv_lora, v_head]."""
-    if _is_tpu:
-        # Owned contiguous storage: torch_tpu re-materializes every view a
-        # compiled graph reads, on every call.
-        return (
-            w_kc.clone(memory_format=torch.contiguous_format),
-            w_vc.transpose(1, 2).clone(memory_format=torch.contiguous_format),
-        )
     return (
         w_kc.transpose(1, 2).contiguous().transpose(1, 2),
         w_vc.contiguous().transpose(1, 2),
@@ -698,10 +690,13 @@ class DeepseekV2WeightLoaderMixin:
             if not hasattr(self_attn, "kv_b_proj"):
                 continue
 
-            # GPU binds kv_b_proj at forward prepare
-            # TPU whole-graph compile traces the forward graph during warmup and
-            # can't bound kv_b_proj at forward prepare, so we bind it here for TPU.
-            if _is_tpu and getattr(self_attn.attn_mha, "kv_b_proj", None) is None:
+            # GPU binds kv_b_proj lazily in forward_prepare (keeping LoRA
+            # wrapping intact); whole-graph compile platforms trace forward
+            # during warmup and bind it here.
+            if (
+                current_platform.supports_torch_compile()
+                and getattr(self_attn.attn_mha, "kv_b_proj", None) is None
+            ):
                 self_attn.attn_mha.kv_b_proj = self_attn.kv_b_proj
 
             if hasattr(self_attn.kv_b_proj, "qweight"):
@@ -783,14 +778,15 @@ class DeepseekV2WeightLoaderMixin:
                             weight_scale, mn=weight.shape[-2]
                         )
 
+                    # Platforms other than HIP/NPU/CPU/SAIL dequantize [128, 128]
+                    # block-FP8 kv_b_proj to BF16 unless DeepGEMM BMM is enabled.
                     if (
-                        (_is_cuda or _is_musa or _is_xpu or _is_tpu)
+                        not (_is_hip or _is_npu or _is_cpu or _is_sail)
                         and weight_block_size[0] == 128
                         and weight_block_size[1] == 128
                     ):
                         if (
-                            not _is_tpu
-                            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+                            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
                             and (_is_musa or current_arch().is_sm(9))
                             and envs.SGLANG_USE_DEEPGEMM_BMM.get()
                         ):

@@ -82,11 +82,11 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_cpu_amx_available,
     _is_cuda,
     _is_hip,
-    _is_tpu,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.kimi_linear import KimiDeltaAttention
 from sglang.srt.models.utils import apply_qk_norm, bind_or_assign
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
@@ -605,14 +605,9 @@ class BailingMoE(nn.Module):
             and self.routed_scaling_factor is not None
             and self.routed_scaling_factor != 1.0
         )
-        # The TPU MoE runners never apply routed_scaling_factor; like deepseek_v2
-        # on non-CUDA, the model layer owns it on the standard dispatcher path.
-        self._scale_routed_output_on_tpu = (
-            _is_tpu
-            and not self._enable_a2a_moe
-            and self.routed_scaling_factor is not None
-            and self.routed_scaling_factor != 1.0
-        )
+        # Platforms whose standard-dispatcher MoE runner does not apply
+        # routed_scaling_factor internally enable this in post_load_model().
+        self._scale_routed_output_on_standard_path: bool = False
 
         if self.num_shared_experts > 0 and self.num_fused_shared_experts == 0:
             intermediate_size = getattr(
@@ -738,7 +733,7 @@ class BailingMoE(nn.Module):
                 hidden_states, forward_batch
             )
 
-        if self._scale_routed_output_on_tpu:
+        if self._scale_routed_output_on_standard_path:
             final_hidden_states = final_hidden_states * self.routed_scaling_factor
         if shared_output is not None:
             final_hidden_states = final_hidden_states + shared_output
@@ -1733,26 +1728,7 @@ class BailingMoeV3ForCausalLM(nn.Module):
         # guard); a second model-level pass double-packs the scales and
         # crashes, which is why deepseek_v2 dropped its copy too.
 
-        if _is_tpu:
-            # Post-load, never inside the compiled forward: TPU weight
-            # materialization re-creates these parameters after __init__
-            # bound them onto RadixLinearAttention, and Dynamo/AOT would
-            # lift the stale references as free variables whose storages
-            # then die.
-            for layer in self.model.layers:
-                attention = layer.attention
-                if not isinstance(attention, KimiDeltaAttention):
-                    continue
-                # The kernel contract is the squeezed [dim, K] view
-                # kimi_linear's __init__ binds; Kimi-K3's packed path uses
-                # the raw [dim, 1, K] parameter, not this class's.
-                attention.attn.conv_weights = attention.qkv_conv1d.weight.squeeze(1)
-                # Built bias=False; the kernel reads None as no conv bias.
-                attention.attn.bias = attention.qkv_conv1d.bias
-                # Same name on both sides, but the right-hand side is the
-                # materialized replacement, not the __init__ reference.
-                attention.attn.A_log = attention.A_log
-                attention.attn.dt_bias = attention.dt_bias
+        current_platform.process_model_after_loading(self)
 
     def get_decoder_attention_types(self):
         return self.model.decoder_attention_types

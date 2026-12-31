@@ -343,7 +343,9 @@ def _get_chunked_embedding_full(
 
     if embedding_per_req is None:
         _move_items_to_device(embedding_items_per_req, device, data_embedding_func)
-        embedding = data_embedding_func(embedding_items_per_req)
+        # Route through the embed policy so platforms that stage encoder outputs
+        # on host keep full-path and per-image batches on the same device.
+        embedding = _encode_vision_items(data_embedding_func, embedding_items_per_req)
         if isinstance(embedding, list):
             # This path caches the combined per-request embedding, so the
             # per-item form is flattened here.

@@ -58,7 +58,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_musa,
     _is_sail,
-    _is_tpu,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -801,7 +800,8 @@ class DeepseekMLAForwardMixin:
                 )
                 q_nope_out = q_nope_out[:, :expected_m, :]
             elif self.w_kc.dtype == torch.float8_e4m3fn and not _is_sail:
-                if _is_cpu or _is_tpu:
+                if not _is_cuda:
+                    # bmm_fp8 is CUDA-only; other backends dequantize to BF16.
                     q_nope_out = torch.bmm(
                         q_nope.to(torch.bfloat16).transpose(0, 1),
                         self.w_kc.to(torch.bfloat16) * self.w_scale,
@@ -1257,7 +1257,8 @@ class DeepseekMLAForwardMixin:
                 attn_bmm_output[:, :expected_m, :].transpose(0, 1).flatten(1, 2)
             )
         elif self.w_vc.dtype == torch.float8_e4m3fn and not _is_sail:
-            if _is_cpu or _is_tpu:
+            if not _is_cuda:
+                # bmm_fp8 is CUDA-only; other backends dequantize to BF16.
                 attn_bmm_output = torch.bmm(
                     attn_output.to(torch.bfloat16).transpose(0, 1),
                     self.w_vc.to(torch.bfloat16) * self.w_scale,
@@ -1288,9 +1289,12 @@ class DeepseekMLAForwardMixin:
             )
             attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
         else:
-            if _is_tpu:
+            if (
+                torch.compiler.is_compiling()
+                or current_platform.supports_torch_compile()
+            ):
                 # Dynamo cannot trace a bmm whose out= tensor is non-contiguous,
-                # so TPU whole-graph compile uses the transpose-and-flatten form.
+                # so compiled / whole-graph compile platforms use transpose+flatten.
                 attn_bmm_output = (
                     torch.bmm(attn_output.transpose(0, 1), self.w_vc)
                     .transpose(0, 1)

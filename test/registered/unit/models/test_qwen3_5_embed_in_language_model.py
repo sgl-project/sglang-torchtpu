@@ -24,12 +24,14 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5MoeForConditionalGeneration,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.interface import SRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.decoder_compile_policy import (
     Qwen3VLDecoderTpuCompilePolicy,
 )
+from sglang_tpu.platform import TpuOOTPlatform
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -202,8 +204,8 @@ class TestEmbedsInLanguageModel(CustomTestCase):
 
 
 class TestWrapperOptIn(CustomTestCase):
-    def test_qwen3_5_wrappers_opt_in_only_on_tpu(self):
-        """The opt-in is platform-gated, not hardcoded on.
+    def test_wrappers_default_off_and_tpu_post_load_model_opts_in(self):
+        """Class defaults stay off; TPU enables them in post_load_model().
 
         The win needs the compiled boundary to sit *between* the embed routine and
         the language model, which is the TPU arrangement: only the annotated
@@ -213,21 +215,23 @@ class TestWrapperOptIn(CustomTestCase):
         routine's copy into the pre-allocated ``forward_batch.input_embeds``
         buffer that the capture depends on.
         """
-        expected = current_platform.is_tpu()
-        self.assertEqual(
-            Qwen3_5ForConditionalGeneration.decode_embeds_in_language_model, expected
+        wrapper_classes = (
+            Qwen3VLForConditionalGeneration,
+            Qwen3_5ForConditionalGeneration,
+            Qwen3_5MoeForConditionalGeneration,
         )
-        self.assertEqual(
-            Qwen3_5MoeForConditionalGeneration.decode_embeds_in_language_model, expected
-        )
+        for cls in wrapper_classes:
+            with self.subTest(cls=cls.__name__):
+                self.assertFalse(cls.decode_embeds_in_language_model)
 
-    def test_base_wrapper_opts_in_only_on_tpu(self):
-        # Off wherever the language model is not a compiled boundary and the
-        # routine's input_embeds buffer copy still matters.
-        self.assertEqual(
-            Qwen3VLForConditionalGeneration.decode_embeds_in_language_model,
-            current_platform.is_tpu(),
-        )
+                non_tpu_model = object.__new__(cls)
+                SRTPlatform().post_load_model(non_tpu_model)
+                self.assertFalse(non_tpu_model.decode_embeds_in_language_model)
+
+                for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+                    tpu_model = object.__new__(cls)
+                    platform_cls().post_load_model(tpu_model)
+                    self.assertTrue(tpu_model.decode_embeds_in_language_model)
 
 
 class TestWarmupMatchesServingCall(CustomTestCase):

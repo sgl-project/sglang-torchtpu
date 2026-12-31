@@ -2491,7 +2491,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
-    decode_embeds_in_language_model = current_platform.is_tpu()
 
     supported_lora_modules = Qwen3_5ForCausalLM.supported_lora_modules
 
@@ -2719,7 +2718,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
-    decode_embeds_in_language_model = current_platform.is_tpu()
 
     supported_lora_modules = Qwen3_5ForCausalLM.supported_lora_modules
 

@@ -22,6 +22,7 @@ from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResu
 from sglang.srt.disaggregation.encoder.server import MMEncoder
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from sglang.srt.server_args import ServerArgs
+from sglang_tpu.mm_embed_policy import stage_mm_embeddings_on_host
 from sglang_tpu.worker_env import initialize_torch_tpu_worker
 
 
@@ -81,8 +82,15 @@ def encode_indices_within_patch_budget(
     get_feature_fn: Callable[[list[MultimodalDataItem]], torch.Tensor],
 ) -> torch.Tensor:
     if modality == Modality.AUDIO:
-        return original(
-            encoder, mm_feature, preprocess_result, indices, modality, get_feature_fn
+        return stage_mm_embeddings_on_host(
+            original(
+                encoder,
+                mm_feature,
+                preprocess_result,
+                indices,
+                modality,
+                get_feature_fn,
+            )
         )
     from sglang_tpu.graph_runner.vit_tpu_compile_runner import (
         precompiled_max_patch_count,
@@ -100,15 +108,22 @@ def encode_indices_within_patch_budget(
     # no_grad, not inference_mode: the compiled boundary is traced and warmed
     # under no_grad, and inference tensors would miss its guards.
     with torch.no_grad():
-        outputs = [
-            get_feature_fn(
-                encoder._build_model_mm_items(
-                    mm_feature, preprocess_result, group, modality
+        # Stage each group on host before reshaping/concatenating so multi-group
+        # batches do not run dynamic-shape TPU cat or hold every group in HBM.
+        staged = [
+            stage_mm_embeddings_on_host(
+                get_feature_fn(
+                    encoder._build_model_mm_items(
+                        mm_feature, preprocess_result, group, modality
+                    )
                 )
             )
             for group in groups
         ]
-    return torch.cat([output.reshape(-1, output.shape[-1]) for output in outputs])
+    reshaped = [output.reshape(-1, output.shape[-1]) for output in staged]
+    if len(reshaped) == 1:
+        return reshaped[0]
+    return torch.cat(reshaped)
 
 
 def reject_encoder_dp(server_args: ServerArgs):

@@ -101,7 +101,6 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_npu,
-    is_tpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -109,7 +108,6 @@ _is_cpu = is_cpu()
 _is_npu = is_npu()
 _is_hip = is_hip()
 _is_cuda = is_cuda()
-_is_tpu = is_tpu()
 _is_tinygemm_supported = (
     _is_cuda
     and is_flashinfer_available()
@@ -692,8 +690,6 @@ class GptOssModel(nn.Module):
 
         if _is_npu:
             config.hidden_act = "npu_swiglu_oai"
-        elif _is_tpu:
-            config.hidden_act = "swigluoai"
 
         if self.pp_group.is_first_rank:
             self.embed_tokens = VocabParallelEmbedding(

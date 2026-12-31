@@ -12,7 +12,7 @@ the host, one image at a time, at a fixed patch bucket:
 * pixels, reordered so every 2x2 merge window is 4 consecutive rows;
 * 16 taps and weights of each patch's position embedding, matching the
   tower's ``F.interpolate`` mode: bilinear (the checkpoint's) uses 4 of them,
-  bicubic (``kimi_k25._bicubic_interp_axis``) all 16;
+  bicubic (``sglang_tpu.hooks.kimi_k25_vision._bicubic_interp_axis``) all 16;
 * the RoPE cos / sin of each patch's (row, column);
 * segment ids, padding in a trailing segment of its own.
 
@@ -113,7 +113,7 @@ def _bilinear_interp_axis(in_size: int, out_size: int) -> tuple[np.ndarray, np.n
     Each output row blends the two source rows around its half-pixel source
     coordinate, which aten clamps at 0 for linear modes; at the far edge both
     taps are the last row. Two zero-weight slots give
-    ``kimi_k25._bicubic_interp_axis``'s ``[out_size, 4]`` layout, so both modes
+    ``kimi_k25_vision._bicubic_interp_axis``'s ``[out_size, 4]`` layout, so both modes
     stage the same 16 (h, w) taps.
     """
     scale = in_size / out_size
@@ -134,7 +134,7 @@ def _axis_taps_for(
     if mode == "bilinear":
         return _bilinear_interp_axis
     if mode == "bicubic":
-        from sglang.srt.models.kimi_k25 import _bicubic_interp_axis
+        from sglang_tpu.hooks.kimi_k25_vision import _bicubic_interp_axis
 
         return _bicubic_interp_axis
     return None

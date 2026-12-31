@@ -52,13 +52,12 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
 )
-from sglang.srt.utils import is_cuda, is_npu, is_tpu
+from sglang.srt.utils import is_cuda, is_npu
 
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
-_is_tpu = is_tpu()
 
 
 class RealRoPE(NamedTuple):
@@ -272,79 +271,6 @@ def get_rope_shape(org, interpolation_mode, shape):
     )
 
 
-def _bicubic_interp_axis(in_size: int, out_size: int) -> tuple[np.ndarray, np.ndarray]:
-    """PyTorch-compatible 1D bicubic taps + coefficients (align_corners=False).
-
-    Reproduces the per-axis sampling of
-    ``F.interpolate(..., mode="bicubic", align_corners=False)``: the half-pixel
-    source-coordinate mapping, the 4-tap cubic-convolution kernel (A=-0.75), and
-    the clamped boundary access. Runs on the host in numpy — no torch op sees the
-    data-dependent ``out_size``.
-
-    Returns ``(taps, coeffs)``, each ``[out_size, 4]``: the 4 clamped source
-    indices per output position and their cubic weights.
-    """
-    A = -0.75
-    scale = in_size / out_size
-    # Half-pixel mapping; NOT clamped to >= 0 for cubic (matches aten's `cubic`
-    # branch of area_pixel_compute_source_index).
-    src = (np.arange(out_size, dtype=np.float64) + 0.5) * scale - 0.5
-    floor = np.floor(src).astype(np.int64)
-    t = src - floor  # fractional offset in [0, 1)
-
-    def cc1(x):  # cubic_convolution1: |x| <= 1
-        return ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
-
-    def cc2(x):  # cubic_convolution2: 1 < |x| < 2
-        return ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A
-
-    # Coefficients for taps at offsets [-1, 0, 1, 2] relative to `floor`.
-    coeffs = np.stack([cc2(t + 1.0), cc1(t), cc1(1.0 - t), cc2(2.0 - t)], axis=1)
-
-    offsets = np.array([-1, 0, 1, 2], dtype=np.int64)
-    taps = np.clip(floor[:, None] + offsets[None, :], 0, in_size - 1)
-    return taps, coeffs
-
-
-def _bicubic_pos_embed_interpolate(
-    weight: torch.Tensor, out_h: int, out_w: int
-) -> torch.Tensor:
-    """Bicubic-interpolate a ``[H, W, D]`` pos-embed grid to ``[out_h*out_w, D]``.
-
-    Numerically matches
-    ``get_rope_shape(weight, "bicubic", (out_h, out_w))`` (i.e.
-    ``F.interpolate(mode="bicubic", align_corners=False)``), but computes the
-    data-dependent taps/weights on the host and leaves only a static gather +
-    weighted sum on device — the same structure Qwen3-VL uses for its (bilinear)
-    pos-embed interpolation, so it carries no dynamic-shape `F.interpolate` op.
-    """
-    src_h, src_w, dim = weight.shape
-
-    taps_h, coeffs_h = _bicubic_interp_axis(src_h, out_h)  # [out_h, 4]
-    taps_w, coeffs_w = _bicubic_interp_axis(src_w, out_w)  # [out_w, 4]
-
-    # 16 separable (kh, kw) tap combos over the flattened out_h*out_w output grid.
-    # Flattened source index = tap_h * src_w + tap_w; weight = coeff_h * coeff_w.
-    th = taps_h[:, None, :, None]  # [out_h, 1, 4, 1]
-    tw = taps_w[None, :, None, :]  # [1, out_w, 1, 4]
-    flat_idx = (th * src_w + tw).reshape(out_h * out_w, 16)
-
-    ch = coeffs_h[:, None, :, None]
-    cw = coeffs_w[None, :, None, :]
-    flat_wt = (ch * cw).reshape(out_h * out_w, 16)
-
-    device = weight.device
-    idx = torch.from_numpy(np.ascontiguousarray(flat_idx)).to(device=device)
-    wt = torch.from_numpy(np.ascontiguousarray(flat_wt)).to(
-        device=device, dtype=torch.float32
-    )
-
-    flat_weight = weight.reshape(src_h * src_w, dim)
-    gathered = flat_weight[idx.reshape(-1)].reshape(out_h * out_w, 16, dim)
-    out = (gathered.to(torch.float32) * wt.unsqueeze(-1)).sum(dim=1)
-    return out.to(weight.dtype)
-
-
 def get_1d_sincos_pos_embed(embed_dim, t_size, cls_token=False):
     """
     t_size: int of the temporal size
@@ -393,17 +319,6 @@ class Learnable2DInterpPosEmbDivided_fixed(nn.Module):
             assert t <= self.num_frames, f"t:{t} > self.num_frames:{self.num_frames}"
             if (h, w) == self.weight.shape[:-1]:
                 pos_emb_2d = self.weight.flatten(end_dim=1)
-            elif _is_tpu:
-                # Bicubic via host taps + device gather: no dynamic-shape op.
-                # Only bicubic is reproduced, and this assert is what keeps TPU
-                # out of get_rope_shape's @torch.compile(dynamic=True), which the
-                # TPU backend cannot lower -- relaxing it means adding _is_tpu to
-                # that decorator's disable=.
-                assert self.interpolation_mode == "bicubic", (
-                    "TPU pos-embed interpolation only implements bicubic; got "
-                    f"{self.interpolation_mode!r}."
-                )
-                pos_emb_2d = _bicubic_pos_embed_interpolate(self.weight, h, w)
             else:
                 pos_emb_2d = get_rope_shape(
                     self.weight,
@@ -808,18 +723,12 @@ def _fused_moe_text_config(hf_config):
 class KimiK25ForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
 
-    # On TPU, decode / verify hands the compiled language model raw input_ids so the
-    # token embedding runs inside the graph instead of as eager programs in
-    # front of every step. Prefill keeps general_mm_embed_routine, which is
-    # where image embeddings are spliced. The TPU decoder compile policy reads
-    # this to warm the input_ids decode / verify variants.
-    decode_embeds_in_language_model: bool = _is_tpu
-    # Text-only prefill takes the same direct path; the routine's eager embeds
-    # are sized by real tokens and disagree with the DP-padded bucket.
-    text_prefill_in_language_model: bool = _is_tpu
-    # Image steps take one input_embeds program on every rank, the logits
-    # processor is compiled, and the vision tower runs collective-free.
-    serves_dp_attention: bool = _is_tpu
+    # Opt-in compile-policy flags: off by default and enabled in
+    # ``post_load_model()`` by platforms where the language model is the
+    # compiled boundary (e.g. TPU).
+    decode_embeds_in_language_model: bool = False
+    text_prefill_in_language_model: bool = False
+    serves_dp_attention: bool = False
 
     # Support nvidia/Kimi-K2.5-NVFP4 naming: language_model.layers.*.
     # Ref: HF config.json for nvidia/Kimi-K2.5-NVFP4
@@ -857,9 +766,13 @@ class KimiK25ForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
-        # Under DP attention only the image-owning group runs the encoder, and a
-        # TPU program with a collective needs every chip: build it collective-free.
-        self.replicate_vision_tower = _is_tpu and is_dp_attention_enabled()
+        # Under DP attention only the image-owning group runs the encoder, so
+        # rank-uniform graph platforms must build the vision tower
+        # collective-free.
+        self.replicate_vision_tower = (
+            current_platform.capabilities.rank_uniform_graphs
+            and is_dp_attention_enabled()
+        )
         # Create vision tower
         self.vision_tower = MoonViT3dPretrainedModel(
             config.vision_config,

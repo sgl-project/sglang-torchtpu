@@ -67,6 +67,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.gpt_oss import set_gpt_oss_tpu_hidden_act
 from sglang_tpu.hooks.hicache_runtime_attach import guard_runtime_attach
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
@@ -90,6 +91,7 @@ from sglang_tpu.hooks.kimi_k3_vision import (
     encode_with_k3_vision_runner,
     pass_through_projected_features,
 )
+from sglang_tpu.hooks.kimi_k25_vision import tpu_get_rope_shape
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.mhc import (
     hc_ffn_post_pre,
@@ -98,6 +100,7 @@ from sglang_tpu.hooks.mhc import (
     register_mhc_ops,
     wire_hc_ffn_post_pre,
 )
+from sglang_tpu.hooks.mla_weight_layout import tpu_mla_absorbed_weight_layout
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
@@ -581,6 +584,22 @@ HOOKS: list[tuple] = [
         "sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.q_b_proj_forward",
         skip_q_b,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_common.deepseek_weight_loader."
+        "mla_absorbed_weight_layout",
+        tpu_mla_absorbed_weight_layout,
+        HookType.REPLACE,
+    ),
+    (
+        "sglang.srt.models.gpt_oss.GptOssModel.__init__",
+        set_gpt_oss_tpu_hidden_act,
+        HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.models.kimi_k25.get_rope_shape",
+        tpu_get_rope_shape,
+        HookType.REPLACE,
     ),
 ]
 
