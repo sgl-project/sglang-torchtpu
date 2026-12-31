@@ -10,6 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -28,6 +29,7 @@ from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
     DraftKvRingFloors,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
+from sglang_tpu.experimental.speculative.spec_types import TpuSpecVerifyInput
 
 _WINDOW, _WIDTH, _PAGE = 1024, 8, 128
 
@@ -308,31 +310,59 @@ class TestDraftKvRingWorker(CustomTestCase):
         the floor; requests without a prefix hit keep theirs."""
         self.generation[[1, 3]] = 1
         self._extend([1, 3], [0, 3000], [40, 20])
-        verify_input = SimpleNamespace(
-            seq_lens_cpu=torch.tensor([40, 3020]),
-            req_pool_indices_cpu=torch.tensor([1, 3]),
+        committed = torch.tensor([40, 3020])
+        verify_input = TpuSpecVerifyInput(
+            verify_plan=torch.zeros((4, 2 * _WIDTH + 1), dtype=torch.int64),
             verify_cache_candidates_cpu=torch.zeros((2, 2 * _WIDTH)),
-            committed_lens=torch.tensor([40, 3020]),
+            req_pool_indices=torch.tensor([1, 3, 0, 0]),
+            req_pool_indices_cpu=torch.tensor([1, 3, 0, 0]),
+            seq_lens_cpu=committed,
+            host_len_slack=_WIDTH,
+            future_indices=None,
         )
         seq_lens = torch.tensor([41, 3021, 0, 0])
         self.assertEqual(
             self.worker._draft_seq_lens(seq_lens, verify_input).tolist(),
             [41, 21, 0, 0],
         )
-        with patch.object(
-            block_spec_worker, "select_verify_rows", lambda cand, *args: cand
-        ):
-            cand = self.worker._draft_kv_rows(
+
+        def select_verify_rows(verify_plan, seq_lens, num_rows=None):
+            return verify_plan
+
+        with patch.object(block_spec_worker, "select_verify_rows", select_verify_rows):
+            plan = self.worker._draft_kv_rows(
                 SimpleNamespace(cache_locs=torch.zeros((4, 2 * _WIDTH))),
                 verify_input,
                 seq_lens,
             )
+        # verify_plan's layout: the ring's slots, then the committed base.
         table = self.ring.req_to_token(num_req_rows=6, width=4096).to(torch.int64)
-        self.assertEqual(cand[0].tolist(), table[1, 40 : 40 + 2 * _WIDTH].tolist())
-        self.assertEqual(cand[1].tolist(), table[3, 20 : 20 + 2 * _WIDTH].tolist())
-        self.assertEqual(cand[2:].abs().sum().item(), 0)
+        self.assertEqual(plan.shape, (4, 2 * _WIDTH + 1))
+        self.assertEqual(plan[0, :-1].tolist(), table[1, 40 : 40 + 2 * _WIDTH].tolist())
+        self.assertEqual(plan[1, :-1].tolist(), table[3, 20 : 20 + 2 * _WIDTH].tolist())
+        self.assertEqual(plan[:2, -1].tolist(), committed.tolist())
+        self.assertEqual(plan[2:].abs().sum().item(), 0)
+        # Through the real selection, each verify row lands on its position's
+        # ring slot: one past the committed base, floored for row 3.
+        rows = self.worker._draft_kv_rows(
+            SimpleNamespace(cache_locs=torch.zeros((4, 2 * _WIDTH))),
+            verify_input,
+            seq_lens,
+        )
+        self.assertEqual(
+            rows.cache_locs[:2].tolist(),
+            [table[1, 41 : 41 + _WIDTH].tolist(), table[3, 21 : 21 + _WIDTH].tolist()],
+        )
+        self.assertEqual(
+            rows.cache_locs[1].tolist(),
+            self.ring.slots(
+                torch.tensor(3), torch.arange(3021, 3021 + _WIDTH), torch.tensor(3000)
+            ).tolist(),
+        )
         # No prefix hit in the batch: the lengths pass through untouched.
-        verify_input.req_pool_indices_cpu = torch.tensor([1, 1])
+        verify_input = msgspec.structs.replace(
+            verify_input, req_pool_indices_cpu=torch.tensor([1, 1, 0, 0])
+        )
         self.assertIs(self.worker._draft_seq_lens(seq_lens, verify_input), seq_lens)
 
     def test_warmup_leaves_ring_table_intact(self):
