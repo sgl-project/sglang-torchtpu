@@ -28,6 +28,8 @@ from sglang.srt.sampling.sampling_params import (
     TOP_K_ALL,
     SamplingParams,
     get_max_seq_length,
+    parallel_sample_params,
+    parallel_sample_seed,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -738,6 +740,33 @@ class TestSamplingParamsMsgspecStruct(CustomTestCase):
         self.assertEqual(rebuilt.stop_regex_max_len, 3)
         self.assertEqual(rebuilt.stop_token_ids, {1, 2})
         self.assertEqual(rebuilt.temperature, 0.5)
+
+
+class TestParallelSampleSeeds(CustomTestCase):
+    def test_seeded_samples_get_distinct_repeatable_seeds(self):
+        params = SamplingParams(sampling_seed=42, n=4)
+        samples = [parallel_sample_params(params, i) for i in range(4)]
+        self.assertIs(samples[0], params)
+        seeds = [sample.sampling_seed for sample in samples]
+        self.assertEqual(seeds[0], 42)
+        self.assertEqual(len(set(seeds)), 4)
+        again = [parallel_sample_params(params, i).sampling_seed for i in range(4)]
+        self.assertEqual(again, seeds)
+        # The request's own params are left alone; other fields carry over.
+        self.assertEqual(params.sampling_seed, 42)
+        self.assertEqual(samples[3].n, 4)
+
+    def test_derived_seeds_stay_in_the_accepted_range(self):
+        for seed in (0, -1, 2**63 - 1, -(2**63), 123456789):
+            for index in (1, 2, 7, 1000):
+                derived = parallel_sample_seed(seed, index)
+                self.assertTrue(-(2**63) <= derived <= 2**63 - 1, (seed, index))
+                SamplingParams(sampling_seed=derived).verify(vocab_size=32)
+        self.assertNotEqual(parallel_sample_seed(5, 1), parallel_sample_seed(6, 1))
+
+    def test_unseeded_samples_keep_their_params(self):
+        params = SamplingParams()
+        self.assertIs(parallel_sample_params(params, 3), params)
 
 
 class TestRegexMaxLength(CustomTestCase):
