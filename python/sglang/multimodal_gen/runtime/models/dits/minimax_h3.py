@@ -2495,6 +2495,19 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             and all(type(block) is MiniMaxH3DiTBlock for block in self.blocks)
         )
 
+    def _batch_block_adaln_params(
+        self, adaln_input: torch.Tensor
+    ) -> tuple[tuple[torch.Tensor, ...], ...]:
+        """Every block's AdaLN parameters from one batched collective."""
+        local_adaln = torch.stack(
+            [block.adaln_proj.project_local(adaln_input) for block in self.blocks]
+        )
+        gathered_adaln = tensor_model_parallel_all_gather(local_adaln)
+        return tuple(
+            block.adaln_proj.split_output(output)
+            for block, output in zip(self.blocks, gathered_adaln)
+        )
+
     def _validate_tp_config(
         self, *, arch: MiniMaxH3DiTArchConfig, tp_size: int
     ) -> None:
@@ -3458,17 +3471,7 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     num_timesteps=adaln_input.shape[0],
                 )
             elif self._can_batch_block_adaln():
-                local_adaln = torch.stack(
-                    [
-                        block.adaln_proj.project_local(adaln_input)
-                        for block in self.blocks
-                    ]
-                )
-                gathered_adaln = tensor_model_parallel_all_gather(local_adaln)
-                block_adaln_params = tuple(
-                    block.adaln_proj.split_output(output)
-                    for block, output in zip(self.blocks, gathered_adaln)
-                )
+                block_adaln_params = self._batch_block_adaln_params(adaln_input)
             # With sequence parallelism, shard rows across the group for the
             # block stack. Attention trades sequence for heads internally
             # (Ulysses) and/or ring-rotates KV across ring ranks; everything
