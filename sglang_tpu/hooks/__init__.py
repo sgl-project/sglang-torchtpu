@@ -130,6 +130,7 @@ from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.raiden_trace_request_ids import (
     hook_specs as raiden_trace_request_ids_hooks,
 )
+from sglang_tpu.hooks.rms_norm_small_m import rms_norm_forward_native
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -580,6 +581,11 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.q_b_proj_forward",
         skip_q_b,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.layernorm.RMSNorm.forward_native",
+        rms_norm_forward_native,
         HookType.AROUND,
     ),
 ]

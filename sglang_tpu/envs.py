@@ -992,6 +992,23 @@ class TpuEnvs:
     # every live row count (the host-padding warmup is off under attention DP). Opt-in.
     SGLANG_TPU_DP_ATTN_SAMPLING_WARMUP = EnvBool(False)
 
+    # FP8 linear: inputs of at least this many rows are quantized by one Pallas pass
+    # (kernels/fp8_quantize_rows.py) instead of XLA's amax + divide passes; 0 = off.
+    # An input XLA lays out transposed (a bmm output) costs a relayout copy.
+    SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS = EnvInt(0)
+    # Absorbed MLA with an unsharded FP8 o_proj: batches of at least this many tokens
+    # run the w_vc bmm and o_proj's input quantize as one Pallas op (one scale per
+    # token and 8-head group), then o_proj as a Pallas FP8 GEMM; 0 = off.
+    SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS = EnvInt(0)
+    # Most rows that take that kernel; wider batches keep the XLA path.
+    SGLANG_TPU_FP8_LINEAR_SMALL_M_MAX_TOKENS = EnvInt(16)
+    # RMSNorm.forward_native calls of at most this many bf16 rows run as one Pallas
+    # op (kernels/rms_norm_small_m.py) instead of XLA's 2-4 tiny ops; 0 = off.
+    SGLANG_TPU_RMSNORM_SMALL_M_MAX_ROWS = EnvInt(0)
+    # RMSNorm.forward_native with a residual, at least this many rows (0 = off):
+    # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
+    SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False

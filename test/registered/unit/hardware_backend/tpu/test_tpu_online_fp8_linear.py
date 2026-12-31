@@ -115,8 +115,12 @@ class TestTpuOnlineFp8Linear(CustomTestCase):
 
         prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
 
+        self.assertEqual(layer._tpu_fp8_unpadded_n, weight.shape[0])
+        self.assertEqual(tuple(layer.weight.shape), (128, 128))
         dequant = layer.weight.t().float() * layer.weight_scale
-        relative_error = (dequant - weight).abs().max() / weight.abs().max()
+        self.assertTrue(torch.equal(dequant[weight.shape[0] :], torch.zeros(64, 128)))
+        unpadded = dequant[: weight.shape[0]]
+        relative_error = (unpadded - weight).abs().max() / weight.abs().max()
         self.assertLess(relative_error.item(), 0.07)
 
 

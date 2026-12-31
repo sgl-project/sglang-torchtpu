@@ -152,8 +152,9 @@ class TestTpuFp8Linear(CustomTestCase):
         self.assertFalse(_small_m_supports(17, 4096, 512))
         self.assertFalse(_small_m_supports(1, 4096, 100))
         self.assertFalse(_small_m_supports(1, 4000, 512))
-        # No N tile whose double-buffered FP8 block fits the VMEM budget.
-        self.assertFalse(_small_m_supports(1, 131072, 128))
+        # K-grid supports wide K when N fits the K-grid budget; huge K x N fits neither.
+        self.assertTrue(_small_m_supports(1, 131072, 128))
+        self.assertFalse(_small_m_supports(1, 131072, 131072))
 
     def test_fp8_linear_rejects_unaligned_weight(self):
         x = torch.randn(1, 15, dtype=torch.bfloat16)
