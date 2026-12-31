@@ -36,24 +36,27 @@ from sglang_tpu.megakernels.k3_megakernel.config import (
     MoeLayout,
     Relax,
     Topology,
+    select_dsa_bs,
 )
 from sglang_tpu.megakernels.k3_megakernel.kernel import collectives
 from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     AllGather,
     AllGatherSpec,
     AllReduce,
+    AllReduceSpec,
+    AllToAll,
+    AllToAllSpec,
     RowScatterAllReduce,
     RowScatterSpec,
     entry_barrier,
 )
-from sglang_tpu.megakernels.k3_megakernel.kernel.stages.arena import (
-    Arena,
-    storage_bytes,
-)
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.arena import Arena, storage_bytes
 from sglang_tpu.megakernels.k3_megakernel.kernel.stages.attn_res import (
     MixOpts,
     aggregate_packed,
     aggregate_rows,
+    aggregate_rows_hbm,
+    aggregate_rows_ref,
     bank_write,
     bf16,
     rmsnorm,
@@ -99,6 +102,7 @@ _KDA, _MLA = 0, 1
 
 # Per-rank kernel inputs, in order: (name, memory space).
 SMEM_INPUTS = ("tables", "meta", "pages")
+DCP_SMEM_INPUTS = ("dcp_phys", "dcp_log")
 VMEM_INPUTS = ("x0", "final_w")
 HEAD_INPUTS = ("embed", "lm_head")  # HBM, StackKernel(fused_head=True) only
 # Kernel-entry meta: [kv_len, read_row, write_base, n_rows, write_stride, reset, fed token (fused_head)].
@@ -233,13 +237,15 @@ def scale_inputs(spec) -> tuple[str, ...]:
 
 
 def input_names(
-    spec, stacked: bool = False, fused_head: bool = False
+    spec, stacked: bool = False, fused_head: bool = False, dcp_lanes: int = 1
 ) -> tuple[str, ...]:
     """``fused_head`` (see ``StackKernel``): ``embed`` / ``lm_head`` instead of ``x0``."""
     vmem = tuple(n for n in VMEM_INPUTS if not (fused_head and n == "x0"))
     head = HEAD_INPUTS if fused_head else ()
+    dcp = DCP_SMEM_INPUTS if dcp_lanes > 1 else ()
     return (
         SMEM_INPUTS
+        + dcp
         + vmem
         + HBM_INPUTS
         + dsa_inputs(spec)
@@ -385,8 +391,8 @@ class _KdaStateIO:
         for cp in self._copies(None, write)[0][1]:
             cp.wait()
 
-    def start_read(self, k):
-        self._start(k, False)
+    def start_read(self, k, row=None):
+        self._start(k, False, row)
 
     def wait_read(self):
         self._wait(False)
@@ -486,6 +492,7 @@ class StackKernel:
         fused_head: bool = True,
         head_vocab: int = 163840,
         verify_rows: int = 1,
+        batch_size: int = 1,
         capture_layers: tuple = (),
         verify_mode: str = "loop",
         prefill_blocks: int = 0,
@@ -498,6 +505,7 @@ class StackKernel:
         dsa_sel_bits: int = 4,
         dsa_compact: bool = True,
         mla_score_f32: bool | None = None,
+        dcp_lanes: int = 1,
     ):
         """SMEM ``meta`` = [kv_len, KDA state row]; ``pages`` is the request's page table
         padded to a multiple of 16 entries.
@@ -579,6 +587,45 @@ class StackKernel:
         # ``attn_chunk_mib`` > 0: per-slot budget of the attention projection streams (bigger K-chunks,
         # fewer DMAs and dots; reorders the f32 accumulation). It also unpins the w1-split chunks,
         # which otherwise follow the unsplit stream's chunking.
+        _med_rows = verify_rows > 1 and verify_mode == "rows" and batch_size * verify_rows >= 48
+        _large_rows = verify_rows > 1 and verify_mode == "rows" and batch_size * verify_rows >= 64
+        if _med_rows:
+            attn_ring_mib = min(attn_ring_mib, 2.0)
+            moe_down_dequant = True
+        if spec.relax.expert_ep >= 16:
+            # EP16/TP2 doubles per-slot expert VMEM (~8.47 MiB/slot).
+            # Keep double-buffered moe_ring=2 for bs=1,2,4 (R<=32) and also bs=6 (R=48)
+            # when gu_qblock>=256 halves gu_scale VMEM; fall back to moe_ring=1 for R>=64.
+            _r = batch_size * verify_rows if (verify_rows > 1 and verify_mode == "rows") else 0
+            if _r >= 64 or (_r >= 48 and not (spec.relax.gu_qblock and spec.relax.gu_qblock >= 256)):
+                moe_ring = 1
+                moe_pair_down = False
+            else:
+                moe_ring = min(moe_ring or 2, 2)
+                if _r >= 32:
+                    dsa_slots = min(dsa_slots, 2)
+                    mla_kv_block_pages = min(mla_kv_block_pages, 2)
+                    moe_fill_vmem = False
+                    moe_single_rows = False
+                if _r >= 48:
+                    attn_ring_mib = min(attn_ring_mib, 1.0)
+                    attn_chunk_mib = min(attn_chunk_mib, 0.5)
+                    stream_budget = min(stream_budget, 512 << 10)
+                    oproj_early = False
+        if _large_rows:
+            attn_ring_mib = min(attn_ring_mib, 1.5)
+            attn_chunk_mib = min(attn_chunk_mib, 0.5)
+            stream_budget = min(stream_budget, 512 << 10)
+            dsa_slots = min(dsa_slots, 2)
+            mla_kv_block_pages = min(mla_kv_block_pages, 2)
+            oproj_early = False
+            moe_fill_vmem = False
+            if spec.relax.expert_ep >= 16:
+                attn_ring_mib = min(attn_ring_mib, 0.5)
+                attn_chunk_mib = min(attn_chunk_mib, 0.25)
+                stream_budget = min(stream_budget, 192 << 10)
+            if moe_ring is None:
+                moe_ring = 2
         stream_budgets = dict(stream_budgets or {})
         if attn_chunk_mib:
             for key in ("kda_proj", "mla_w1", "mla_g", "mla_qb"):
@@ -609,7 +656,24 @@ class StackKernel:
         # _dspark_capture_stream): the attention-residual mixture layer l + 1's attention side computes before
         # its input norm (for the last layer: the output-side mixture before the final norm), not l's output.
         self.capture_mixture = capture_mixture
-        self.R = verify_rows if self.rows_mode else 1
+        self.batch_size = batch_size
+        self.W = verify_rows if self.rows_mode else 1
+        self.R = batch_size * verify_rows if self.rows_mode else 1
+        self._bank_hbm = self.rows_mode and self.R >= 40
+        self._bank_tile_r = (
+            (16 if self.R % 16 == 0 else 8)
+            if self.R >= 40
+            else (32 if self.R % 32 == 0 else (16 if self.R % 16 == 0 else 8))
+        )
+        assert dcp_lanes in (1, spec.topo.lanes, spec.topo.world), (
+            f"dcp_lanes must be 1, topo.lanes ({spec.topo.lanes}), or topo.world ({spec.topo.world}), got {dcp_lanes}"
+        )
+        self.dcp_lanes = dcp_lanes
+        self.dcp_in_host = min(dcp_lanes, spec.topo.lanes)
+        self.dcp_hosts = dcp_lanes // self.dcp_in_host
+        if dcp_lanes > 1:
+            dsa_contiguous = False
+            mla_kv_window = mla_early_kv = mla_async_write = False
         if self.rows_mode:
             # Not implemented for rows yet: the KV window / early KV / async write.
             mla_kv_window = mla_early_kv = mla_async_write = False
@@ -646,7 +710,9 @@ class StackKernel:
         )
         d, topo = spec.dims, spec.topo
         rx = spec.relax
-        self.layout = MoeLayout(d, topo, replicas=rx.expert_replicas)
+        self.layout = MoeLayout(
+            d, topo, replicas=rx.expert_replicas, expert_ep=rx.expert_ep
+        )
         self.vl = spec.vec_layout()
         wires = {"bf16_transport": False, "host_bf16": False}
         rx_moe = msgspec.structs.replace(rx, **wires) if wire_scope == "attn" else rx
@@ -664,7 +730,7 @@ class StackKernel:
             shared_after=moe_shared_after,
             early_dma=moe_early_dma,
             pair_down=moe_pair_down,
-            ring=moe_ring or _RING,
+            ring=moe_ring or (2 if self.layout.lane_inter >= 1536 else _RING),
             overlap_pair=moe_overlap_pair,
             late_handoff=self.handoff == "experts",
             split_refill=moe_split_refill,
@@ -695,8 +761,9 @@ class StackKernel:
             async_write=mla_async_write and not {"attn", "attn_core"} & set(debug_skip),
             kv_window=mla_kv_window,
             block_pages=mla_kv_block_pages,
-            rows=self.R,
+            rows=self.W,
             dsa=bool(spec.dsa_layers),
+            dcp_lanes=dcp_lanes,
         )
         self.kda.skip_core = self.mla.skip_core = "attn_core" in debug_skip
         # DSA defaults (fastest on the 13L TP8 8k proxy): dsa_contiguous (identity page table: one
@@ -715,17 +782,18 @@ class StackKernel:
         if spec.dsa_layers:
             self.mla.score_f32 = True if mla_score_f32 is None else mla_score_f32
             if dsa_select:
-                from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dsa import (
-                    DsaStage,
-                )
+                from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dsa import DsaStage
 
+                dsa_bs = select_dsa_bs(self.batch_size, dcp_lanes)
                 self.dsa = DsaStage(
-                    rows=self.R,
+                    rows=self.W,
                     capacity=dsa_capacity,
                     contiguous=dsa_contiguous,
-                    slots=dsa_slots,
+                    slots=min(dsa_slots, 3) if dsa_bs > 1 else dsa_slots,
                     sel_bits=dsa_sel_bits,
                     compact=dsa_compact,
+                    dcp_lanes=dcp_lanes,
+                    batch_size=dsa_bs,
                 )
                 self.idx_page_shape = self.dsa.page_shape
                 # contiguous scoring DMAs: the index pool is padded to whole scoring blocks
@@ -736,16 +804,57 @@ class StackKernel:
                 self.mla.dsa_stage = self.dsa
                 lanes = topo.lanes
                 self._idx_cols = 4096 // lanes  # this lane's index heads x 128
-                self._idx_qb_chunk = _IDX_QB_CHUNK
+                self._idx_qb_chunk = 256 if self.R >= 40 else _IDX_QB_CHUNK
+                gather_rows = self.R if dsa_bs > 1 else self.W
                 self.dsa_gather = AllGatherSpec(
                     Topology(1, lanes),
-                    self.R,
+                    gather_rows,
                     transport=jnp.bfloat16,
                     cols=self._idx_cols,
-                    by_cols=self.R > 1,
+                    by_cols=gather_rows > 1,
                 )
         elif mla_score_f32:
             self.mla.score_f32 = True
+        self.dcp_ar_spec = None
+        self.dcp_q_ag_spec = None
+        self.dcp_o_a2a_spec = None
+        self.dcp_q_host_ag_spec = None
+        self.dcp_o_host_a2a_spec = None
+        if dcp_lanes > 1:
+            if self.dsa is not None:
+                max_preds = (1 << dsa_sel_bits) - 1
+                dcp_ar_rows = (
+                    8 * max(1, (self.dsa.batch_size * max_preds + 127) // 128)
+                    if self.dsa.batch_size > 1
+                    else 8
+                )
+                self.dcp_ar_spec = AllReduceSpec(
+                    spec.topo if self.dcp_hosts > 1 else Topology(1, self.dcp_in_host),
+                    rows=dcp_ar_rows,
+                )
+            n_q_pad = -(-(self.mla.heads * self.W) // 8) * 8
+            self.dcp_q_ag_spec = AllGatherSpec(
+                Topology(1, self.dcp_in_host),
+                rows=n_q_pad * 5,
+                transport=jnp.bfloat16,
+                flat=True,
+            )
+            self.dcp_o_a2a_spec = AllToAllSpec(
+                Topology(1, self.dcp_in_host), rows=n_q_pad * 5
+            )
+            if self.dcp_hosts > 1:
+                self.dcp_q_host_ag_spec = AllGatherSpec(
+                    Topology(1, self.dcp_hosts),
+                    rows=n_q_pad * 5,
+                    transport=jnp.bfloat16,
+                    flat=True,
+                    stride=spec.topo.lanes,
+                )
+                self.dcp_o_host_a2a_spec = AllToAllSpec(
+                    Topology(1, self.dcp_hosts),
+                    rows=n_q_pad * 5,
+                    stride=spec.topo.lanes,
+                )
         # Remote copies to other hosts issued first (issue order only, same bits).
         collectives.FAR_FIRST[0] = far_first
         # Verify rows + pair_oproj: one host gather of both o_proj halves.
@@ -790,7 +899,9 @@ class StackKernel:
         self.w1_split = W1Split(topo.lanes, ml.rep) if mla_w1_split else None
         self.w1_gather = (
             AllGatherSpec(
-                Topology(1, topo.lanes), flat_rows(self.R, self.w1_split.width)
+                Topology(1, topo.lanes),
+                flat_rows(self.R, self.w1_split.width),
+                jnp.bfloat16 if rx.bf16_transport else jnp.float32,
             )
             if mla_w1_split
             else None
@@ -941,11 +1052,25 @@ class StackKernel:
     def _expert_ring_shapes(self):
         d, li = self.spec.dims, self.layout.lane_inter
         ring = self.moe.ring
-        return [
-            ((ring, d.latent, 2 * li), jnp.float8_e4m3fn),
-            ((ring, 1, 2 * li), jnp.float32),
+        if self.spec.relax.gu_qblock:
+            gu = [
+                ((ring, d.latent // 2, 2 * li), jnp.uint8),
+                ((ring, self.spec.relax.gu_scale_rows, 2 * li), jnp.float32),
+            ]
+        elif self.spec.relax.gu_fp4:
+            gu = [
+                ((ring, d.latent // 2, 2 * li), jnp.uint8),
+                ((ring, d.latent // 32, 2 * li), jnp.uint8),
+            ]
+        else:
+            gu = [
+                ((ring, d.latent, 2 * li), jnp.float8_e4m3fn),
+                ((ring, 1, 2 * li), jnp.float32),
+            ]
+        dn_scale_dt = jnp.float32 if self.spec.relax.down_qblock else jnp.uint8
+        return gu + [
             ((ring, li // 2, d.latent), jnp.uint8),
-            ((ring, self.moe.down_scale_rows, d.latent), jnp.uint8),
+            ((ring, self.moe.down_scale_rows, d.latent), dn_scale_dt),
         ]
 
     def _mla_arena_shapes(self):
@@ -967,6 +1092,10 @@ class StackKernel:
         slots = dict(explicit)
         if self.attn_ring_bytes:
             self._ring_slots_by_bytes(slots, self.attn_ring_bytes)
+        elif self.layout.lane_inter >= 1536 and self.attn_region != "experts":
+            # EP16/TP2 doubles the expert ring (~17.4 MB); cap Region A so bs=1..6
+            # (incl. batched DSA keys_ref) stay well under the 64 MB VMEM ceiling.
+            self._ring_slots_by_bytes(slots, (8 if self.R >= 48 else 10) << 20)
         elif (
             self.attn_region == "experts"
         ):  # region A may use all of the expert ring's bytes
@@ -1081,7 +1210,7 @@ class StackKernel:
         )
         s["moe"] = ring + [
             pltpu.SemaphoreType.DMA((self.moe.ring, 4)),
-            pltpu.VMEM((R, d.latent), jnp.float32),  # gathered latent
+            pltpu.VMEM((R, d.latent), jnp.float32),  # gathered latent (f32 for dynamic 1-row VMEM load)
             pltpu.VMEM((R, d.latent), jnp.float32),  # routed accumulator
             pltpu.SMEM((R * d.top_k,), jnp.int32),
             pltpu.SMEM(
@@ -1130,15 +1259,16 @@ class StackKernel:
             pltpu.SemaphoreType.DMA((2, self.mla.bp)),
             pltpu.VMEM((self.mla.word_rows, 2, ROW), jnp.bfloat16),
             pltpu.SemaphoreType.DMA((1,)),
-            pltpu.VMEM((h_m * R, 512), jnp.float32),
+            pltpu.VMEM((h_m * self.W * self.dcp_in_host, 512), jnp.float32),
         ]
         s["layer"] = [
             pltpu.VMEM(
                 (2, vl.ROWS, d.hidden), jnp.float32
             ),  # layer_vec slabs by layer parity
             pltpu.VMEM(
-                bank + (d.hidden,), jnp.float32
-            ),  # attention-residual bank ([row,] slot, H)
+                (2, self._bank_tile_r, d.hidden) if self._bank_hbm else bank + (d.hidden,),
+                jnp.bfloat16 if (self._bank_hbm or self.rows_mode) else jnp.float32,
+            ),  # attention-residual bank ([row,] slot, H) or double-buffered HBM staging buffer
             pltpu.VMEM((R, d.hidden), jnp.float32),  # stream head h
             pltpu.VMEM((R, d.hidden), jnp.bfloat16),  # MLP input
             pltpu.VMEM((R, d.hidden), jnp.bfloat16),  # MoE output
@@ -1148,7 +1278,7 @@ class StackKernel:
             pltpu.VMEM(
                 bank + (128,), jnp.float32
             ),  # inv_rms of each bank row (every lane)
-        ]
+        ] + ([pltpu.SemaphoreType.DMA((2,))] if self._bank_hbm else [])
         m = self.moe
         s["w1_gather"] = (
             self.w1_gather.scratch_shapes() if self.w1_split is not None else []
@@ -1162,6 +1292,19 @@ class StackKernel:
             ]
             + self.dsa_gather.scratch_shapes()
             if self.dsa is not None
+            else []
+        )
+        s["dcp"] = (
+            (self.dcp_ar_spec.scratch_shapes() if self.dcp_ar_spec is not None else [])
+            + self.dcp_q_ag_spec.scratch_shapes()
+            + self.dcp_o_a2a_spec.scratch_shapes()
+            + (
+                self.dcp_q_host_ag_spec.scratch_shapes()
+                + self.dcp_o_host_a2a_spec.scratch_shapes()
+                if self.dcp_hosts > 1
+                else []
+            )
+            if self.dcp_lanes > 1
             else []
         )
         s["attn_out"] = (
@@ -1183,10 +1326,10 @@ class StackKernel:
             self._hidden_spec.scratch_shapes()
         )  # dense MLP and (default) attention o_proj
         s["verify"] = (
-            [pltpu.VMEM((R, d.hidden), jnp.bfloat16), pltpu.SemaphoreType.DMA((1,))]
+            [pltpu.SemaphoreType.DMA((1,))]
             if self.verify_rows > 1
             else []
-        )  # row staging for the HBM rows
+        )  # DMA sem for row staging (reuses self._moe_out_v, which is dead during x0/final/capture)
         self._groups = [(k, len(v)) for k, v in s.items()]
         return [x for v in s.values() for x in v]
 
@@ -1198,7 +1341,9 @@ class StackKernel:
         return out
 
     def input_names(self) -> tuple[str, ...]:
-        return input_names(self.spec, self.stacked, self.fused_head)
+        return input_names(
+            self.spec, self.stacked, self.fused_head, dcp_lanes=self.dcp_lanes
+        )
 
     @property
     def n_fixed_outputs(self) -> int:
@@ -1217,7 +1362,11 @@ class StackKernel:
         nf = self.n_fixed_outputs
         outs = refs[n_in : n_in + nf]
         # Pool states are written through the input refs (any aliased outputs are the same buffers).
-        sc = self._split_scratch(refs[n_in + nf + self._n_alias_out :])
+        sc_start = n_in + nf + self._n_alias_out
+        if self._bank_hbm:
+            self._bank_hbm_ref = refs[sc_start]
+            sc_start += 1
+        sc = self._split_scratch(refs[sc_start:])
         nk, nm = len(self.spec.kda_layers), len(self.spec.mla_layers)
         me = jax.lax.axis_index("x")
 
@@ -1247,17 +1396,56 @@ class StackKernel:
                 {"attn_ar", "attn_reduce"} & set(self.debug_skip)
             )
 
+        lane = me % self.spec.topo.lanes
         if self.w1_split is not None:
-            lane = me % self.spec.topo.lanes
             self._w1_start = pl.multiple_of(self.w1_split.start_block(lane) * 128, 128)
             self._w1_gather = AllGather(self.w1_gather, me, *sc["w1_gather"])
             self._w1_gather.init()
+        dcp_ar = None
+        dcp_owner = me % self.dcp_lanes if self.dcp_lanes > 1 else lane
+        if self.dcp_lanes > 1:
+            dcp_sc = sc["dcp"]
+            off = 0
+            if self.dcp_ar_spec is not None:
+                n_ar = len(self.dcp_ar_spec.scratch_shapes())
+                dcp_ar = AllReduce(self.dcp_ar_spec, me, *dcp_sc[:n_ar])
+                dcp_ar.init()
+                off = n_ar
+            n_q_ag = len(self.dcp_q_ag_spec.scratch_shapes())
+            dcp_q_ag = AllGather(self.dcp_q_ag_spec, me, *dcp_sc[off : off + n_q_ag])
+            dcp_q_ag.init()
+            off += n_q_ag
+            n_o_a2a = len(self.dcp_o_a2a_spec.scratch_shapes())
+            dcp_o_a2a = AllToAll(self.dcp_o_a2a_spec, me, *dcp_sc[off : off + n_o_a2a])
+            dcp_o_a2a.init()
+            off += n_o_a2a
+            dcp_q_host_ag = dcp_o_host_a2a = None
+            if self.dcp_hosts > 1:
+                n_qh = len(self.dcp_q_host_ag_spec.scratch_shapes())
+                dcp_q_host_ag = AllGather(
+                    self.dcp_q_host_ag_spec, me, *dcp_sc[off : off + n_qh]
+                )
+                dcp_q_host_ag.init()
+                off += n_qh
+                dcp_o_host_a2a = AllToAll(
+                    self.dcp_o_host_a2a_spec, me, *dcp_sc[off:]
+                )
+                dcp_o_host_a2a.init()
+            self.mla.attach_dcp(
+                dcp_q_ag, dcp_o_a2a, dcp_owner, dcp_q_host_ag, dcp_o_host_a2a
+            )
         if self.dsa is not None:
             d_sc = sc["dsa"]
             n_st = len(self.dsa.scratch())
             gather = AllGather(self.dsa_gather, me, *d_sc[n_st + 2 :])
             gather.init()
-            self.dsa.attach(d_sc[:n_st], qb_refs=d_sc[n_st : n_st + 2], gather=gather)
+            self.dsa.attach(
+                d_sc[:n_st],
+                qb_refs=d_sc[n_st : n_st + 2],
+                gather=gather,
+                dcp_ar=dcp_ar,
+                lane=dcp_owner,
+            )
             self.dsa.last_run = None
         x0_copy = None
         if self.fused_head:
@@ -1315,7 +1503,8 @@ class StackKernel:
             self._vec_sems,
             self._aux_sems,
             self._bank_inv_v,
-        ) = sc["layer"]
+        ) = sc["layer"][:9]
+        self._bank_sem = sc["layer"][9] if self._bank_hbm else None
         self._outs = outs
         if self.stacked:
             conv_pools, rec_pools, self._mla_pools = (
@@ -1331,11 +1520,12 @@ class StackKernel:
             self._idx_pools = (
                 [r[f"mla_idx_{j}"] for j in range(nm)] if self.spec.dsa_layers else None
             )
+        m0 = r["meta"].at[0] if self.batch_size > 1 else r["meta"]
         self._state = _KdaStateIO(
             conv_pools,
             rec_pools,
             self.stacked,
-            r["meta"][1],
+            m0[1],
             conv3_s,
             rec_s,
             state_sems,
@@ -1345,17 +1535,19 @@ class StackKernel:
                 conv_pools,
                 rec_pools,
                 self.stacked,
-                r["meta"][1],
+                m0[1],
                 *ck[3 * i : 3 * i + 3],
             )
             for i in range(2 if ck else 0)
         ]
-        self._ck_rows = tuple(ck[6:9]) if self._ck_all and ck else None
+        self._ck_rows = (
+            tuple(ck[6:9]) if (self._ck_all and ck and self.batch_size == 1) else None
+        )
         self._kda_pools = (conv_pools, rec_pools)
-        self._kv_len, self._t = r["meta"][0], None
+        self._kv_len, self._t = m0[0], None
         if self.rows_mode:
-            self._row_v, self._row_sem = sc["verify"]
-            self._state.write_row = r["meta"][2]
+            self._row_v, self._row_sem = self._moe_out_v, sc["verify"][0]
+            self._state.write_row = m0[2]
             if self.moe.grouped:
 
                 @pl.loop(0, self.moe.grouped_smem()[0])
@@ -1378,7 +1570,7 @@ class StackKernel:
             else:
                 self._run()
         elif self.verify_rows > 1:
-            self._row_v, self._row_sem = sc["verify"]
+            self._row_v, self._row_sem = self._moe_out_v, sc["verify"][0]
 
             meta = r[
                 "meta"
@@ -1600,7 +1792,11 @@ class StackKernel:
         )
         if first is not None:  # prefill of a fresh request: KDA state from zero
 
-            @pl.when((first == 0) & (self._r["meta"][5] != 0))
+            reset_flag = (
+                self._r["meta"][0, 5] if self.batch_size > 1 else self._r["meta"][5]
+            )
+
+            @pl.when((first == 0) & (reset_flag != 0))
             def _():
                 self._conv3_s[...] = jnp.zeros(self._conv3_s.shape, self._conv3_s.dtype)
                 self._rec_s[...] = jnp.zeros(self._rec_s.shape, self._rec_s.dtype)
@@ -1669,6 +1865,44 @@ class StackKernel:
     def _kda_rows(self, l, k, x):
         """Verify rows: the state after row t goes to checkpoint row ``meta[2] + t``; the last
         write stays in flight (drained at the hand-off, like B1's write-back)."""
+        if self.batch_size > 1:
+            meta = self._r["meta"]
+            B, W = self.batch_size, self.W
+
+            def load_state(b):
+                if b > 0:
+                    self._state.start_read(k, row=meta[b, 1])
+                    self._state.wait_read()
+                    self._conv_s[...] = self._conv3_s[:, 0, :]
+
+            def checkpoint(b, t, conv_t, rec_t):
+                row = meta[b, 2] + t
+                idx = b * W + t
+                is_last = (b == B - 1) and (t == W - 1)
+                io = self._state if is_last else self._ck_io[idx % 2]
+                if not is_last and idx >= 2:
+                    io.wait_write()
+                io.conv_v[:, 0, :] = conv_t
+                io.rec_v[...] = rec_t
+                io.start_write(k, row=row)
+
+            return self.kda.body_rows_batched(
+                x,
+                self._attn_stream("kda_proj", k),
+                self._fb_v,
+                self._body_oproj(_KDA, k),
+                self._vec(l, "conv")[...],
+                self._vec(l, "dt")[...],
+                self._vec(l, "a_log")[...],
+                self._vec(l, "onorm")[...],
+                self._conv_s,
+                self._rec_s,
+                self._attn_out,
+                load_state,
+                checkpoint,
+                batch_size=B,
+                rows_per_req=W,
+            )
 
         def checkpoint(t, conv_t, rec_t):
             meta = self._r["meta"]
@@ -1724,7 +1958,50 @@ class StackKernel:
         with phase("wait_mla_aux"):
             for cp in self._wkc_copies(j):
                 cp.wait()
+        if self.rows_mode and self.batch_size > 1:
+            dcp_kw = (
+                dict(
+                    dcp_phys_ref=r["dcp_phys"],
+                    dcp_log_ref=r["dcp_log"],
+                    n_locals=[r["meta"][b, 6] for b in range(self.batch_size)],
+                )
+                if self.dcp_lanes > 1
+                else {}
+            )
+            return self.mla.body_rows_batched(
+                x,
+                self._mla_w1(j),
+                self._vec(l, "qnorm")[...],
+                self._vec(l, "kvnorm")[...],
+                self._attn_stream("mla_qb", j),
+                self._wkc_v,
+                self._wvc_v,
+                self._body_oproj(_MLA, j),
+                self._mla_pools,
+                j,
+                r["pages"],
+                [r["meta"][b, 0] for b in range(self.batch_size)],
+                self._kv_buf,
+                self._kv_sems,
+                self._word_v,
+                self._wsem,
+                self._oacc_v,
+                self._attn_out,
+                dsa=self._dsa_refs(l, j),
+                batch_size=self.batch_size,
+                rows_per_req=self.W,
+                **dcp_kw,
+            )
         body = self.mla.body_rows if self.rows_mode else self.mla.body
+        dcp_kw = (
+            dict(
+                dcp_phys_ref=r["dcp_phys"],
+                dcp_log_ref=r["dcp_log"],
+                n_local=r["meta"][6],
+            )
+            if self.dcp_lanes > 1
+            else {}
+        )
         return body(
             x,
             self._mla_w1(j),
@@ -1745,6 +2022,7 @@ class StackKernel:
             self._oacc_v,
             self._attn_out,
             dsa=self._dsa_refs(l, j),
+            **dcp_kw,
         )
 
     def _dsa_refs(self, l, j):
@@ -1769,11 +2047,24 @@ class StackKernel:
         """(mixture of the bank and ``prefix``, inv_rms(prefix) or None)."""
         if "mixture" in self.debug_skip:
             return prefix, None
-        if self.rows_mode:  # one bank per row, all rows at once
-            return aggregate_rows(
+        if self._bank_hbm:
+            return aggregate_rows_hbm(
                 prefix,
-                self._bank_v[...],
-                self._bank_inv_v[:, :, 0:1],
+                self._bank_hbm_ref,
+                self._bank_v,
+                self._bank_sem,
+                self._bank_inv_v,
+                nvb,
+                proj_w,
+                norm_w,
+                self.spec.dims.rms_eps,
+                self.mix,
+            )
+        if self.rows_mode:  # one bank per row, all rows at once
+            return aggregate_rows_ref(
+                prefix,
+                self._bank_v,
+                self._bank_inv_v,
                 nvb,
                 proj_w,
                 norm_w,
@@ -1824,10 +2115,24 @@ class StackKernel:
 
         @pl.when((write == 1) & ("mixture" not in self.debug_skip))
         def _():
-            if self.rows_mode:  # slot nvb of every row's bank
+            if self._bank_hbm:
+                tr = self._bank_tile_r
+                for r0 in range(0, self.R, tr):
+                    self._bank_v[0] = h[r0 : r0 + tr].astype(jnp.bfloat16)
+                    cp = pltpu.make_async_copy(
+                        self._bank_v.at[0],
+                        self._bank_hbm_ref.at[nvb, pl.ds(r0, tr)],
+                        self._bank_sem.at[0],
+                    )
+                    cp.start()
+                    cp.wait()
                 hit = jax.lax.broadcasted_iota(jnp.int32, (BANK_ROWS, 1, 1), 0) == nvb
-                self._bank_v[...] = jnp.where(hit, h[None], self._bank_v[...])
                 inv = h_inv if h_inv is not None else jnp.ones((self.R, 1), jnp.float32)
+                self._bank_inv_v[...] = jnp.where(hit, inv[None], self._bank_inv_v[...])
+            elif self.rows_mode:  # slot nvb of every row's bank
+                self._bank_v[nvb] = h.astype(jnp.bfloat16)
+                inv = h_inv if h_inv is not None else jnp.ones((self.R, 1), jnp.float32)
+                hit = jax.lax.broadcasted_iota(jnp.int32, (BANK_ROWS, 1, 1), 0) == nvb
                 self._bank_inv_v[...] = jnp.where(hit, inv[None], self._bank_inv_v[...])
             else:
                 bank_write(
@@ -1987,7 +2292,7 @@ class StackKernel:
 
     def _run(self):
         spec, d, r = self.spec, self.spec.dims, self._r
-        self._bank_v[...] = jnp.zeros(self._bank_v.shape, jnp.float32)
+        self._bank_v[...] = jnp.zeros(self._bank_v.shape, self._bank_v.dtype)
         self._bank_inv_v[...] = jnp.ones(self._bank_inv_v.shape, jnp.float32)
         self._nvb_s[0] = 0
         if self.rows_mode:  # x0 / final / captures are whole [R, H] blocks in HBM
@@ -2101,7 +2406,7 @@ class StackKernel:
                 f"{self.layout.expert_slots} (Relax.expert_replicas must match the loaded experts)"
             )
         space = {
-            **{n: pltpu.SMEM for n in SMEM_INPUTS},
+            **{n: pltpu.SMEM for n in SMEM_INPUTS + DCP_SMEM_INPUTS},
             **{n: pltpu.VMEM for n in VMEM_INPUTS},
             **{
                 n: pltpu.HBM
@@ -2134,7 +2439,7 @@ class StackKernel:
             pl.BlockSpec(memory_space=pltpu.SMEM),
         )
         if self.verify_rows > 1:
-            rows = self.verify_rows
+            rows = self.R if self.rows_mode else self.verify_rows
             space["x0"] = pltpu.HBM
             row = (
                 (1,) if not self.rows_mode else ()
@@ -2165,6 +2470,11 @@ class StackKernel:
                 n_in - len(states) + i: self.n_fixed_outputs + i
                 for i in range(len(states))
             }
+        if self._bank_hbm:
+            out_shape += (
+                jax.ShapeDtypeStruct((BANK_ROWS, self.R, d.hidden), jnp.bfloat16),
+            )
+            out_specs += (pl.BlockSpec(memory_space=pltpu.HBM),)
         call = pl.pallas_call(
             self.kernel,
             out_shape=out_shape,
@@ -2176,4 +2486,7 @@ class StackKernel:
                 collective_id=self.collective_id, vmem_limit_bytes=64 * 1024 * 1024
             ),
         )
+        if self._bank_hbm:
+            n_ret = len(out_shape) - 1
+            return (lambda *args: call(*args)[:n_ret]), n_ret
         return call, len(out_shape)

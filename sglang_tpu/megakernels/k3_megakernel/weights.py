@@ -111,6 +111,84 @@ def _expert_gate_up(
     return np.concatenate(outs, axis=1), np.concatenate(scales)[None, :]
 
 
+def _expert_gate_up_fp4(
+    ckpt: Checkpoint, prefix: str, expert: int, lane: int, lane_inter: int
+):
+    """One expert's packed MXFP4 gate|up slice for ``lane``:
+    packed u8 ``[K/2, 2 * lane_inter]`` and E8M0 exponents ``[K/32, 2 * lane_inter]``."""
+    rows = slice(lane * lane_inter, (lane + 1) * lane_inter)
+    outs, scales = [], []
+    for w in ("w1", "w3"):
+        packed = ckpt.get(f"{prefix}{expert}.{w}.weight_packed")[rows]
+        scale = ckpt.get(f"{prefix}{expert}.{w}.weight_scale")[rows]
+        outs.append(np.asarray(packed).T)
+        scales.append(np.asarray(scale).T)
+    return np.ascontiguousarray(np.concatenate(outs, axis=1)), np.ascontiguousarray(
+        np.concatenate(scales, axis=1)
+    )
+
+
+def _requant_fp4_qblock(packed: np.ndarray, scale: np.ndarray, block: int = 256):
+    """MXFP4 ``[N, K/2]`` + E8M0 ``[N, K/32]`` -> packed FP4 ``[K/2, N]`` u8 and
+    padded f32 block scales ``[ceil16(K/block), N]`` for MXU BF16xE4M3 qblock dot."""
+    w = _unpack_fp4(packed)  # [N, K] f32
+    n, k = w.shape
+    sc32 = np.ldexp(np.float32(1.0), scale.astype(np.int32) - 127)
+    w = (w.reshape(n, k // 32, 32) * sc32[:, :, None]).reshape(n, k // block, block)
+    amax = np.max(np.abs(w), axis=-1, keepdims=True)
+    s_blk = np.where(amax > 0, amax / np.float32(6.0), np.float32(1.0)).astype(
+        np.float32
+    )
+    qn = w / s_blk
+    aq = np.abs(qn)
+    mag = (
+        (aq >= 0.25).astype(np.uint8)
+        + (aq >= 0.75).astype(np.uint8)
+        + (aq >= 1.25).astype(np.uint8)
+        + (aq >= 1.75).astype(np.uint8)
+        + (aq >= 2.5).astype(np.uint8)
+        + (aq >= 3.5).astype(np.uint8)
+        + (aq >= 5.0).astype(np.uint8)
+    )
+    code = (mag | ((qn < 0).astype(np.uint8) << 3)).reshape(n, k // 2, 2)
+    p_out = (code[:, :, 0] | (code[:, :, 1] << 4)).astype(np.uint8)
+    s_t = s_blk[:, :, 0].T  # [K/block, N]
+    pad_rows = ((s_t.shape[0] + 15) // 16) * 16 - s_t.shape[0]
+    if pad_rows:
+        s_t = np.pad(s_t, ((0, pad_rows), (0, 0)))
+    return np.ascontiguousarray(p_out.T), np.ascontiguousarray(s_t)
+
+
+def _expert_gate_up_fp4_qblock(
+    ckpt: Checkpoint, prefix: str, expert: int, lane: int, lane_inter: int, block: int
+):
+    """One expert's qblock-requantized FP4 gate|up slice for ``lane``."""
+    rows = slice(lane * lane_inter, (lane + 1) * lane_inter)
+    outs, scales = [], []
+    for w in ("w1", "w3"):
+        packed = ckpt.get(f"{prefix}{expert}.{w}.weight_packed")[rows]
+        scale = ckpt.get(f"{prefix}{expert}.{w}.weight_scale")[rows]
+        p, s = _requant_fp4_qblock(np.asarray(packed), np.asarray(scale), block=block)
+        outs.append(p)
+        scales.append(s)
+    return np.ascontiguousarray(np.concatenate(outs, axis=1)), np.ascontiguousarray(
+        np.concatenate(scales, axis=1)
+    )
+
+
+def _gu_qblock_val(gu_fp4) -> int:
+    return int(gu_fp4) if isinstance(gu_fp4, int) and not isinstance(gu_fp4, bool) else 0
+
+
+def _gu_loader(gu_fp4):
+    qb = _gu_qblock_val(gu_fp4)
+    if qb:
+        return lambda ckpt, pre, ce, lane, li: _expert_gate_up_fp4_qblock(
+            ckpt, pre, ce, lane, li, qb
+        )
+    return _expert_gate_up_fp4 if gu_fp4 else _expert_gate_up
+
+
 def _expert_down(
     ckpt: Checkpoint, prefix: str, expert: int, lane: int, lane_inter: int
 ):
@@ -121,6 +199,27 @@ def _expert_down(
     kp = slice(lane * lane_inter // 2, (lane + 1) * lane_inter // 2)
     ks = slice(lane * lane_inter // 32, (lane + 1) * lane_inter // 32)
     return np.ascontiguousarray(packed[:, kp].T), np.ascontiguousarray(scale[:, ks].T)
+
+
+def _expert_down_fp4_qblock(
+    ckpt: Checkpoint, prefix: str, expert: int, lane: int, lane_inter: int, block: int
+):
+    """One expert's qblock-requantized FP4 w2 slice for ``lane``."""
+    packed = ckpt.get(f"{prefix}{expert}.w2.weight_packed")
+    scale = ckpt.get(f"{prefix}{expert}.w2.weight_scale")
+    kp = slice(lane * lane_inter // 2, (lane + 1) * lane_inter // 2)
+    ks = slice(lane * lane_inter // 32, (lane + 1) * lane_inter // 32)
+    return _requant_fp4_qblock(
+        np.asarray(packed[:, kp]), np.asarray(scale[:, ks]), block=block
+    )
+
+
+def _down_loader(down_qblock: int = 0):
+    if down_qblock:
+        return lambda ckpt, pre, ce, lane, li: _expert_down_fp4_qblock(
+            ckpt, pre, ce, lane, li, down_qblock
+        )
+    return _expert_down
 
 
 # Streamed dense projections that ``Relax.dense_fp8`` stores as e4m3 (every ``StreamPool`` use).
@@ -168,7 +267,12 @@ def apply_dense_fp8(arrays: dict) -> dict:
 
 
 def load_moe_layer(
-    ckpt: Checkpoint, layer: int, layout: MoeLayout, ranks, experts=None
+    ckpt: Checkpoint,
+    layer: int,
+    layout: MoeLayout,
+    ranks,
+    experts=None,
+    gu_fp4: bool = False,
 ) -> dict:
     """MoE block ``layer`` for ``ranks``; every array has a leading rank axis.
 
@@ -235,17 +339,29 @@ def load_moe_layer(
         if experts is not None and len(experts) == 0:
             continue
         ns = layout.expert_slots
-        gu = np.zeros((ns, d.latent, 2 * li), ml_dtypes.float8_e4m3fn)
-        gus = np.zeros((ns, 1, 2 * li), np.float32)
+        qb = _gu_qblock_val(gu_fp4)
+        if qb:
+            gu = np.zeros((ns, d.latent // 2, 2 * li), np.uint8)
+            s_rows = ((d.latent // qb + 15) // 16) * 16
+            gus = np.zeros((ns, s_rows, 2 * li), np.float32)
+        elif gu_fp4:
+            gu = np.zeros((ns, d.latent // 2, 2 * li), np.uint8)
+            gus = np.zeros((ns, d.latent // 32, 2 * li), np.uint8)
+        else:
+            gu = np.zeros((ns, d.latent, 2 * li), ml_dtypes.float8_e4m3fn)
+            gus = np.zeros((ns, 1, 2 * li), np.float32)
         dn = np.zeros((ns, li // 2, d.latent), np.uint8)
         dns = np.zeros((ns, li // 32, d.latent), np.uint8)
         epre = pre + "experts."
-        for j, e in enumerate(layout.slot_experts(host)):
+        gu_fn = _gu_loader(gu_fp4)
+        ep_rank = layout.expert_ep_rank(r)
+        tp_rank = layout.expert_tp_rank(r)
+        for j, e in enumerate(layout.slot_experts(ep_rank)):
             if wanted is not None and e not in wanted:
                 continue
             ce = layout.ckpt_expert(e)
-            gu[j], gus[j] = _expert_gate_up(ckpt, epre, ce, lane, li)
-            dn[j], dns[j] = _expert_down(ckpt, epre, ce, lane, li)
+            gu[j], gus[j] = gu_fn(ckpt, epre, ce, tp_rank, li)
+            dn[j], dns[j] = _expert_down(ckpt, epre, ce, tp_rank, li)
         out["expert_gu"].append(gu)
         out["expert_gu_scale"].append(gus)
         out["expert_down"].append(dn)
@@ -455,6 +571,8 @@ def fill_experts(
     experts,
     out: dict,
     index: int,
+    gu_fp4: bool = False,
+    down_qblock: int = 0,
 ) -> None:
     """Write routed experts ``experts`` (global kernel ids) of ``layer`` into preallocated
     ``out[name][rank, index, expert_slot]`` arrays (zeros elsewhere); a replicated
@@ -462,16 +580,19 @@ def fill_experts(
     from checkpoint expert ``layout.ckpt_expert(e)``."""
     li = layout.lane_inter
     pre = f"layers.{layer}.block_sparse_moe.experts."
+    gu_fn = _gu_loader(gu_fp4)
+    dn_fn = _down_loader(down_qblock)
     for i, r in enumerate(ranks):
-        host, lane = r // layout.topo.lanes, r % layout.topo.lanes
+        ep_rank = layout.expert_ep_rank(r)
+        tp_rank = layout.expert_tp_rank(r)
         for e in experts:
             e = int(e)
-            j = layout.expert_slot(host, e)
+            j = layout.expert_slot(ep_rank, e)
             if j is None:
                 continue
             ce = layout.ckpt_expert(e)
-            gu, gus = _expert_gate_up(ckpt, pre, ce, lane, li)
-            dn, dns = _expert_down(ckpt, pre, ce, lane, li)
+            gu, gus = gu_fn(ckpt, pre, ce, tp_rank, li)
+            dn, dns = dn_fn(ckpt, pre, ce, tp_rank, li)
             dst = out["expert_gu"]
             dst[i, index, j] = gu.view(np.uint8) if dst.dtype == np.uint8 else gu
             out["expert_gu_scale"][i, index, j] = gus
@@ -492,13 +613,15 @@ def load_stack(
     ``expert_cache`` (a directory) builds / reuses memmapped full expert families;
     ``routed_experts=False`` leaves the four expert families out (see ``stream_expert_layers``)."""
     from sglang_tpu.megakernels.k3_megakernel.kernel.stack import NORMS, pack_inputs
-    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dense_mlp import (
-        dense_channels,
-    )
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dense_mlp import dense_channels
 
     d, topo = spec.dims, spec.topo
     layout = MoeLayout(
-        d, topo, replicas=spec.relax.expert_replicas, ckpt_blocks=spec.expert_blocks
+        d,
+        topo,
+        replicas=spec.relax.expert_replicas,
+        expert_ep=spec.relax.expert_ep,
+        ckpt_blocks=spec.expert_blocks,
     )
     ranks = list(ranks)
     w = len(ranks)
@@ -551,6 +674,7 @@ def load_stack(
     n_moe, eh, li = len(moe_layers), layout.expert_slots, layout.lane_inter
     if not routed_experts:
         return pack_inputs(spec, out)
+    gu_fp4 = spec.relax.gu_qblock or spec.relax.gu_fp4
     if expert_cache:
         # The cache holds this host's ranks (the whole world when ``ranks`` spans it).
         lanes = topo.lanes
@@ -559,16 +683,32 @@ def load_stack(
         )
         cache_ranks = list(range(topo.world)) if len(ranks) > lanes else host_ranks
         cache = build_expert_cache(
-            ckpt._path, layout, moe_layers, expert_cache, ranks=cache_ranks
+            ckpt._path,
+            layout,
+            moe_layers,
+            expert_cache,
+            ranks=cache_ranks,
+            gu_fp4=gu_fp4,
         )
         pick = [cache_ranks.index(r) for r in ranks]
         for n, a in cache.items():
             out[n] = a if pick == list(range(len(cache_ranks))) else a[pick]
         return pack_inputs(spec, out)
-    out["expert_gu"] = np.zeros(
-        (w, n_moe, eh, d.latent, 2 * li), ml_dtypes.float8_e4m3fn
-    )
-    out["expert_gu_scale"] = np.zeros((w, n_moe, eh, 1, 2 * li), np.float32)
+    qb = _gu_qblock_val(gu_fp4)
+    if qb:
+        s_rows = ((d.latent // qb + 15) // 16) * 16
+        out["expert_gu"] = np.zeros((w, n_moe, eh, d.latent // 2, 2 * li), np.uint8)
+        out["expert_gu_scale"] = np.zeros((w, n_moe, eh, s_rows, 2 * li), np.float32)
+    elif gu_fp4:
+        out["expert_gu"] = np.zeros((w, n_moe, eh, d.latent // 2, 2 * li), np.uint8)
+        out["expert_gu_scale"] = np.zeros(
+            (w, n_moe, eh, d.latent // 32, 2 * li), np.uint8
+        )
+    else:
+        out["expert_gu"] = np.zeros(
+            (w, n_moe, eh, d.latent, 2 * li), ml_dtypes.float8_e4m3fn
+        )
+        out["expert_gu_scale"] = np.zeros((w, n_moe, eh, 1, 2 * li), np.float32)
     out["expert_down"] = np.zeros((w, n_moe, eh, li // 2, d.latent), np.uint8)
     out["expert_down_scale"] = np.zeros((w, n_moe, eh, li // 32, d.latent), np.uint8)
     for idx, layer in enumerate(moe_layers):
@@ -577,42 +717,78 @@ def load_stack(
             if experts_by_layer is None
             else experts_by_layer[layer]
         )
-        fill_experts(ckpt, layer, layout, ranks, experts, out, idx)
+        fill_experts(ckpt, layer, layout, ranks, experts, out, idx, gu_fp4=gu_fp4)
     return pack_inputs(spec, out)
 
 
 _EXPERT_FAMILIES = ("expert_gu", "expert_gu_scale", "expert_down", "expert_down_scale")
 
 
-def _expert_family_shapes(layout: MoeLayout, world: int, n_layers: int) -> dict:
+def _expert_family_shapes(
+    layout: MoeLayout,
+    world: int,
+    n_layers: int,
+    gu_fp4: bool = False,
+    down_qblock: int = 0,
+) -> dict:
     d, eh, li = layout.dims, layout.expert_slots, layout.lane_inter
+    qb = _gu_qblock_val(gu_fp4)
+    if qb:
+        s_rows = ((d.latent // qb + 15) // 16) * 16
+        gu_shapes = {
+            "expert_gu": ((world, n_layers, eh, d.latent // 2, 2 * li), np.uint8),
+            "expert_gu_scale": ((world, n_layers, eh, s_rows, 2 * li), np.float32),
+        }
+    elif gu_fp4:
+        gu_shapes = {
+            "expert_gu": ((world, n_layers, eh, d.latent // 2, 2 * li), np.uint8),
+            "expert_gu_scale": (
+                (world, n_layers, eh, d.latent // 32, 2 * li),
+                np.uint8,
+            ),
+        }
+    else:
+        gu_shapes = {
+            "expert_gu": (
+                (world, n_layers, eh, d.latent, 2 * li),
+                np.uint8,
+            ),  # e4m3 bytes (.npy has no fp8)
+            "expert_gu_scale": ((world, n_layers, eh, 1, 2 * li), np.float32),
+        }
+    if down_qblock:
+        dn_s_rows = ((li // down_qblock + 15) // 16) * 16
+        dn_scale_shape = ((world, n_layers, eh, dn_s_rows, d.latent), np.float32)
+    else:
+        dn_scale_shape = ((world, n_layers, eh, li // 32, d.latent), np.uint8)
     return {
-        "expert_gu": (
-            (world, n_layers, eh, d.latent, 2 * li),
-            np.uint8,
-        ),  # e4m3 bytes (.npy has no fp8)
-        "expert_gu_scale": ((world, n_layers, eh, 1, 2 * li), np.float32),
+        **gu_shapes,
         "expert_down": ((world, n_layers, eh, li // 2, d.latent), np.uint8),
-        "expert_down_scale": ((world, n_layers, eh, li // 32, d.latent), np.uint8),
+        "expert_down_scale": dn_scale_shape,
     }
 
 
 def _fill_expert_block(args):
-    path, ckpt_path, layout, ranks, layers, index, layer, experts = args
+    path, ckpt_path, layout, ranks, layers, index, layer, experts, gu_fp4 = args
     ckpt = Checkpoint(ckpt_path)
-    shapes = _expert_family_shapes(layout, len(ranks), len(layers))
+    shapes = _expert_family_shapes(layout, len(ranks), len(layers), gu_fp4=gu_fp4)
     out = {
         n: np.lib.format.open_memmap(os.path.join(path, n + ".npy"), mode="r+")
         for n in shapes
     }
-    fill_experts(ckpt, layer, layout, ranks, experts, out, index)
+    fill_experts(ckpt, layer, layout, ranks, experts, out, index, gu_fp4=gu_fp4)
     for a in out.values():
         a.flush()
     return len(experts)
 
 
 def build_expert_cache(
-    ckpt_path: str, layout: MoeLayout, layers, path: str, ranks=None, procs: int = 64
+    ckpt_path: str,
+    layout: MoeLayout,
+    layers,
+    path: str,
+    ranks=None,
+    procs: int = 64,
+    gu_fp4: bool = False,
 ) -> dict:
     """Reblock every routed expert of ``layers`` for ``ranks`` (default: all ranks of the
     topology; serving passes this host's ranks) into ``.npy`` memmaps under ``path``
@@ -623,7 +799,7 @@ def build_expert_cache(
 
     ranks = list(range(layout.topo.world) if ranks is None else ranks)
     layers = list(layers)
-    shapes = _expert_family_shapes(layout, len(ranks), len(layers))
+    shapes = _expert_family_shapes(layout, len(ranks), len(layers), gu_fp4=gu_fp4)
     os.makedirs(path, exist_ok=True)
     done = os.path.join(path, "DONE")
     if not os.path.exists(done):
@@ -651,6 +827,7 @@ def build_expert_cache(
                     i,
                     layer,
                     list(range(e, min(e + step, layout.dims.num_experts))),
+                    gu_fp4,
                 )
                 for i, layer in enumerate(layers)
                 for e in range(0, layout.dims.num_experts, step)
@@ -663,7 +840,8 @@ def build_expert_cache(
             while not os.path.exists(done):
                 time.sleep(5)
     out = {n: np.load(os.path.join(path, n + ".npy"), mmap_mode="r") for n in shapes}
-    out["expert_gu"] = out["expert_gu"].view(ml_dtypes.float8_e4m3fn)
+    if not gu_fp4:
+        out["expert_gu"] = out["expert_gu"].view(ml_dtypes.float8_e4m3fn)
     return out
 
 
@@ -671,20 +849,39 @@ _WORKER_CKPTS: dict = {}
 
 
 def _fill_layer_chunk(args):
-    path, ckpt_path, layout, ranks, layer, experts = args
+    path, ckpt_path, layout, ranks, layer, experts, gu_fp4, down_qblock = args
     if ckpt_path not in _WORKER_CKPTS:
         _WORKER_CKPTS[ckpt_path] = Checkpoint(ckpt_path)
     out = {
         n: np.lib.format.open_memmap(os.path.join(path, n + ".npy"), mode="r+")
-        for n in _expert_family_shapes(layout, len(ranks), 1)
+        for n in _expert_family_shapes(
+            layout, len(ranks), 1, gu_fp4=gu_fp4, down_qblock=down_qblock
+        )
     }
-    fill_experts(_WORKER_CKPTS[ckpt_path], layer, layout, ranks, experts, out, 0)
+    fill_experts(
+        _WORKER_CKPTS[ckpt_path],
+        layer,
+        layout,
+        ranks,
+        experts,
+        out,
+        0,
+        gu_fp4=gu_fp4,
+        down_qblock=down_qblock,
+    )
     for a in out.values():
         a.flush()
 
 
 def stream_expert_layers(
-    ckpt_path: str, layout: MoeLayout, layers, rank, procs: int = 8, chunk: int = 0
+    ckpt_path: str,
+    layout: MoeLayout,
+    layers,
+    rank,
+    procs: int = 8,
+    chunk: int = 0,
+    gu_fp4: bool = False,
+    down_qblock: int = 0,
 ):
     """Yields ``(index, {family: [expert_slots, ...] array})`` for each MoE layer of one rank.
     A process pool reblocks the next layer into a one-layer /dev/shm scratch while the caller
@@ -698,12 +895,14 @@ def stream_expert_layers(
 
     layers = list(layers)
     ranks = [rank] if isinstance(rank, int) else list(rank)
-    host = ranks[0] // layout.topo.lanes
-    if any(r // layout.topo.lanes != host for r in ranks):
-        raise ValueError(f"ranks {ranks} span more than one host")
-    held = layout.slot_experts(host)
+    ep_rank = layout.expert_ep_rank(ranks[0])
+    if any(layout.expert_ep_rank(r) != ep_rank for r in ranks):
+        raise ValueError(f"ranks {ranks} span more than one EP group")
+    held = layout.slot_experts(ep_rank)
     chunk = chunk or -(-len(held) // (4 * procs))
-    shapes = _expert_family_shapes(layout, len(ranks), 1)
+    shapes = _expert_family_shapes(
+        layout, len(ranks), 1, gu_fp4=gu_fp4, down_qblock=down_qblock
+    )
     root = tempfile.mkdtemp(prefix=f"k3mk_stream_r{ranks[0]}_", dir="/dev/shm")
 
     def submit(pool, i):
@@ -714,7 +913,16 @@ def stream_expert_layers(
                 os.path.join(path, n + ".npy"), mode="w+", dtype=dtype, shape=shape
             )
         tasks = [
-            (path, ckpt_path, layout, ranks, layers[i], held[e : e + chunk])
+            (
+                path,
+                ckpt_path,
+                layout,
+                ranks,
+                layers[i],
+                held[e : e + chunk],
+                gu_fp4,
+                down_qblock,
+            )
             for e in range(0, len(held), chunk)
         ]
         return path, pool.map_async(_fill_layer_chunk, tasks)
@@ -733,7 +941,10 @@ def stream_expert_layers(
                     for n in shapes
                 }
                 pending = submit(pool, i + 1) if i + 1 < len(layers) else None
-                arrays["expert_gu"] = arrays["expert_gu"].view(ml_dtypes.float8_e4m3fn)
+                if not gu_fp4:
+                    arrays["expert_gu"] = arrays["expert_gu"].view(
+                        ml_dtypes.float8_e4m3fn
+                    )
                 yield i, arrays
     finally:
         shutil.rmtree(root, ignore_errors=True)

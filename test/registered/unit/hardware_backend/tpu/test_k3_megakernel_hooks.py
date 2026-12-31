@@ -32,10 +32,13 @@ def _forward(model, mode, bs=1, tokens=1):
     )
 
 
-def _model_with_kernel():
+def _model_with_kernel(dsa=False):
     runtime = MagicMock()
     runtime.forward.return_value = "kernel"
-    return SimpleNamespace(_k3_megakernel=runtime, _k3_megakernel_owns_weights=True)
+    cfg = SimpleNamespace(dsa_config=object() if dsa else None)
+    return SimpleNamespace(
+        _k3_megakernel=runtime, _k3_megakernel_owns_weights=True, config=cfg
+    )
 
 
 class TestK3MegakernelHooks(CustomTestCase):
@@ -66,21 +69,30 @@ class TestK3MegakernelHooks(CustomTestCase):
         real.assert_not_called()
 
     def test_bs1_steps_run_the_kernel_and_others_raise(self):
-        model = _model_with_kernel()
+        model = _model_with_kernel(dsa=False)
         self.assertEqual(_forward(model, ForwardMode.DECODE), "kernel")
         self.assertEqual(_forward(model, ForwardMode.EXTEND, tokens=17), "kernel")
         self.assertEqual(_forward(model, ForwardMode.TARGET_VERIFY, tokens=8), "kernel")
+        self.assertEqual(
+            _forward(model, ForwardMode.TARGET_VERIFY, bs=2, tokens=16), "kernel"
+        )
+        self.assertEqual(
+            _forward(model, ForwardMode.TARGET_VERIFY, bs=16, tokens=64), "kernel"
+        )
         for mode, bs, tokens in (
             (ForwardMode.DECODE, 2, 2),
             (ForwardMode.EXTEND, 2, 9),
-            (ForwardMode.TARGET_VERIFY, 2, 16),
+            (ForwardMode.TARGET_VERIFY, 17, 68),
         ):
             with self.subTest(mode=mode, bs=bs), self.assertRaises(NotImplementedError):
                 _forward(model, mode, bs, tokens)
 
+        # Multi-request DSA EXTEND is added in the follow-up layer-prefill PR.
+
     def test_startup_rejects_configs_the_kernel_cannot_run(self):
         ok = dict(
-            max_running_requests=1, disable_radix_cache=True, speculative_algorithm=None,
+            max_running_requests=1, prefill_max_requests=None,
+            disable_radix_cache=True, speculative_algorithm=None,
             enable_mixed_chunk=False, chunked_prefill_size=1024, page_size=128,
             pp_size=1, dp_size=1, attn_cp_size=1, dcp_size=1, kv_cache_dtype="auto",
             attention_backend="pallas_tpu_mla", tpu_compile_bs=[1],
@@ -104,13 +116,16 @@ class TestK3MegakernelHooks(CustomTestCase):
         check()
         check(speculative_algorithm="DSPARK")
         check(speculative_algorithm="DFLASH")
+        check(max_running_requests=4, prefill_max_requests=1, tpu_compile_bs=[1, 4])
         for kw, needle in (
-            ({"max_running_requests": 4}, "--max-running-requests 1"),
-            ({"disable_radix_cache": False}, "--disable-radix-cache"),
+            ({"max_running_requests": 17, "prefill_max_requests": 1}, "--max-running-requests <= 16"),
+            ({"max_running_requests": 4, "prefill_max_requests": None}, "--prefill-max-requests"),
+            ({"max_running_requests": 4, "prefill_max_requests": 0}, "--prefill-max-requests"),
+            ({"max_running_requests": 4, "prefill_max_requests": 2}, "--prefill-max-requests"),
             ({"speculative_algorithm": "EAGLE"}, "other than DSPARK"),
             ({"chunked_prefill_size": -1}, "--chunked-prefill-size > 0"),
             ({"kv_cache_dtype": "fp8_e4m3"}, "bf16 KV cache"),
-            ({"tpu_compile_bs": [1, 4]}, "TPU compile batch sizes"),
+            ({"tpu_compile_bs": [1, 17]}, "TPU compile batch sizes <= 16"),
         ):
             with self.subTest(**kw), self.assertRaisesRegex(ValueError, needle):
                 check(**kw)
@@ -120,15 +135,47 @@ class TestK3MegakernelHooks(CustomTestCase):
         k31 = dict(attention_backend="pallas_tpu_mla_sparse", context_length=8192)
         check(dsa=True, **k31)
         check(dsa=True, kv_cache_dtype="fp8_e4m3", **k31)
+        check(
+            dsa=True,
+            max_running_requests=12,
+            prefill_max_requests=1,
+            tpu_compile_bs=[2, 4, 8, 12],
+            **k31,
+        )
         for kw, needle in (
             ({"attention_backend": "pallas_tpu_mla"}, "pallas_tpu_mla_sparse"),
             ({"context_length": None}, "--context-length"),
+            ({"max_running_requests": 12, "prefill_max_requests": None}, "--prefill-max-requests"),
+            ({"max_running_requests": 12, "prefill_max_requests": 2}, "--prefill-max-requests"),
         ):
             with (
                 self.subTest(dsa=True, **kw),
                 self.assertRaisesRegex(ValueError, needle),
             ):
                 check(dsa=True, **{**k31, **kw})
+
+    def test_select_dsa_bs(self):
+        from sglang_tpu.megakernels.k3_megakernel.config import select_dsa_bs
+
+        expected = {
+            1: 1,
+            2: 2,
+            3: 3,
+            4: 4,
+            5: 3,
+            6: 3,
+            7: 3,
+            8: 4,
+            9: 3,
+            10: 3,
+            11: 3,
+            12: 4,
+        }
+        for bs, want in expected.items():
+            with self.subTest(bs=bs, dcp_lanes=8):
+                self.assertEqual(select_dsa_bs(bs, dcp_lanes=8), want)
+            with self.subTest(bs=bs, dcp_lanes=1):
+                self.assertEqual(select_dsa_bs(bs, dcp_lanes=1), 1)
 
     def test_k31_indexer_load_check_skipped_only_with_owned_weights(self):
         original = MagicMock(return_value="checked")
@@ -166,12 +213,18 @@ class TestK3MegakernelHooks(CustomTestCase):
         runtime = MagicMock()
         causal_lm = SimpleNamespace(model=SimpleNamespace(_k3_megakernel=runtime))
         spec = SimpleNamespace(speculative_num_draft_tokens=8)
-        with patch("sglang.srt.runtime_context.get_spec", return_value=spec):
+        exec_cfg = SimpleNamespace(graph=SimpleNamespace(tpu_compile_bs=[1, 4]))
+        with (
+            patch("sglang.srt.runtime_context.get_spec", return_value=spec),
+            patch("sglang.srt.runtime_context.get_exec", return_value=exec_cfg),
+        ):
             hooks.prepare_k3_capture_kernels(None, causal_lm, [51, 7, 23])
             hooks.prepare_k3_capture_kernels(
                 None, SimpleNamespace(model=SimpleNamespace()), [7]
             )
-        runtime.prepare.assert_called_once_with((7, 23, 51), verify_rows=8)
+        runtime.prepare.assert_called_once_with(
+            (7, 23, 51), verify_rows=8, batch_sizes=(1, 4)
+        )
 
     def test_verify_rows_use_the_decode_down_projection(self):
         """Verify variants default to moe_down_dequant=False (a row's MoE output must not depend
@@ -183,9 +236,7 @@ class TestK3MegakernelHooks(CustomTestCase):
         runtime = SimpleNamespace(
             spec=None, opts={}, verify_mode="rows", variants=[], _variant_index={}
         )
-        with patch.dict(
-            sys.modules, {"sglang_tpu.megakernels.k3_megakernel.kernel.stack": stack}
-        ):
+        with patch.dict(sys.modules, {"sglang_tpu.megakernels.k3_megakernel.kernel.stack": stack}):
             K3MegakernelRuntime._add_variant(runtime, "verify", (7,), 8)
             runtime.opts = {"moe_down_dequant": True}
             K3MegakernelRuntime._add_variant(runtime, "verify", (7,), 4)
@@ -195,10 +246,7 @@ class TestK3MegakernelHooks(CustomTestCase):
         importlib.util.find_spec("jax"), "kernel_options checks StackKernel's signature"
     )
     def test_serving_refuses_debug_and_broken_kernel_options(self):
-        from sglang_tpu.megakernels.k3_megakernel.ops import (
-            SERVING_KERNEL_OPTIONS,
-            kernel_options,
-        )
+        from sglang_tpu.megakernels.k3_megakernel.ops import SERVING_KERNEL_OPTIONS, kernel_options
 
         serving = dict(allowed=SERVING_KERNEL_OPTIONS)
         self.assertEqual(kernel_options("moe_ring=6", **serving), {"moe_ring": 6})
@@ -211,10 +259,7 @@ class TestK3MegakernelHooks(CustomTestCase):
         row count whose default torch_tpu layout is the row-major one the kernel reads."""
         import numpy as np
 
-        from sglang_tpu.megakernels.k3_megakernel.ops import (
-            _down_scale_rows,
-            _pad_down_scale,
-        )
+        from sglang_tpu.megakernels.k3_megakernel.ops import _down_scale_rows, _pad_down_scale
 
         self.assertEqual((_down_scale_rows(12), _down_scale_rows(16)), (16, 16))
         scale = np.arange(2 * 12 * 4, dtype=np.uint8).reshape(2, 12, 4)
@@ -262,8 +307,8 @@ class TestK3MegakernelHooks(CustomTestCase):
             Mamba2StateDType,
             Mamba2StateShape,
         )
-        from sglang_tpu.mamba_pool import TpuMambaPool
         from sglang_tpu.megakernels.k3_megakernel.ops import kda_state_rows
+        from sglang_tpu.mamba_pool import TpuMambaPool
 
         shape = Mamba2StateShape.create(
             tp_world_size=1, intermediate_size=1024, n_groups=2, num_heads=8,
