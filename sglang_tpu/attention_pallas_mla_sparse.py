@@ -2176,8 +2176,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             q_rope=q_rope,
             k_rope=k_rope,
         )
-        kv_lens, page_indices, cu_q_lens, distribution, sm_scale, k_scale = args[6:12]
-        pool = forward_batch.token_to_kv_pool
+        (
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            _cu_kv_lens,
+            distribution,
+            sm_scale,
+            k_scale,
+        ) = args[6:13]
+        pool = self.token_to_kv_pool
         prefix_caches = (
             pool.get_nope_cache(prefix_layer),
             pool.get_rope_cache(prefix_layer),
