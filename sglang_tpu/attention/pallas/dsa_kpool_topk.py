@@ -48,11 +48,11 @@ _LANE_BYTES = 128
 _TOKENS_PER_ROW = 4
 # Upstream act_quant / the kpool writer floor the absolute max before scaling.
 _AMAX_FLOOR = 1e-4
-# Pools per StreamIndex KV block for its prefill and mixed passes (the decode passes
-# take _NUM_DECODE_POOLS_PER_BLOCK). The kernel's per-step schedule is a
-# scalar-prefetch (SMEM) operand of seqs x query blocks x KV blocks entries: at a 1M
-# context with 8-page blocks it is 513 KB for 16 sequences and the mixed pass fails to
-# compile; 32-page blocks keep it under 128 KB.
+# Pools per StreamIndex KV block for its prefill and mixed passes (here the decode
+# passes take _NUM_DECODE_POOLS_PER_BLOCK; the DCP indexer keeps this for every pass).
+# The kernel's per-step schedule is a scalar-prefetch (SMEM) operand of seqs x query
+# blocks x KV blocks entries: at a 1M context with 8-page blocks it is 513 KB for 16
+# sequences and the mixed pass fails to compile; 32-page blocks keep it under 128 KB.
 _NUM_POOLS_PER_BLOCK = 1024
 # The decode passes' KV block when the page table stays in HBM. Their schedule stays
 # short at any block size, and each pipeline step carries a fixed cost, so fewer,
