@@ -1379,7 +1379,8 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
                     or info.need_min_p_sampling
                 )
                 probs = torch.softmax(torch.randn(len(info), self.VOCAB), dim=-1)
-                sampler._sample_from_probs(probs, info, None, simple)
+                positions = torch.zeros(len(info), dtype=torch.int64)
+                sampler._sample_from_probs(probs, info, positions, simple)
         return calls
 
     def _warmup_infos(self, warmup_module):
@@ -1401,8 +1402,12 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
 
     def _serving_infos(self, warmup_module):
         sampled = (1, 20, 64, 100, warmup_module.TOP_K_ALL)
-        for rows, (k0, k1), top_p, min_p in product(
-            (1, 4), product((1, *sampled), sampled), (1.0, 0.9), (0.0, 0.05)
+        for rows, (k0, k1), top_p, min_p, seeded in product(
+            (1, 4),
+            product((1, *sampled), sampled),
+            (1.0, 0.9),
+            (0.0, 0.05),
+            (False, True),
         ):
             top_ks = torch.tensor(([k0, k1] * rows)[:rows], dtype=torch.int32)
             yield SamplingBatchInfo(
@@ -1421,6 +1426,7 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
                 uniform_top_k=(
                     int(top_ks[0]) if bool((top_ks == top_ks[0]).all()) else None
                 ),
+                sampling_seed=torch.arange(rows) if seeded else None,
             )
 
     def test_serving_kernel_variants_are_warmed(self):
@@ -1449,6 +1455,7 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
             )
             variant = (info.is_all_greedy, info.need_top_k_sampling, info.uniform_top_k)
             variant += (info.need_top_p_sampling, info.need_min_p_sampling)
+            variant += (info.sampling_seed is not None,)
             if return_logprob:
                 self.assertTrue(only_sampled_token_logprob(top_nums, token_ids))
                 self.assertEqual(output.next_token_logprobs.shape, (len(info),))
