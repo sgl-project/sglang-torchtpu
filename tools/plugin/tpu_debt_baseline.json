@@ -38,7 +38,6 @@
     "python/sglang/srt/models/llama.py": 4,
     "python/sglang/srt/models/qwen3_5.py": 2,
     "python/sglang/srt/models/qwen3_vl.py": 6,
-    "python/sglang/srt/speculative/spec_utils.py": 6,
     "python/sglang/srt/utils/custom_op.py": 1,
     "python/sglang/srt/utils/device.py": 7
   },

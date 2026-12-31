@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import contextlib
-import functools
 import logging
 import os
 import time
@@ -34,9 +33,6 @@ from sglang.kernels.ops.speculative.cache_locs import (
 from sglang.kernels.ops.speculative.cache_locs import (
     generate_draft_decode_window_kv_indices,
 )
-
-# Non-TPU backends (triton / CPU) dispatch through the kernel-side ``*_func``
-# wrappers; the ``*_func`` defined below add the TPU torch-native path on top.
 from sglang.kernels.ops.speculative.eagle import (
     fill_accept_out_cache_loc_func as _fill_accept_out_cache_loc_func,
 )
@@ -91,7 +87,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
-    is_tpu,
     is_xpu,
     next_power_of_2,
 )
@@ -103,11 +98,8 @@ from sglang.srt.utils.nvtx_utils import profile_range
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
-# TPU/XLA cannot run the triton kernels; V1 dispatches to torch-native impls.
-_use_torch_native = _is_tpu
 
 if TYPE_CHECKING:
     from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
@@ -132,26 +124,6 @@ logger = logging.getLogger(__name__)
 HostTensor = torch.Tensor | Callable[[], torch.Tensor] | None
 
 
-def _gather_spec_extras_torch(
-    indices: torch.Tensor,
-    topk_p_buf: torch.Tensor,
-    topk_index_buf: torch.Tensor,
-    output_tokens_buf: torch.Tensor,
-    hidden_states_buf: Optional[torch.Tensor],
-):
-    row_indices = indices.to(dtype=torch.int64)
-    return (
-        torch.index_select(topk_p_buf, 0, row_indices),
-        torch.index_select(topk_index_buf, 0, row_indices),
-        torch.index_select(output_tokens_buf, 0, row_indices),
-        (
-            torch.index_select(hidden_states_buf, 0, row_indices)
-            if hidden_states_buf is not None
-            else None
-        ),
-    )
-
-
 def gather_spec_extras_func(
     indices: torch.Tensor,
     topk_p_buf: torch.Tensor,
@@ -159,14 +131,6 @@ def gather_spec_extras_func(
     output_tokens_buf: torch.Tensor,
     hidden_states_buf: Optional[torch.Tensor],
 ):
-    if _use_torch_native:
-        return _gather_spec_extras_torch(
-            indices,
-            topk_p_buf,
-            topk_index_buf,
-            output_tokens_buf,
-            hidden_states_buf,
-        )
     return gather_spec_extras(
         indices,
         topk_p_buf,
@@ -187,47 +151,6 @@ def _route_to_req_to_token_device(
     return host_tensor() if callable(host_tensor) else host_tensor
 
 
-def _assign_req_to_token_pool_torch(
-    req_pool_indices: torch.Tensor,
-    req_to_token: torch.Tensor,
-    start_offset: torch.Tensor,
-    end_offset: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    batch_size: int,
-) -> None:
-    """Pure-Torch request-table update for TPU/XLA."""
-    if batch_size == 0:
-        return
-    device = req_to_token.device
-    req_pool_indices = req_pool_indices[:batch_size].to(device)
-    start_offset = start_offset[:batch_size].to(device)
-    end_offset = end_offset[:batch_size].to(device)
-    out_cache_loc = out_cache_loc.to(device)
-    lengths = end_offset - start_offset
-    max_len = min(
-        int(req_to_token.shape[1]),
-        int(out_cache_loc.numel()) if out_cache_loc.numel() > 0 else 0,
-    )
-    if max_len == 0:
-        return
-    offsets = torch.arange(max_len, device=device, dtype=start_offset.dtype)
-    mask = offsets[None, :] < lengths[:, None]
-    src_starts = torch.cumsum(lengths, dim=0) - lengths
-    src_index = (src_starts[:, None] + offsets[None, :]).clamp(
-        max=out_cache_loc.numel() - 1
-    )
-    dst_index = start_offset[:, None] + offsets[None, :]
-    row_index = req_pool_indices[:, None].expand(batch_size, max_len)
-    dst_index = torch.where(mask, dst_index, torch.zeros_like(dst_index))
-    row_index = torch.where(mask, row_index, torch.zeros_like(row_index))
-    values = torch.where(
-        mask,
-        out_cache_loc[src_index].to(req_to_token.dtype),
-        req_to_token[row_index, dst_index],
-    )
-    req_to_token[row_index, dst_index] = values
-
-
 def assign_req_to_token_pool_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -236,16 +159,6 @@ def assign_req_to_token_pool_func(
     out_cache_loc: torch.Tensor,
     batch_size: int,
 ) -> None:
-    if _use_torch_native:
-        _assign_req_to_token_pool_torch(
-            req_pool_indices,
-            req_to_token,
-            start_offset,
-            end_offset,
-            out_cache_loc,
-            batch_size,
-        )
-        return
     _assign_req_to_token_pool_func(
         req_pool_indices,
         req_to_token,
@@ -320,35 +233,6 @@ def allocate_and_assign_decode_cache(
     return out_cache_loc
 
 
-def _assign_draft_cache_locs_contiguous_torch(
-    req_pool_indices: torch.Tensor,
-    req_to_token: torch.Tensor,
-    seq_lens: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    topk: int,
-    speculative_num_steps: int,
-    *,
-    host_req_pool_indices: HostTensor = None,
-    host_seq_lens: HostTensor = None,
-) -> None:
-    """Torch-native draft-write slot gather for a dense chain."""
-    bs = seq_lens.shape[0]
-    if bs == 0:
-        return
-    rows = _route_to_req_to_token_device(
-        req_to_token, req_pool_indices, host_req_pool_indices
-    ).to(req_to_token.device, dtype=torch.int64)
-    starts = _route_to_req_to_token_device(req_to_token, seq_lens, host_seq_lens).to(
-        req_to_token.device, dtype=torch.int64
-    )
-    width = topk * speculative_num_steps
-    offsets = torch.arange(width, device=req_to_token.device, dtype=torch.int64)
-    gathered = req_to_token[rows[:, None], starts[:, None] + offsets[None, :]]
-    out_cache_loc.view(bs, width).copy_(
-        gathered.to(out_cache_loc.device, dtype=out_cache_loc.dtype)
-    )
-
-
 def assign_draft_cache_locs_contiguous_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -362,25 +246,8 @@ def assign_draft_cache_locs_contiguous_func(
     positions: Optional[torch.Tensor] = None,
     mrope: Optional[torch.Tensor] = None,
 ) -> None:
-    """Gather the draft-write slots for a dense chain.
-
-    ``positions`` / ``mrope`` are CUDA-only outputs the triton kernel also
-    writes (the draft positions of a chain); the torch-native path never gets
-    them since its callers do not prepare them off-device.
-    """
-    if _use_torch_native:
-        assert positions is None and mrope is None
-        _assign_draft_cache_locs_contiguous_torch(
-            req_pool_indices,
-            req_to_token,
-            seq_lens,
-            out_cache_loc,
-            topk,
-            speculative_num_steps,
-            host_req_pool_indices=host_req_pool_indices,
-            host_seq_lens=host_seq_lens,
-        )
-        return
+    """Gather the draft-write slots for a dense chain."""
+    del host_req_pool_indices, host_seq_lens
     # The kernel-side wrapper owns the CPU / triton dispatch.
     _assign_draft_cache_locs_contiguous_func(
         req_pool_indices,
@@ -403,34 +270,6 @@ def assign_extend_cache_locs_kernel_func(
 ) -> None:
     """Fixed-shape ragged gather used for verify and accepted-slot moves."""
     bs = req_pool_indices.shape[0]
-    if _use_torch_native:
-        if bs == 0:
-            return
-        r2t_device = req_to_token.device
-        out_device = out_cache_loc.device
-        cap = out_cache_loc.numel()
-        starts = start_offset.to(r2t_device, dtype=torch.int64)
-        ends = end_offset.to(r2t_device, dtype=torch.int64)
-        rows = req_pool_indices.to(r2t_device, dtype=torch.int64)
-        lengths = (ends - starts).clamp(min=0)
-        inclusive_ends = torch.cumsum(lengths, dim=0)
-        exclusive_starts = inclusive_ends - lengths
-        positions = torch.arange(cap, device=r2t_device, dtype=torch.int64)
-        segments = (
-            (positions[:, None] >= inclusive_ends[None, :])
-            .to(torch.int64)
-            .sum(dim=1)
-            .clamp(max=bs - 1)
-        )
-        columns = (starts[segments] + positions - exclusive_starts[segments]).clamp(
-            min=0, max=req_to_token.shape[1] - 1
-        )
-        gathered = req_to_token[rows[segments], columns].to(
-            out_device, dtype=out_cache_loc.dtype
-        )
-        valid = torch.arange(cap, device=out_device) < inclusive_ends[-1].to(out_device)
-        out_cache_loc.copy_(torch.where(valid, gathered, out_cache_loc))
-        return
     if _is_cpu:
         assign_extend_cache_locs_cpu(
             req_pool_indices,
@@ -465,6 +304,7 @@ def assign_extend_cache_locs_func(
     host_seq_lens: HostTensor = None,
 ) -> torch.Tensor:
     """Allocate and gather verify cache locations on the supported backend."""
+    del host_req_pool_indices, host_seq_lens
     dtype = torch.int32 if _is_npu else torch.int64
     out = torch.zeros(batch_size * draft_token_num, dtype=dtype, device=device)
     if _is_npu:
@@ -472,14 +312,6 @@ def assign_extend_cache_locs_func(
             req_pool_indices, req_to_token, start_offset, end_offset, out
         )
         return out
-    if _use_torch_native:
-        req_pool_indices = _route_to_req_to_token_device(
-            req_to_token, req_pool_indices, host_req_pool_indices
-        )
-        start_offset = _route_to_req_to_token_device(
-            req_to_token, start_offset, host_seq_lens
-        )
-        end_offset = start_offset + draft_token_num
     assign_extend_cache_locs_kernel_func(
         req_pool_indices, req_to_token, start_offset, end_offset, out
     )
@@ -493,17 +325,6 @@ def fill_bonus_tokens_func(
     num_draft_tokens: int,
 ) -> None:
     bs = accept_lens.shape[0]
-    if _use_torch_native:
-        if bs == 0:
-            return
-        indices = (
-            torch.arange(bs, device=accept_lens.device, dtype=torch.int64)
-            * num_draft_tokens
-            + accept_lens.to(torch.int64)
-            - 1
-        )
-        bonus_tokens.copy_(accept_tokens.reshape(-1)[indices].to(bonus_tokens.dtype))
-        return
     _fill_bonus_tokens_func(
         accept_tokens, accept_lens, bonus_tokens, num_draft_tokens, bs
     )
@@ -516,25 +337,6 @@ def fill_accept_out_cache_loc_func(
 ) -> None:
     """Compact accepted source slots to the front, preserving order."""
     size = accept_index.numel()
-    if _use_torch_native:
-        if size == 0:
-            return
-        flat = accept_index.reshape(-1).to(torch.int64)
-        mask = flat != -1
-        mask_i = mask.to(torch.int64)
-        destinations = torch.cumsum(mask_i, dim=0) - mask_i
-        values = out_cache_loc.reshape(-1)[flat.clamp(min=0)].to(
-            accept_out_cache_loc.dtype
-        )
-        discard = torch.full_like(destinations, size)
-        buffer = torch.zeros(
-            size + 1,
-            dtype=accept_out_cache_loc.dtype,
-            device=accept_out_cache_loc.device,
-        )
-        buffer.scatter_(0, torch.where(mask, destinations, discard), values)
-        accept_out_cache_loc.copy_(buffer[:size])
-        return
     _fill_accept_out_cache_loc_func(
         accept_index,
         out_cache_loc,
@@ -1002,48 +804,6 @@ def create_extend_after_decode_spec_info(
     tl.store(bonus_tokens_ptr + pid, bonus_token)
 
 
-def _create_extend_after_decode_spec_info_torch(
-    accept_tokens: torch.Tensor,
-    seq_lens: torch.Tensor,
-    accept_lens: torch.Tensor,
-    positions: torch.Tensor,
-    bonus_tokens: torch.Tensor,
-):
-    """Pure-PyTorch implementation of create_extend_after_decode_spec_info.
-
-    For each request *pid*, compute:
-      - positions[start:start+accept_len] = seq_len - accept_len .. seq_len - 1
-      - bonus_tokens[pid] = accept_tokens[start + accept_len - 1]
-    where start = sum(accept_lens[:pid]).
-    """
-    batch_size = seq_lens.numel()
-    if batch_size == 0:
-        return
-
-    cumsum = torch.cumsum(accept_lens, dim=0)
-
-    # bonus_tokens: last accepted token per request (vectorised, no collisions)
-    bonus_idx = (cumsum - 1).clamp(min=0)
-    bonus_tokens.copy_(accept_tokens[bonus_idx].to(bonus_tokens.dtype))
-
-    total = positions.numel()
-    if total == 0:
-        return
-    flat = torch.arange(total, device=positions.device, dtype=accept_lens.dtype)
-    # Only the first sum(accept_lens) rows are real accepted tokens; the remaining rows
-    # are padding up to the compiled token bucket.
-    real_mask = flat < cumsum[-1]
-    req_id = (flat[:, None] >= cumsum[None, :]).sum(dim=1).clamp(max=batch_size - 1)
-    start_excl = cumsum - accept_lens  # exclusive prefix offset per request
-    within = flat - start_excl[req_id]
-    real_positions = seq_lens[req_id] - accept_lens[req_id] + within
-    positions.copy_(
-        torch.where(real_mask, real_positions, torch.zeros_like(real_positions)).to(
-            positions.dtype
-        )
-    )
-
-
 def create_extend_after_decode_spec_info_func(
     accept_tokens: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -1052,16 +812,6 @@ def create_extend_after_decode_spec_info_func(
     bonus_tokens: torch.Tensor,
     speculative_num_steps: int,
 ):
-    if _use_torch_native:
-        _create_extend_after_decode_spec_info_torch(
-            accept_tokens,
-            seq_lens,
-            accept_lens,
-            positions,
-            bonus_tokens,
-        )
-        return
-
     create_extend_after_decode_spec_info[(len(seq_lens),)](
         accept_tokens,
         seq_lens,
@@ -1182,51 +932,6 @@ def assign_draft_cache_locs(
             )
 
 
-def _assign_draft_cache_locs_torch(
-    req_pool_indices: torch.Tensor,
-    req_to_token: torch.Tensor,
-    seq_lens: torch.Tensor,
-    extend_lens: torch.Tensor,
-    num_new_pages_per_topk: torch.Tensor,
-    out_cache_loc: torch.Tensor,
-    source_cache_loc: torch.Tensor,
-    target_cache_loc: torch.Tensor,
-    last_page_lens_cumsum: torch.Tensor,
-    duplicate_cache_len: int,
-    pool_len: int,
-    topk: int,
-    speculative_num_steps: int,
-    page_size: int,
-    batch_size: int,
-):
-    """Pure-PyTorch implementation of assign_draft_cache_locs for TPU/XLA.
-
-    Currently supports only page_size=1 or topk=1.
-    """
-    if batch_size == 0:
-        return
-
-    if page_size != 1 and topk != 1:
-        raise NotImplementedError(
-            "TPU assign_draft_cache_locs currently supports only "
-            f"page_size=1 or topk=1, got {page_size=} {topk=}."
-        )
-
-    device = req_to_token.device
-    copy_len = topk * speculative_num_steps
-
-    req_pool_indices = req_pool_indices[:batch_size]
-    seq_lens = seq_lens[:batch_size]
-    out_cache_loc = out_cache_loc[: batch_size * copy_len]
-    # Out-of-bounds safety: cols stay within req_to_token.shape[1] because
-    # the KV pool allocator guarantees seq_lens + copy_len <= pool width.
-    offsets = torch.arange(copy_len, device=device, dtype=seq_lens.dtype)
-    rows = req_pool_indices.to(device)[:, None]  # (bs, 1)
-    cols = seq_lens.to(device)[:, None] + offsets[None, :]  # (bs, copy_len)
-    src = out_cache_loc.view(batch_size, copy_len).to(device).to(req_to_token.dtype)
-    req_to_token[rows, cols] = src
-
-
 def assign_draft_cache_locs_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -1244,26 +949,6 @@ def assign_draft_cache_locs_func(
     page_size: int,
     batch_size: int,
 ):
-    if _use_torch_native:
-        _assign_draft_cache_locs_torch(
-            req_pool_indices,
-            req_to_token,
-            seq_lens,
-            extend_lens,
-            num_new_pages_per_topk,
-            out_cache_loc,
-            source_cache_loc,
-            target_cache_loc,
-            last_page_lens_cumsum,
-            duplicate_cache_len,
-            pool_len,
-            topk,
-            speculative_num_steps,
-            page_size,
-            batch_size,
-        )
-        return
-
     assign_draft_cache_locs[(batch_size,)](
         req_pool_indices,
         req_to_token,
@@ -1284,36 +969,7 @@ def assign_draft_cache_locs_func(
     )
 
 
-@functools.lru_cache(maxsize=None)
-def _draft_token_cols(num_draft_tokens: int, device: torch.device) -> torch.Tensor:
-    """Cached ``[1, num_draft_tokens]`` arange (num_draft_tokens is static per run)."""
-    return torch.arange(num_draft_tokens, device=device).unsqueeze(0)
-
-
-def _align_evict_mask_to_page_size_torch(
-    seq_lens: torch.Tensor,
-    evict_mask: torch.Tensor,
-    page_size: int,
-    num_draft_tokens: int,
-):
-    """Vectorized torch equivalent of ``align_evict_mask_to_page_size``."""
-    bs = seq_lens.shape[0]
-    device = evict_mask.device
-    mask2d = evict_mask.view(bs, num_draft_tokens)
-    num_false = (~mask2d).sum(dim=1).to(seq_lens.dtype)  # accepted tokens / req
-    start = (
-        torch.div(seq_lens + num_false - 1, page_size, rounding_mode="floor")
-        * page_size
-        - seq_lens
-    )
-    lo = torch.clamp(start, min=0)
-    hi = torch.clamp(start + page_size, max=num_draft_tokens)
-    cols = _draft_token_cols(num_draft_tokens, device)
-    keep = (cols >= lo.unsqueeze(1)) & (cols < hi.unsqueeze(1))
-    mask2d &= ~keep
-
-
-@torch.compile(dynamic=True, disable=(_is_npu or _is_tpu))
+@torch.compile(dynamic=True, disable=_is_npu)
 def get_src_tgt_cache_loc(
     seq_lens: torch.Tensor,
     out_cache_loc: torch.Tensor,
@@ -1335,7 +991,7 @@ def get_src_tgt_cache_loc(
     return src_cache_loc, tgt_cache_loc, to_free_num_slots
 
 
-@torch.compile(dynamic=True, disable=(_is_npu or _is_tpu or _is_xpu))
+@torch.compile(dynamic=True, disable=(_is_npu or _is_xpu))
 def create_num_accept_tokens_filter(
     num_correct_drafts: torch.Tensor,
     unfinished_index_device: torch.Tensor,
@@ -1369,7 +1025,7 @@ def _select_top_k_tokens_first(
     return input_ids, hidden_states, topk_p, tree_info
 
 
-@torch.compile(dynamic=True, disable=(_is_npu or _is_tpu or _is_xpu))
+@torch.compile(dynamic=True, disable=(_is_npu or _is_xpu))
 def _select_top_k_tokens_later(
     i: int,
     topk_p: torch.Tensor,
@@ -1883,25 +1539,14 @@ def move_accept_tokens_to_target_kvcache(
         device=device,
     )
     accept_out_cache_loc = torch.zeros(size, dtype=torch.int64, device=device)
-    if _use_torch_native:
-        # TPU keeps the req_to_token gather: its torch-native wrapper has no
-        # window-indexed variant.
-        assign_extend_cache_locs_kernel_func(
-            batch.req_pool_indices,
-            batch.req_to_token_pool.req_to_token,
-            batch.seq_lens,
-            batch.seq_lens + num_correct_drafts + 1,
-            tgt_cache_loc,
-        )
-    else:
-        # The targets lead each request's verify window. Read them from that window,
-        # not req_to_token: after verify's read-done the scheduler may hand a finished
-        # request's row to a new request.
-        fill_front_out_cache_loc_func(
-            num_correct_drafts + 1,
-            batch.out_cache_loc,
-            tgt_cache_loc,
-        )
+    # The targets lead each request's verify window. Read them from that window,
+    # not req_to_token: after verify's read-done the scheduler may hand a finished
+    # request's row to a new request.
+    fill_front_out_cache_loc_func(
+        num_correct_drafts + 1,
+        batch.out_cache_loc,
+        tgt_cache_loc,
+    )
     fill_accept_out_cache_loc_func(
         accept_index,
         batch.out_cache_loc,

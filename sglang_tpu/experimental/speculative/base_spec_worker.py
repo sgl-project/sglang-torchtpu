@@ -76,7 +76,6 @@ from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_LEN,
     SIMULATE_ACC_METHOD,
     SIMULATE_ACC_TOKEN_MODE,
-    gather_spec_extras_func,
     prepare_mamba_track_for_verify,
     sample_simulated_acc_len,
 )
@@ -1676,8 +1675,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 future_map.new_seq_lens_buf[indices].cpu()
                 future_map.output_tokens_buf[indices].cpu()
                 if future_map.need_topk:
-                    for tensor in gather_spec_extras_func(
-                        indices,
+                    row_indices = indices.to(dtype=torch.int64)
+                    extra_bufs = (
                         future_map.topk_p_buf,
                         future_map.topk_index_buf,
                         future_map.output_tokens_buf,
@@ -1686,9 +1685,10 @@ class TpuSpecWorker(BaseSpecWorker):
                             if future_map.need_hidden_states
                             else None
                         ),
-                    ):
-                        if tensor is not None:
-                            tensor.cpu()
+                    )
+                    for buf in extra_bufs:
+                        if buf is not None:
+                            torch.index_select(buf, 0, row_indices).cpu()
                 for width, padded_bs in self._live_bucket_widths(bs):
                     if padded_bs != bs:
                         # _pack_decode_result's rows.
