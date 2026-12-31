@@ -200,11 +200,13 @@ def _reduce_update_read_dp_gather(
     read: ResidualReadout = NORM_READOUT,
     update: ResidualUpdate = PLAIN_ADD,
     quant_format: str = "",
+    gathers_input: bool = True,
 ):
     """Attention DP: complete the attention-TP sum if it is owed, write the
     output into the residual and read the FFN input locally, then gather. With
     ``places_cp_shards`` each CP rank puts its shard of the DP group's tokens
-    beside the others' in the group's slot."""
+    beside the others' in the group's slot. ``gathers_input=False`` returns the
+    input on this rank's tokens, for an FFN that exchanges rows itself."""
     _no_quantized_read(quant_format, "_reduce_update_read_dp_gather")
     if gathers_residual:
         residual = update.gather_residual_attn_tp(residual)
@@ -226,6 +228,8 @@ def _reduce_update_read_dp_gather(
         hidden_states, residual = read.update_and_read(
             update, hidden_states, residual, norm
         )
+    if not gathers_input:
+        return hidden_states, residual
     cp_shard_counts = _cp_shard_token_rows(forward_batch) if places_cp_shards else None
     return (
         dp_gather(hidden_states, forward_batch, cp_shard_counts),
@@ -242,6 +246,7 @@ def _dp_gather_sum_read(
     cache=None,
     gathers_residual: bool,
     places_cp_shards: bool = False,
+    gathers_input: bool = True,
     read: ResidualReadout = NORM_READOUT,
     update: ResidualUpdate = PLAIN_ADD,
     quant_format: str = "",
@@ -252,6 +257,13 @@ def _dp_gather_sum_read(
     _no_quantized_read(quant_format, "_dp_gather_sum_read")
     if gathers_residual:
         residual = attn_tp_gather(residual)
+    if not gathers_input:
+        if hidden_states.shape[0] != 0:
+            hidden_states = attention_tensor_model_parallel_all_reduce(hidden_states)
+        hidden_states, residual = read.update_and_read(
+            update, hidden_states, residual, norm
+        )
+        return hidden_states, residual
     if _is_tpu:
         # Rank-uniform form of the `attn_tp_rank == 0` add below: a rank conditional
         # traces divergent graphs and drops the collective on ranks whose graph lacks

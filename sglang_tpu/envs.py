@@ -1011,6 +1011,8 @@ class TpuEnvs:
 
     # Fused EP MoE v2: opt-in lossy INT4 dispatch wire quantization (1 = on).
     SGLANG_TPU_FUSED_EP_MOE_DISPATCH_INT4 = EnvInt(0)
+    # GLM LoopLM fused EP MoE shared-expert placement ("tp" or "replicated").
+    SGLANG_TPU_GLM_LOOP_PREFILL_FUSED_MOE_SHARED = EnvStr("tp")
 
 
 envs = TpuEnvs()
