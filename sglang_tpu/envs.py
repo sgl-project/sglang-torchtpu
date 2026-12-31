@@ -1009,6 +1009,9 @@ class TpuEnvs:
     # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
     SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
 
+    # Opt-in SparseCore u32 column-half-packed bf16 combine for fused MoE.
+    SGLANG_TPU_FUSED_MOE_U32_COMBINE = EnvBool(False)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
