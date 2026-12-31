@@ -191,5 +191,87 @@ class TestDFlashDraftBackendResolution(CustomTestCase):
             )
 
 
+class TestResolveDraftWorkerAttentionBackendOOT(CustomTestCase):
+    """Runtime draft-worker backend resolution honors OOT platform defaults."""
+
+    def _call(
+        self,
+        *,
+        draft_backend=None,
+        target_backends=(None, None),
+        algo_label=None,
+        speculative_algorithm="DSPARK",
+        platform=None,
+    ):
+        from sglang.srt.speculative import draft_worker_common
+
+        spec = SimpleNamespace(
+            speculative_draft_attention_backend=draft_backend,
+            speculative_algorithm=speculative_algorithm,
+        )
+        with (
+            patch.object(
+                draft_worker_common, "current_platform", platform or _platform()
+            ),
+            patch.object(draft_worker_common, "get_spec", return_value=spec),
+            patch.object(
+                draft_worker_common, "attention_backends", return_value=target_backends
+            ),
+            patch.object(
+                draft_worker_common,
+                "get_platform",
+                return_value=SimpleNamespace(is_xpu=False),
+            ),
+        ):
+            return draft_worker_common.resolve_draft_worker_attention_backend(
+                algo_label=algo_label
+            )
+
+    def test_unset_or_unsupported_backend_falls_back_to_oot_default(self):
+        platform = _platform(
+            default_backend="pallas_tpu_rpa_v3",
+            supported_backends={"pallas_tpu_rpa_v3", "pallas_tpu_mla"},
+        )
+        self.assertEqual(
+            self._call(target_backends=(None, None), platform=platform),
+            "pallas_tpu_rpa_v3",
+        )
+        self.assertEqual(
+            self._call(
+                target_backends=("pallas_tpu_mla_sparse", "pallas_tpu_mla_sparse"),
+                platform=platform,
+            ),
+            "pallas_tpu_rpa_v3",
+        )
+        platform.get_default_speculative_draft_attention_backend.assert_called_with(
+            "DSPARK"
+        )
+
+    def test_supported_oot_backend_outside_builtin_choices_is_preserved(self):
+        platform = _platform(
+            default_backend="custom_default",
+            supported_backends={"custom_default", "custom_mla"},
+        )
+        self.assertEqual(
+            self._call(
+                draft_backend="custom_mla",
+                algo_label="DFLASH",
+                speculative_algorithm="DFLASH",
+                platform=platform,
+            ),
+            "custom_mla",
+        )
+
+    def test_unimplemented_oot_default_falls_back_to_builtin(self):
+        platform = _platform()
+        platform.get_default_speculative_draft_attention_backend.side_effect = (
+            NotImplementedError
+        )
+        self.assertEqual(
+            self._call(target_backends=(None, None), platform=platform),
+            "flashinfer",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
