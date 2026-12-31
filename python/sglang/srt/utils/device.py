@@ -1224,9 +1224,6 @@ def get_device(device_id: Optional[int] = None) -> str:
 
 @lru_cache(maxsize=1)
 def get_device_count() -> int:
-    if is_tpu():
-        return 0
-
     if hasattr(torch, "mps") and torch.mps.is_available():
         try:
             return torch.mps.device_count()

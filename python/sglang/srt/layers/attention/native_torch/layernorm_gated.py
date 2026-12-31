@@ -10,8 +10,26 @@ class RMSNormGated(nn.Module):
     ``weight`` param name matches so checkpoint loading is unchanged.
     """
 
-    def __init__(self, hidden_size, eps=1e-6, activation="silu", dtype=None):
+    def __init__(
+        self,
+        hidden_size,
+        eps=1e-6,
+        activation="silu",
+        group_size=None,
+        norm_before_gate=True,
+        dtype=None,
+    ):
         super().__init__()
+        # Accepted for constructor parity with FLA's RMSNorm so callers don't
+        # need a platform branch; only ungrouped norm-before-gate is implemented.
+        if group_size is not None:
+            raise NotImplementedError(
+                f"RMSNormGated group_size={group_size!r} not supported (only None)"
+            )
+        if not norm_before_gate:
+            raise NotImplementedError(
+                "RMSNormGated norm_before_gate=False not supported"
+            )
         # Qwen3.8 calls the same SiLU gate "swish", as accepted by FLA; Qwen4-Exp
         # gates with sigmoid. Guard other activations rather than silently
         # applying no gate — that would be a subtle correctness bug.

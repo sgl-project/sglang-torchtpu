@@ -2934,7 +2934,11 @@ class TestDraftRankInputVocabBounds(CustomTestCase):
             patch.object(
                 vocab_parallel_embedding,
                 "get_masked_input_and_mask",
-                vocab_parallel_embedding.get_masked_input_and_mask.__wrapped__,
+                getattr(
+                    vocab_parallel_embedding.get_masked_input_and_mask,
+                    "__wrapped__",
+                    vocab_parallel_embedding.get_masked_input_and_mask,
+                ),
             )
         )
 

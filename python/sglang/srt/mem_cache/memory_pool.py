@@ -107,7 +107,6 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
-    is_tpu,
     is_xpu,
     next_power_of_2,
 )
@@ -135,7 +134,6 @@ GB = 1024 * 1024 * 1024
 _MAMBA_TEMPORAL_COPY_CHUNK_BYTES = 64 * 1024 * 1024
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
 _cpu_has_amx_support = cpu_has_amx_support()

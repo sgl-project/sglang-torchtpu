@@ -267,7 +267,6 @@ from sglang.srt.utils.nvtx_utils import profile_range
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 _is_npu = is_npu()
-_is_tpu = current_platform.is_tpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu_arm64 = is_host_cpu_arm64()
 
@@ -1380,7 +1379,7 @@ class ModelRunner:
         self.pre_model_load_memory = bootstrap.measure_pre_model_load_memory(
             device=self.device, is_draft_worker=self.is_draft_worker
         )
-        if self.device == "tpu" and not self.is_draft_worker:
+        if not self.is_draft_worker:
             # The existing memory reduction has already waited for every target rank.
             self.post_sync_startup_begin = time.perf_counter()
         # Draft forwards run without the pipeline scope the draft is built in,

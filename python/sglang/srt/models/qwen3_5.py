@@ -161,7 +161,6 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
-    is_tpu,
     is_xpu,
     use_intel_amx_backend,
 )
@@ -170,7 +169,6 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-_is_tpu = is_tpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
@@ -520,25 +518,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             if self.output_gate_type is not None
             else {}
         )
-        if _is_tpu:
-            # The pure-torch norm is always norm-before-gate and ungrouped, and
-            # takes no device arg (torch.get_device_module() has no TPU
-            # current_device), so those FLA-only kwargs are dropped here.
-            self.norm = RMSNormGated(
-                self.head_v_dim,
-                eps=self.layer_norm_epsilon,
-                dtype=config.torch_dtype,
-                **_gate_act,
-            )
-        else:
-            self.norm = RMSNormGated(
-                self.head_v_dim,
-                eps=self.layer_norm_epsilon,
-                group_size=None,
-                norm_before_gate=True,
-                dtype=config.torch_dtype,
-                **_gate_act,
-            )
+        self.norm = RMSNormGated(
+            self.head_v_dim,
+            eps=self.layer_norm_epsilon,
+            group_size=None,
+            norm_before_gate=True,
+            dtype=config.torch_dtype,
+            **_gate_act,
+        )
 
         self.out_proj = RowParallelLinear(
             self.value_dim,
@@ -1054,8 +1041,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             z = None
             b = projected_states_ba
             a = projected_states_ba
-        # TPU has no Triton; fall through to the pure-torch split below.
-        elif use_fused_contiguous_unpack and not _is_tpu:
+        # Platforms without Triton (and without the CPU sgl_kernel override)
+        # fall through to the pure-torch split below.
+        elif use_fused_contiguous_unpack and (
+            current_platform.capabilities.supports_triton or _is_cpu
+        ):
             if _is_cpu:
                 num_k_heads_tp = self.num_k_heads // self.attn_tp_size
                 num_v_heads_tp = self.num_v_heads // self.attn_tp_size
@@ -1738,8 +1728,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             elif _is_npu:
                 gate_val = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = npu_fused_sigmoid_mul(attn_output, gate_val.contiguous())
-            elif _is_tpu:
-                # TPU has no Triton fused_sigmoid_mul.
+            elif not current_platform.capabilities.supports_triton and not _is_cpu:
+                # Platforms without Triton (or the CPU override) use pure torch.
                 gate_val = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate_val)
             else:

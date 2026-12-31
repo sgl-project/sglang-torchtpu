@@ -119,7 +119,6 @@ from sglang.srt.utils import (
     is_hip,
     is_musa,
     is_npu,
-    is_tpu,
     is_xpu,
     log_info_on_rank0,
     print_info_once,
@@ -140,7 +139,6 @@ _is_musa = is_musa()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
-_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()

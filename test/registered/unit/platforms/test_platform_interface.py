@@ -1105,6 +1105,98 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
             _ = plat_mod.nonexistent_attribute
 
 
+class TestGetGpuCount(CustomTestCase):
+    """Tests for sglang.test.test_utils.get_gpu_count positive device predicates."""
+
+    _PREDICATES = (
+        "is_cpu",
+        "is_cuda",
+        "is_hip",
+        "is_xpu",
+        "is_npu",
+        "is_musa",
+        "is_mlu",
+        "is_mps",
+        "is_hpu",
+    )
+
+    def _patch_predicates(self, test_utils_mod, active: str | None = None):
+        return [
+            patch.object(test_utils_mod, name, return_value=(name == active))
+            for name in self._PREDICATES
+        ]
+
+    def test_cuda_uses_torch_cuda_device_count(self):
+        from contextlib import ExitStack
+
+        from sglang.test import test_utils as test_utils_mod
+
+        with ExitStack() as stack:
+            for ctx in self._patch_predicates(test_utils_mod, active="is_cuda"):
+                stack.enter_context(ctx)
+            stack.enter_context(
+                patch.object(torch.cuda, "device_count", return_value=4)
+            )
+            accel = stack.enter_context(
+                patch.object(torch.accelerator, "device_count", return_value=99)
+            )
+            self.assertEqual(test_utils_mod.get_gpu_count(), 4)
+            accel.assert_not_called()
+
+    def test_other_gpu_accelerators_use_torch_accelerator_device_count(self):
+        from contextlib import ExitStack
+
+        from sglang.test import test_utils as test_utils_mod
+
+        for active in self._PREDICATES[2:]:
+            with self.subTest(active=active), ExitStack() as stack:
+                for ctx in self._patch_predicates(test_utils_mod, active=active):
+                    stack.enter_context(ctx)
+                stack.enter_context(
+                    patch.object(torch.accelerator, "device_count", return_value=2)
+                )
+                self.assertEqual(test_utils_mod.get_gpu_count(), 2)
+
+    def test_cpu_tpu_and_unknown_oot_return_zero_without_touching_accelerator(self):
+        from contextlib import ExitStack
+
+        from sglang.test import test_utils as test_utils_mod
+
+        with ExitStack() as stack:
+            for ctx in self._patch_predicates(test_utils_mod, active=None):
+                stack.enter_context(ctx)
+            accel = stack.enter_context(
+                patch.object(
+                    torch.accelerator,
+                    "device_count",
+                    side_effect=AssertionError("must not query accelerator on CPU/TPU"),
+                )
+            )
+            self.assertEqual(test_utils_mod.get_gpu_count(), 0)
+            accel.assert_not_called()
+
+    def test_cpu_engine_override_takes_precedence_over_cuda(self):
+        from contextlib import ExitStack
+
+        from sglang.test import test_utils as test_utils_mod
+
+        with ExitStack() as stack:
+            for ctx in self._patch_predicates(test_utils_mod, active="is_cuda"):
+                stack.enter_context(ctx)
+            stack.enter_context(
+                patch.object(test_utils_mod, "is_cpu", return_value=True)
+            )
+            cuda_count = stack.enter_context(
+                patch.object(
+                    torch.cuda,
+                    "device_count",
+                    side_effect=AssertionError("must not query CUDA under CPU engine"),
+                )
+            )
+            self.assertEqual(test_utils_mod.get_gpu_count(), 0)
+            cuda_count.assert_not_called()
+
+
 if __name__ == "__main__":
     import unittest
 

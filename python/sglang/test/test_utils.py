@@ -42,7 +42,14 @@ from sglang.srt.utils import (
     get_bool_env_var,
     get_device,
     is_blackwell,
+    is_cpu,
     is_cuda,
+    is_hip,
+    is_hpu,
+    is_mlu,
+    is_mps,
+    is_musa,
+    is_npu,
     is_xpu,
     kill_process_tree,
     retry,
@@ -2816,13 +2823,21 @@ def intel_amx_benchmark(extra_args=None, min_throughput=None):
 
 
 def get_gpu_count():
-    if get_device() in ("cpu", "tpu"):
-        gpu_count = 0
-    elif is_cuda():
-        gpu_count = torch.cuda.device_count()
-    else:
-        gpu_count = torch.accelerator.device_count()
-    return gpu_count
+    if is_cpu():
+        return 0
+    if is_cuda():
+        return torch.cuda.device_count()
+    if (
+        is_hip()
+        or is_xpu()
+        or is_npu()
+        or is_musa()
+        or is_mlu()
+        or is_mps()
+        or is_hpu()
+    ):
+        return torch.accelerator.device_count()
+    return 0
 
 
 def empty_gpu_cache():

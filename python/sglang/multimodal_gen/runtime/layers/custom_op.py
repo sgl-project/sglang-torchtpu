@@ -119,8 +119,6 @@ class CustomOp(nn.Module):
             return self.forward_xpu
         elif platform.is_musa():
             return self.forward_musa
-        elif platform.is_tpu():
-            return self.forward_tpu
         elif platform.is_cpu():
             return self.forward_cpu
         else:

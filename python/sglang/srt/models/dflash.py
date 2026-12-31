@@ -61,6 +61,7 @@ from sglang.srt.models.utils import (
     bind_or_assign,
     keeps_no_quant_config,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
@@ -78,13 +79,11 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
     is_npu,
-    is_tpu,
 )
 from sglang.srt.utils.device import get_compiler_backend
 
 _is_cuda = is_cuda()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 if _is_npu:
     from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
 _is_gfx95 = is_hip() and is_gfx95_supported()
@@ -425,7 +424,8 @@ class DFlashAttention(nn.Module):
         self.scaling = head_dim**-0.5
         rotary = self.rotary_emb
         self.use_table_qk_norm_rope = (
-            not (_is_npu or _is_tpu)
+            current_platform.capabilities.supports_triton
+            and not _is_npu
             and not self.use_gemma_norm
             and hasattr(rotary, "cos_sin_cache")
             and getattr(rotary, "rotary_dim", None) == head_dim

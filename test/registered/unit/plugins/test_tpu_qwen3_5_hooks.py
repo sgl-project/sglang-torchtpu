@@ -89,7 +89,6 @@ def _build_gdn_layer(cfg, tp_size: int, tp_rank: int):
     with (
         get_context().override_server_args(tp_size=tp_size),
         rc.get_parallel().override(tp_rank=tp_rank, attn_tp_rank=tp_rank),
-        patch.object(qwen3_5_mod, "_is_tpu", True),
         patch.object(qwen3_5_mod, "_is_cpu", False),
         torch.no_grad(),
     ):

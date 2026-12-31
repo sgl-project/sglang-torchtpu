@@ -12,6 +12,7 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
     vocab_parallel_embedding as fused_vocab_parallel_embedding,
 )
+from sglang.srt.compilation.helper_compile import maybe_compile
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
@@ -138,7 +139,7 @@ class VocabParallelEmbeddingShardIndices:
         assert self.num_added_elements <= self.num_added_elements_padded
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu or _is_tpu)
+@maybe_compile(dynamic=True, backend=get_compiler_backend(), disable=_is_npu)
 def get_masked_input_and_mask(
     input_: torch.Tensor,
     org_vocab_start_index: int,

@@ -840,12 +840,17 @@ class TestMiniMaxH3FullLoopPlatform(CustomTestCase):
             "is_out_of_tree",
         )
         past_gate = RuntimeError("past the platform gate")
-        for is_tpu, error in ((True, "past the platform gate"), (False, "requires")):
-            platform = Mock(**{f"{name}.return_value": False for name in listed})
-            platform.is_tpu.return_value = is_tpu
-            platform.get_local_torch_device.side_effect = past_gate
+        tpu_platform = TpuOOTPlatform()
+        self.assertTrue(tpu_platform.is_out_of_tree())
+        unlisted_platform = Mock(**{f"{name}.return_value": False for name in listed})
+        unlisted_platform.get_local_torch_device.side_effect = past_gate
+        for platform, error in (
+            (tpu_platform, "past the platform gate"),
+            (unlisted_platform, "requires"),
+        ):
             with (
                 patch.object(denoising, "current_platform", platform),
+                patch.object(platform, "get_local_torch_device", side_effect=past_gate),
                 patch.object(denoising, "_resolve_full_loop_context"),
                 self.assertRaisesRegex(RuntimeError, error),
             ):
