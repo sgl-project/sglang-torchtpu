@@ -11,8 +11,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
+import functools
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -99,6 +101,34 @@ class TestSplitRows(CustomTestCase):
         verify = self._backend(32, decode_query_size=8)
         self.assertEqual(self._rows(verify, 4096), 0)
 
+    def test_pooled_verify_splits_by_request_blocks(self):
+        # GLM-5.3-Flash verify at TP8: 4 rows per request, windows of whole
+        # 4-request blocks (16 rows); one window holding every row stays unsplit.
+        backend = self._backend(8, decode_query_size=4)
+        backend._kpool = 4
+        for num_tokens, rows in (
+            (128, 16),
+            (96, 16),
+            (64, 16),
+            (32, 16),
+            (16, 0),
+            (4, 0),
+        ):
+            with self.subTest(T=num_tokens):
+                self.assertEqual(self._rows(backend, num_tokens, extend=False), rows)
+        backend.forward_metadata.decode_query_size = 8
+        self.assertEqual(self._rows(backend, 256, extend=False), 32)
+        self.assertEqual(self._rows(backend, 32, extend=False), 0)
+        # 2 rows per request: 8-row blocks, but windows stay at 16 rows or more.
+        backend.forward_metadata.decode_query_size = 2
+        self.assertEqual(self._rows(backend, 64, extend=False), 16)
+        self.assertEqual(self._rows(backend, 16, extend=False), 0)
+
+    def test_unpooled_verify_stays_unsplit(self):
+        backend = self._backend(8, decode_query_size=4)
+        backend._kpool = 1
+        self.assertEqual(self._rows(backend, 128, extend=False), 0)
+
     def test_off_without_a_group(self):
         backend = self._backend(32)
         backend._idx_split_group = None
@@ -106,6 +136,76 @@ class TestSplitRows(CustomTestCase):
         # Built without __init__ at all (as other tests do): no split.
         bare = TpuPallasSparseMlaAttnBackend.__new__(TpuPallasSparseMlaAttnBackend)
         self.assertEqual(self._rows(bare, 4096), 0)
+
+
+class TestVerifySplitOp(CustomTestCase):
+    """A pooled verify batch reaches the split op with its rows per request."""
+
+    def test_verify_rows_go_to_the_split_op(self):
+        num_tokens, rows, n_pick = 96, 16, 512
+        split_op = MagicMock(return_value=torch.zeros(rows, n_pick, dtype=torch.int32))
+        backend = SimpleNamespace(
+            _idx_split_group=SimpleNamespace(world_size=8, all_reduce=lambda t: t),
+            _idx_split_size=8,
+            _kpool=4,
+            _topk=2048,
+            _kpool_width=2051,
+            _dcp=1,
+            raw_ring_pages_cnt=0,
+            _index_topk_split_op=split_op,
+            _kpool_expand_op=MagicMock(return_value="rows"),
+            forward_metadata=SimpleNamespace(
+                kv_lens="kv_lens",
+                page_indices="page_indices",
+                cu_q_lens="cu_q_lens",
+                distribution="distribution",
+                decode_query_size=4,
+                segments="all",
+            ),
+            token_to_kv_pool=SimpleNamespace(
+                get_index_key_cache=lambda layer_id: f"index{layer_id}",
+                get_kpool_raw_cache=lambda layer_id: f"raw{layer_id}",
+            ),
+        )
+        for name in (
+            "_kv_lens",
+            "_raw_ring_args",
+            "_indexer_split_rows",
+            "_verify_split_rows",
+            "_index_topk_kpool_token_split",
+        ):
+            setattr(
+                backend,
+                name,
+                functools.partial(
+                    getattr(TpuPallasSparseMlaAttnBackend, name), backend
+                ),
+            )
+        q = torch.zeros(num_tokens, 1)
+        with patch(
+            "sglang.srt.layers.dp_attention._rank_tensor",
+            return_value=torch.tensor(0),
+        ):
+            out = TpuPallasSparseMlaAttnBackend.index_topk_kpool(
+                backend,
+                forward_batch=SimpleNamespace(
+                    spec_info=None, forward_mode=SimpleNamespace()
+                ),
+                layer_id=2,
+                query=q,
+                key=q,
+                gate=q,
+                head_weights=q,
+                ape=q,
+                weight_scale=1.0,
+                kpool=4,
+            )
+        self.assertEqual(out, "rows")
+        args = split_op.call_args.args
+        # (..., max_query_length, row_count, raw_ring_pages_cnt, decode_query_size)
+        self.assertEqual(args[-4:], (4, rows, 0, 4))
+        picked = backend._kpool_expand_op.call_args.args[0]
+        self.assertEqual(tuple(picked.shape), (num_tokens, n_pick))
 
 
 if __name__ == "__main__":

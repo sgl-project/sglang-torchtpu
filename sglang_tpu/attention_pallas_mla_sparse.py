@@ -351,6 +351,13 @@ def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
 # on the row count below 32), so rows could be ordered or tie-broken
 # differently. The split is skipped there.
 _TOKEN_SPLIT_MIN_ROWS_PER_RANK = 32
+# Requests per block of the indexer's batched decode pass (streamindex_topk's
+# decode_req_batch_size, which raises on a window that cuts a block).
+_INDEXER_DECODE_REQUESTS = 4
+# Fewest rows per rank of a verify token split: _pick_partition widens the
+# SparseCore top-k's partition below 16 rows (max_p = 32 // rows > 2), so the
+# split keeps windows at 16 rows or more, like the unsplit call's partition.
+_VERIFY_SPLIT_MIN_ROWS = 16
 
 
 def _assemble_split_rows(
@@ -664,10 +671,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # getattr: tests build the backend without __init__.
         if getattr(self, "_idx_split_group", None) is None:
             return 0
+        decode_query_size = self.forward_metadata.decode_query_size
+        if decode_query_size > 1:
+            return self._verify_split_rows(num_tokens, decode_query_size)
         if not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed():
-            return 0  # decode, idle, target verify, draft extend
-        if self.forward_metadata.decode_query_size != 1:
-            return 0
+            return 0  # decode, idle
         if num_tokens < self._idx_split_min_tokens:
             return 0
         tp = self._idx_split_size
@@ -678,6 +686,25 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if rows < _TOKEN_SPLIT_MIN_ROWS_PER_RANK:
             return 0
         return rows
+
+    def _verify_split_rows(self, num_tokens: int, decode_query_size: int) -> int:
+        """Rows per rank of a verify or draft-extend batch (decode_query_size
+        rows per request) for the pooled indexer's token split, or 0.
+
+        Unsplit, every rank scores and selects every row, and at long contexts
+        that is most of the indexer's time. A window holds whole blocks of the
+        scoring kernel's batched decode pass and at least
+        _VERIFY_SPLIT_MIN_ROWS rows: the SparseCore top-k then picks the same
+        partition as for the unsplit batch (as for 32 or more rows).
+        """
+        if getattr(self, "_kpool", 1) <= 1:
+            return 0
+        block = _INDEXER_DECODE_REQUESTS * decode_query_size
+        step = -(-_VERIFY_SPLIT_MIN_ROWS // block) * block
+        rows = -(-num_tokens // self._idx_split_size)  # ceil
+        rows = -(-rows // step) * step
+        # One rank holding every row splits nothing and adds the all-reduce.
+        return rows if rows < num_tokens else 0
 
     def _attention_split_rows(
         self, forward_batch: ForwardBatch, num_tokens: int
@@ -1149,6 +1176,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             _kpool_query_bound(metadata, num_tokens=num_tokens),
             split_rows,
             raw_ring_pages_cnt,
+            metadata.decode_query_size,
         )  # i32[split_rows, topk // kpool]
         if self._attention_split_rows(
             forward_batch, num_tokens

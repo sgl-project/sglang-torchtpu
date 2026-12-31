@@ -127,7 +127,10 @@ class TpuEnvs:
     # way, and the ranks exchange their rows' picked pools ([T, topk // kpool])
     # and expand them to tokens afterwards. No cap on the rows per rank (the
     # all-reduce buffer, [attn_tp, rows, topk] int32 per DSA layer, grows with
-    # the chunk); decode and verify keep the replicated path.
+    # the chunk); decode keeps the replicated path. The pooled indexer's verify
+    # and draft-extend batches split by whole blocks of 4 requests whatever
+    # their size (attention_pallas_mla_sparse._verify_split_rows); this floor
+    # does not apply to them.
     SGLANG_TPU_DSA_INDEXER_TOKEN_SPLIT_MIN_TOKENS = EnvInt(1024)
     # Sparse MLA, on top of the indexer token split: each rank attends only the
     # rows it selected, with every head, so each selected cache row is gathered

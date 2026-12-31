@@ -580,7 +580,8 @@ def build_dsa_kpool_topk_split_op():
     and returns their picked pools, ``i32[row_count, topk // kpool]``. The
     backend puts the ranks' slices together, then ``dsa_kpool_expand`` turns
     the pools into token rows. A separate op, so the default path's op and its
-    compiled programs do not change.
+    compiled programs do not change. ``decode_query_size`` is the rows per
+    request of a verify or draft-extend batch, as for ``dsa_kpool_topk``.
     """
     global _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP
     if _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP is not None:
@@ -614,6 +615,7 @@ def build_dsa_kpool_topk_split_op():
         max_query_length: int,
         row_count: int,
         raw_ring_pages_cnt: int,
+        decode_query_size: int,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         return kpool_indexer_step(
             query,
@@ -630,6 +632,7 @@ def build_dsa_kpool_topk_split_op():
             weight_scale=weight_scale,
             topk=topk,
             kpool=kpool,
+            decode_query_size=decode_query_size,
             max_query_length=max_query_length or None,
             row_start=row_start,
             row_count=row_count,
@@ -649,6 +652,7 @@ def build_dsa_kpool_topk_split_op():
             "max_query_length",
             "row_count",
             "raw_ring_pages_cnt",
+            "decode_query_size",
         ),
         donate_argnums=(raw_argnum, pooled_argnum),
         input_output_aliases={raw_argnum: 1, pooled_argnum: 2},
@@ -680,6 +684,7 @@ def build_dsa_kpool_topk_split_op():
         max_query_length: int,
         row_count: int,
         raw_ring_pages_cnt: int = 0,
+        decode_query_size: int = 1,
     ) -> torch.Tensor:
         # See build_dsa_index_topk_op: JAX needs the TPU info to compile here.
         with tpu_info_for_cpu_export():
@@ -703,6 +708,7 @@ def build_dsa_kpool_topk_split_op():
                 max_query_length,
                 row_count,
                 raw_ring_pages_cnt,
+                decode_query_size,
             )
         return picked
 
