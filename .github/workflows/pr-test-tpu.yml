@@ -301,6 +301,7 @@ jobs:
       # Most unit tests are registered chips=1 and run four at a time, each
       # pinned to one chip of the slice. Whole-node tests follow sequentially.
       tpu_chip_workers: 4
+      persistent_tier3: true
     permissions:
       contents: read
       id-token: write
