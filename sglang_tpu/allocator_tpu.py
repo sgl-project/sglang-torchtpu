@@ -48,6 +48,27 @@ _ALLOC_DECODE_FAST_PATH = tpu_envs.SGLANG_TPU_ALLOC_DECODE_FAST_PATH.get()
 _MIN_CONTIGUOUS_PAGES = 4
 _STAGED_MERGE_THRESHOLD = 64
 
+# For decode pre-alloc and small extend batches (bs <= 32), write slots directly
+# into out_indices using a cached [0..page_size-1] offset vector. This avoids
+# allocating 12 O(total_tokens) int64 intermediates (at 600k tokens each temp is
+# ~4.8 MiB, exceeding glibc M_MMAP_THRESHOLD and triggering 8-rank mmap/munmap
+# storms on TP8 decode).
+_ALLOC_EXTEND_SMALL_BS = 32
+_PAGE_OFFSETS_CACHE: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+
+# In _try_pop_contiguous_pages fallback, switch from per-run Python slicing to
+# vectorized gather/mask once the selected run count exceeds this threshold.
+_CONTIGUOUS_VECTORIZE_RUN_THRESHOLD = 32
+
+
+def _page_offsets(page_size: int, dtype: torch.dtype) -> torch.Tensor:
+    key = (page_size, dtype)
+    offsets = _PAGE_OFFSETS_CACHE.get(key)
+    if offsets is None:
+        offsets = torch.arange(page_size, dtype=dtype, device="cpu")
+        _PAGE_OFFSETS_CACHE[key] = offsets
+    return offsets
+
 
 def alloc_extend_vectorized_cpu(
     prefix_lens: torch.Tensor,
@@ -72,6 +93,62 @@ def alloc_extend_vectorized_cpu(
     Request 0 gets [23, 40, 41, 42, 43, 108], request 1 gets [140, 141],
     and request 2 gets [49, 50, 51]. Free page 42 is unused.
     """
+    bs = int(prefix_lens.numel())
+    if bs == 0:
+        return
+
+    if bs <= _ALLOC_EXTEND_SMALL_BS and out_indices.is_contiguous():
+        out_dtype = out_indices.dtype
+        offsets = _page_offsets(page_size, out_dtype)
+        free_pages_out = (
+            free_pages if free_pages.dtype == out_dtype else free_pages.to(out_dtype)
+        )
+        prefix_list = prefix_lens.tolist()
+        seq_list = seq_lens.tolist()
+        last_loc_list = last_loc.tolist()
+        pos = 0
+        page_cursor = 0
+        for p, s, ll in zip(prefix_list, seq_list, last_loc_list):
+            ext = s - p
+            if ext <= 0:
+                continue
+            rem_in_page = (-p) % page_size
+            n1 = ext if ext < rem_in_page else rem_in_page
+            if n1 > 0:
+                torch.add(
+                    offsets[:n1],
+                    ll + 1,
+                    out=out_indices[pos : pos + n1],
+                )
+                pos += n1
+            rem = ext - n1
+            n_full = rem // page_size
+            if n_full > 0:
+                full_tokens = n_full * page_size
+                bases = (
+                    free_pages_out[page_cursor : page_cursor + n_full]
+                    .mul(page_size)
+                    .unsqueeze(1)
+                )
+                torch.add(
+                    bases,
+                    offsets,
+                    out=out_indices[pos : pos + full_tokens].view(n_full, page_size),
+                )
+                pos += full_tokens
+                page_cursor += n_full
+            n3 = rem - n_full * page_size
+            if n3 > 0:
+                base3 = int(free_pages_out[page_cursor]) * page_size
+                torch.add(
+                    offsets[:n3],
+                    base3,
+                    out=out_indices[pos : pos + n3],
+                )
+                pos += n3
+                page_cursor += 1
+        return
+
     prefix_lens = prefix_lens.to(torch.int64)
     seq_lens = seq_lens.to(torch.int64)
     last_loc = last_loc.to(torch.int64)
@@ -244,10 +321,15 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self._mark_handed_out(out_pages)
 
         # Expand to per-token indices on CPU, uploading only for device consumers.
-        out_indices = (
-            out_pages[:, None] * self.page_size
-            + torch.arange(self.page_size, dtype=torch.int32)
-        ).reshape(-1)
+        if num_pages == 0:
+            out_indices = torch.empty((0,), dtype=torch.int32, device="cpu")
+        else:
+            out_indices = torch.empty((need_size,), dtype=torch.int32, device="cpu")
+            torch.add(
+                out_pages.mul(self.page_size).unsqueeze(1),
+                _page_offsets(self.page_size, torch.int32),
+                out=out_indices.view(num_pages, self.page_size),
+            )
         return (
             out_indices
             if return_host
@@ -529,14 +611,32 @@ def _try_pop_contiguous_pages(
         return free_pages[s:e], torch.cat((free_pages[:s], free_pages[e:]))
 
     # No single run fits: take the minimum prefix of longest runs via
-    # cumsum/searchsorted, then slice picked & kept intervals (no boolean mask).
+    # cumsum/searchsorted. For heavily fragmented pools (> 32 runs), vectorize
+    # the gather and remaining-pool filter to avoid thousands of small slices.
     order = torch.argsort(lengths, descending=True, stable=True)
     cum = torch.cumsum(lengths[order], 0)
     m = int(torch.searchsorted(cum, num_pages)) + 1
     sel = order[:m]
-    sel_starts = starts[sel].tolist()
+    sel_starts_t = starts[sel]
     sel_lens = lengths[sel].clone()
     sel_lens[-1] -= int(cum[m - 1]) - num_pages
+
+    if m > _CONTIGUOUS_VECTORIZE_RUN_THRESHOLD:
+        run_out_starts = torch.cumsum(sel_lens, 0) - sel_lens
+        within = torch.arange(num_pages, dtype=torch.int64) - torch.repeat_interleave(
+            run_out_starts, sel_lens, output_size=num_pages
+        )
+        picked_idx = (
+            torch.repeat_interleave(sel_starts_t, sel_lens, output_size=num_pages)
+            + within
+        )
+        picked = free_pages[picked_idx]
+        taken_mask = torch.zeros(n, dtype=torch.bool)
+        taken_mask[picked_idx] = True
+        remaining = free_pages[~taken_mask]
+        return picked, remaining
+
+    sel_starts = sel_starts_t.tolist()
     sel_lens_list = sel_lens.tolist()
 
     picked = torch.cat(
