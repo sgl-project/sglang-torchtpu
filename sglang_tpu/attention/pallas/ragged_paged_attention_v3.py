@@ -30,6 +30,7 @@ from enum import Enum
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -103,15 +104,15 @@ class RpaCase(Enum):
 
 
 def ref_ragged_paged_attention(
-    queries: jax.Array,  # [padded_num_tokens, num_q_heads, head_dim]
-    k_pages: jax.Array,  # [total_num_pages, page_size, num_kv_heads, head_dim]
-    v_pages: jax.Array,  # [total_num_pages, page_size, num_kv_heads, head_dim]
-    kv_lens: jax.Array,  # i32[padded_batch_size]
-    page_indices: jax.Array,  # i32[padded_batch_size, max_pages_per_seq]
-    cu_q_lens: jax.Array,  # i32[padded_batch_size + 1]
-    num_seqs: jax.Array,  # i32[1],
+    queries: jax.Array | np.ndarray,  # [padded_num_tokens, num_q_heads, head_dim]
+    k_pages: jax.Array | np.ndarray,  # [total_num_pages, page_size, num_kv_heads, head_dim]
+    v_pages: jax.Array | np.ndarray,  # [total_num_pages, page_size, num_kv_heads, head_dim]
+    kv_lens: jax.Array | np.ndarray,  # i32[padded_batch_size]
+    page_indices: jax.Array | np.ndarray,  # i32[padded_batch_size, max_pages_per_seq]
+    cu_q_lens: jax.Array | np.ndarray,  # i32[padded_batch_size + 1]
+    num_seqs: jax.Array | np.ndarray,  # i32[1],
     *,
-    custom_mask: jax.Array = None,  # [pattern_total_kv_len]
+    custom_mask: jax.Array | np.ndarray = None,  # [pattern_total_kv_len]
     causal: bool = True,
     sm_scale: float = 1.0,
     sliding_window: int | None = None,
@@ -120,110 +121,154 @@ def ref_ragged_paged_attention(
     k_scale: float | None = None,
     v_scale: float | None = None,
     xai_temperature_len: float | None = None,
-    attention_sink: jax.Array | float | None = None,
-    rel_r: jax.Array | None = None,  # [padded_num_tokens, num_q_heads, rel_dim]
-    rel_proj: jax.Array | None = None,  # [rel_dim, extent]
-    token_sink: jax.Array | None = None,  # [padded_num_tokens, num_q_heads]
+    attention_sink: jax.Array | np.ndarray | float | None = None,
+    rel_r: jax.Array | np.ndarray | None = None,  # [padded_num_tokens, num_q_heads, rel_dim]
+    rel_proj: jax.Array | np.ndarray | None = None,  # [rel_dim, extent]
+    token_sink: jax.Array | np.ndarray | None = None,  # [padded_num_tokens, num_q_heads]
 ):
-    """Reference implementation for ragged paged attention."""
-    if not causal and custom_mask is not None:
-        assert custom_mask.size > jnp.cumsum(kv_lens)[-1], (
-            f"use custom_mask, custom_mask length {custom_mask.size=} must larger than total kv length {jnp.cumsum(kv_lens)[-1]=}"
+    """Reference implementation for ragged paged attention (computed on CPU in NumPy)."""
+    queries_np = np.asarray(queries)
+    q_dtype = queries_np.dtype
+    k_pages_np = np.asarray(k_pages)
+    v_pages_np = np.asarray(v_pages)
+    kv_lens_np = np.asarray(kv_lens, dtype=np.int32)
+    page_indices_np = np.asarray(page_indices, dtype=np.int32)
+    cu_q_lens_np = np.asarray(cu_q_lens, dtype=np.int32)
+    num_seqs_int = int(np.asarray(num_seqs).reshape(-1)[0])
+    custom_mask_np = None if custom_mask is None else np.asarray(custom_mask)
+    rel_r_np = None if rel_r is None else np.asarray(rel_r)
+    rel_proj_np = None if rel_proj is None else np.asarray(rel_proj)
+    token_sink_np = None if token_sink is None else np.asarray(token_sink)
+    attention_sink_np = (
+        None
+        if attention_sink is None
+        else np.asarray(attention_sink).astype(np.float32, copy=False)
+    )
+
+    if not causal and custom_mask_np is not None:
+        total_kv = int(np.cumsum(kv_lens_np)[-1])
+        assert custom_mask_np.size > total_kv, (
+            f"use custom_mask, custom_mask length {custom_mask_np.size=} must larger than total kv length {total_kv=}"
         )
     if mask_value is None:
         mask_value = DEFAULT_MASK_VALUE
-    _, _, num_kv_heads, head_dim = k_pages.shape
-    num_q_heads = queries.shape[1]
+    _, page_size, num_kv_heads, head_dim = k_pages_np.shape
+    num_q_heads = queries_np.shape[1]
     assert num_q_heads % num_kv_heads == 0
     num_query_per_kv = num_q_heads // num_kv_heads
     outputs = []
     mask_len_list = []
-    for i in range(num_seqs[0]):
-        kv_len = kv_lens[i]
-        q_len = cu_q_lens[i + 1] - cu_q_lens[i]
+    for i in range(num_seqs_int):
+        kv_len = int(kv_lens_np[i])
+        q_len = int(cu_q_lens_np[i + 1] - cu_q_lens_np[i])
         mask_len_list.append(q_len * kv_len)
-    mask_lens = jnp.array(mask_len_list, dtype=jnp.int32)
-    cu_mask_lens = jnp.concatenate(
-        [jnp.array([0], dtype=jnp.int32), jnp.cumsum(mask_lens)]
+    mask_lens = np.array(mask_len_list, dtype=np.int32)
+    cu_mask_lens = np.concatenate(
+        [np.array([0], dtype=np.int32), np.cumsum(mask_lens, dtype=np.int32)]
     )
 
-    for i in range(num_seqs[0]):
-        q_start = cu_q_lens[i]
-        q_end = cu_q_lens[i + 1]
+    for i in range(num_seqs_int):
+        q_start = int(cu_q_lens_np[i])
+        q_end = int(cu_q_lens_np[i + 1])
         q_len = q_end - q_start
-        kv_len = kv_lens[i]
-        indices = page_indices[i]
-        q = queries[q_start:q_end]
-        k = k_pages[indices, :, :, :].reshape(-1, num_kv_heads, head_dim)[:kv_len]
-        v = v_pages[indices, :, :, :].reshape(-1, num_kv_heads, head_dim)[:kv_len]
+        kv_len = int(kv_lens_np[i])
+        n_pages = cdiv(kv_len, page_size)
+        indices = page_indices_np[i, :n_pages]
+        q = queries_np[q_start:q_end]
+        k = k_pages_np[indices, :, :, :].reshape(-1, num_kv_heads, head_dim)[:kv_len]
+        v = v_pages_np[indices, :, :, :].reshape(-1, num_kv_heads, head_dim)[:kv_len]
         if k_scale is not None:
-            k = k.astype(jnp.float32) * k_scale
-            k = k.astype(q.dtype)
+            k = (k.astype(np.float32) * np.asarray(k_scale, dtype=np.float32)).astype(
+                q_dtype
+            )
         if v_scale is not None:
-            v = v.astype(jnp.float32) * v_scale
-            v = v.astype(q.dtype)
-        k = jnp.repeat(k, num_query_per_kv, axis=1)
-        v = jnp.repeat(v, num_query_per_kv, axis=1)
-        attn = jnp.einsum("qhd,khd->hqk", q, k, preferred_element_type=jnp.float32)
-        attn *= sm_scale
-        if rel_proj is not None:
+            v = (v.astype(np.float32) * np.asarray(v_scale, dtype=np.float32)).astype(
+                q_dtype
+            )
+        v_dtype = v.dtype
+        k = np.repeat(k, num_query_per_kv, axis=1)
+        v = np.repeat(v, num_query_per_kv, axis=1)
+        q_f32 = q.astype(np.float32, copy=False)
+        k_f32 = k.astype(np.float32, copy=False)
+        attn = np.matmul(q_f32.transpose(1, 0, 2), k_f32.transpose(1, 2, 0))
+        attn *= np.float32(sm_scale)
+        if rel_proj_np is not None:
             attn += ref_rel_bias(
-                rel_r[q_start:q_end],
-                rel_proj,
-                q_pos=(kv_len - q_len) + jnp.arange(q_len),
+                rel_r_np[q_start:q_end],
+                rel_proj_np,
+                q_pos=(kv_len - q_len) + np.arange(q_len, dtype=np.int32),
                 kv_len=kv_len,
             )
-        q_span = (kv_len - q_len) + jax.lax.broadcasted_iota(jnp.int32, attn.shape, 1)
-        kv_span = jax.lax.broadcasted_iota(jnp.int32, attn.shape, 2)
+        q_span = (kv_len - q_len) + np.arange(q_len, dtype=np.int32)[None, :, None]
+        kv_span = np.arange(kv_len, dtype=np.int32)[None, None, :]
         if causal:
-            mask = q_span < kv_span
-        elif custom_mask is None:
+            mask = np.broadcast_to(q_span < kv_span, attn.shape)
+        elif custom_mask_np is None:
             # Bidirectional: every query sees all kv_len keys.
-            mask = jnp.zeros(attn.shape, dtype=jnp.bool_)
+            mask = np.zeros(attn.shape, dtype=np.bool_)
         else:
-            mask_start = cu_mask_lens[i]
-            mask_end = cu_mask_lens[i + 1]
-            mask = custom_mask[mask_start:mask_end]
+            mask_start = int(cu_mask_lens[i])
+            mask_end = int(cu_mask_lens[i + 1])
+            mask = custom_mask_np[mask_start:mask_end]
             mask = (
-                jnp.repeat(jnp.expand_dims(mask, axis=0), num_q_heads, axis=0).reshape(
+                np.repeat(np.expand_dims(mask, axis=0), num_q_heads, axis=0).reshape(
                     num_q_heads, q_len, kv_len
                 )
                 < 1
             )
         if sliding_window is not None:
-            mask = jnp.logical_or(mask, q_span - sliding_window >= kv_span)
+            mask = np.logical_or(mask, q_span - sliding_window >= kv_span)
         if soft_cap is not None:
-            attn = soft_cap * jnp.tanh(attn / soft_cap)
+            attn = np.float32(soft_cap) * np.tanh(attn / np.float32(soft_cap))
 
         if xai_temperature_len is not None:
             prefix_len = kv_len - q_len
-            qidx = jnp.arange(prefix_len, kv_len)
-            xai_temperature_scale = 1.0 / jnp.log2(float(xai_temperature_len))
-            _qtemp = jnp.log2(qidx.astype(jnp.float32)) * xai_temperature_scale
-            xai_temperature_reg = jnp.where(qidx > xai_temperature_len, _qtemp, 1.0)
+            qidx = np.arange(prefix_len, kv_len, dtype=np.int32)
+            xai_temperature_scale = np.float32(
+                1.0 / np.log2(float(xai_temperature_len))
+            )
+            with np.errstate(divide="ignore"):
+                _qtemp = np.log2(qidx.astype(np.float32)) * xai_temperature_scale
+            xai_temperature_reg = np.where(
+                qidx > xai_temperature_len, _qtemp, np.float32(1.0)
+            )
             attn = attn * xai_temperature_reg[None, :, None]
 
-        attn += jnp.where(mask, mask_value, 0.0)
-        if attention_sink is not None or token_sink is not None:
-            if token_sink is not None:
-                sink_logits = token_sink[q_start:q_end].astype(jnp.float32).T[..., None]
+        attn = attn + np.where(mask, np.float32(mask_value), np.float32(0.0))
+        if attention_sink_np is not None or token_sink_np is not None:
+            if token_sink_np is not None:
+                sink_logits = (
+                    token_sink_np[q_start:q_end]
+                    .astype(np.float32, copy=False)
+                    .T[..., None]
+                )
             else:
-                sink = jnp.asarray(attention_sink, dtype=jnp.float32)
+                sink = attention_sink_np
                 if sink.ndim == 0:
-                    sink = jnp.full((num_q_heads,), sink)
-                sink_logits = jnp.broadcast_to(
+                    sink = np.full((num_q_heads,), sink, dtype=np.float32)
+                sink_logits = np.broadcast_to(
                     sink.reshape(num_q_heads, 1, 1),
                     (num_q_heads, q_len, 1),
                 )
-            attn = jnp.concatenate([sink_logits, attn], axis=-1)
-            attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
+            attn = np.concatenate([sink_logits, attn], axis=-1)
+            attn_max = np.max(attn, axis=-1, keepdims=True)
+            exp_attn = np.exp(attn - attn_max)
+            attn = (exp_attn / np.sum(exp_attn, axis=-1, keepdims=True)).astype(v_dtype)
             attn = attn[..., 1:]
         else:
-            attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
-        out = jnp.einsum("hqk,khd->qhd", attn, v).astype(queries.dtype)
+            attn_max = np.max(attn, axis=-1, keepdims=True)
+            exp_attn = np.exp(attn - attn_max)
+            attn = (exp_attn / np.sum(exp_attn, axis=-1, keepdims=True)).astype(v_dtype)
+        attn_f32 = attn.astype(np.float32, copy=False)
+        v_f32 = v.astype(np.float32, copy=False)
+        out = (
+            np.matmul(attn_f32, v_f32.transpose(1, 0, 2))
+            .transpose(1, 0, 2)
+            .astype(q_dtype)
+        )
         outputs.append(out)
 
-    return jnp.concatenate(outputs, axis=0)
+    return np.concatenate(outputs, axis=0)
 
 
 def get_smem_estimate_bytes(max_num_seqs, pages_per_seq):
