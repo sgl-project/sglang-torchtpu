@@ -183,7 +183,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | Feature | Single-host | Multi-host | Tier | Notes |
 | --- | --- | --- | --- | --- |
 | Prefix cache, chunked prefill | CI | Nightly | **Optimized** | |
-| HiCache KV offload to host (torch_tpu io, raiden) | CI (20B) + Nightly | Nightly | **Optimized** | Batch-granular loads. L3 storage tier not implemented on raiden. |
+| HiCache KV offload to host (torch_tpu io, raiden) | CI (20B) + Nightly | Nightly | **Optimized** | Batch-granular loads. L3 storage on raiden with the file backend. |
 | fp8 KV cache | CI | Nightly | **Optimized** | Default on the RPA backends. |
 
 ### Disaggregated serving

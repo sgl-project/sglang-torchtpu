@@ -407,6 +407,7 @@ class TpuDMAHostKVPool(HostKVCache):
     # and the packed drafts' own engine when their pages differ from the target's.
     _dcp_pages: int = 1
     draft_transfer: Optional[TpuDMAKVTransfer] = None
+    _storage_tag: Optional[str] = None
 
     def __init__(
         self,
@@ -736,23 +737,50 @@ class TpuDMAHostKVPool(HostKVCache):
         )
 
     # ------------------------------------------------------------------ #
-    # L3 storage seams (not yet supported on TPU)
+    # L3 storage seams: a storage page is the engine's host page, the raw
+    # bytes of every bound tensor's block (TpuDMAHostPageAccess).
     # ------------------------------------------------------------------ #
 
-    def get_data_page(self, index, flat: bool = True):
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+    @property
+    def storage_format_tag(self) -> str:
+        """The page format storage keys carry; the hybrid controller sets
+        the whole pool group's on its anchor pool."""
+        if self._storage_tag is None:
+            self._storage_tag = self.page_format_tag()
+        return self._storage_tag
 
-    def get_dummy_flat_data_page(self):
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
+    @storage_format_tag.setter
+    def storage_format_tag(self, tag: str) -> None:
+        self._storage_tag = tag
+
+    def page_format_tag(self) -> str:
+        return f"tpudma-{self.io_backend}-{self.transfer.page_format_tag()}"
+
+    def _storage_page(self, index) -> int:
+        """A storage page's first host token index -> its engine host page."""
+        if self.draft_transfer is not None:
+            # Separately paged drafts exist only under decode context
+            # parallelism, where core keeps L3 storage off this pool.
+            raise NotImplementedError(
+                "L3 storage does not cover a separately paged draft pool"
+            )
+        page = int(index) // self.page_size
+        if self._host_page_translator is not None:
+            (page,) = self._host_page_translator([page])
+        return page
+
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        return torch.empty(self.transfer.host_page_nbytes(), dtype=torch.uint8)
+
+    def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        return self.transfer.read_host_page(
+            self._storage_page(index), self.get_dummy_flat_data_page()
         )
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+        page = self._storage_page(index)
+        discard_host_page_metadata(self, [int(index) // self.page_size])
+        self.transfer.write_host_page(page, data_page)
 
 
 @functools.cache

@@ -9,7 +9,8 @@ The overall design is:
 - TpuDMAHostKVPool (stores the host memory pool)
 
 The swappable copy engine must adhere to the TpuDMAKVTransfer and
-TransferEvent protocols located in this file. Please only use APIs
+TransferEvent protocols located in this file, and to TpuDMAHostPageAccess
+to serve an L3 storage backend. Please only use APIs
 in the interface in the TPU HiCache implementation (and add more if needed).
 """
 
@@ -69,6 +70,31 @@ class TpuDMAKVTransfer(Protocol):
         """
 
 
+class TpuDMAHostPageAccess(Protocol):
+    """Byte access to the engine's host pages, which L3 storage reads and writes.
+
+    An engine registered with ``host_page_access=True`` implements this beside
+    ``TpuDMAKVTransfer``. A host page is the page's block of every bound tensor,
+    tensor after tensor, as the engine holds it. The storage threads call these
+    only on pages no copy is in flight to or from.
+    """
+
+    def host_page_nbytes(self) -> int:
+        """Bytes in one host page."""
+
+    def page_format_tag(self) -> str:
+        """Names the page byte format. Storage keys carry it, so a page
+        persisted in another format misses instead of loading."""
+
+    def read_host_page(self, page: int, out):
+        """Copy host page ``page`` into ``out``, a uint8 CPU tensor of
+        ``host_page_nbytes()``, and return it."""
+
+    def write_host_page(self, page: int, data) -> None:
+        """Overwrite host page ``page`` from ``data``, laid out as
+        ``read_host_page`` writes it."""
+
+
 def page_major_tensors(device_pool) -> list:
     """The device tensors a page of ``device_pool`` spans, each indexed by page on dim 0.
 
@@ -99,20 +125,32 @@ def page_major_tensors(device_pool) -> list:
 
 
 def register_tpu_dma_hicache_backend(
-    name: str, factory: Callable[[Any, int], TpuDMAKVTransfer]
+    name: str,
+    factory: Callable[[Any, int], TpuDMAKVTransfer],
+    *,
+    host_page_access: bool = False,
 ) -> None:
     """Register ``factory(device_pool, num_host_pages)`` as engine ``name``.
 
+    ``host_page_access`` declares that its engines also implement
+    ``TpuDMAHostPageAccess``, which an L3 storage backend needs.
     Raises ``ValueError`` if ``name`` is already registered.
     """
     canonical = canonical_tpu_dma_hicache_backend(name)
     if canonical in _ENGINES:
         raise ValueError(f"TPU DMA HiCache backend {name!r} is already registered")
     _ENGINES[canonical] = factory
+    if host_page_access:
+        _HOST_PAGE_ACCESS.add(canonical)
 
 
 def is_tpu_dma_hicache_backend(io_backend: str | None) -> bool:
     return canonical_tpu_dma_hicache_backend(io_backend) in _ENGINES
+
+
+def tpu_dma_hicache_has_host_page_access(io_backend: str | None) -> bool:
+    """Whether ``io_backend``'s engines expose their host pages to L3 storage."""
+    return canonical_tpu_dma_hicache_backend(io_backend) in _HOST_PAGE_ACCESS
 
 
 def tpu_dma_hicache_backends() -> list[str]:
@@ -171,6 +209,7 @@ class CombinedFutureEvent:
 
 
 _ENGINES: dict[str, Callable[[Any, int], TpuDMAKVTransfer]] = {}
+_HOST_PAGE_ACCESS: set[str] = set()
 
 
 def _raiden(
@@ -185,4 +224,4 @@ def _raiden(
     )
 
 
-register_tpu_dma_hicache_backend(TPU_HICACHE_IO_BACKEND, _raiden)
+register_tpu_dma_hicache_backend(TPU_HICACHE_IO_BACKEND, _raiden, host_page_access=True)
