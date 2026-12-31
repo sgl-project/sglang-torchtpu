@@ -34,6 +34,7 @@ def refuse_rpa_rounding_flags():
     """Refuse the RPA flags that change rounding."""
     flags = (
         "SGLANG_TPU_RPA_EXP2_SOFTMAX",
+        "SGLANG_TPU_RPA_F32_SOFTMAX",
         "SGLANG_TPU_RPA_ONES_V",
         "SGLANG_TPU_RPA_TRANSPOSED",
     )

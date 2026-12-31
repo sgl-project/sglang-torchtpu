@@ -531,6 +531,28 @@ class TestBatchedRpaDcpDecode(_CloseAssertions):
                         self.assert_out_close(out, ref_out, label)
                         self.assert_lse_close(lse, ref_lse, label)
 
+    def test_f32_softmax_lse_keeps_f32_carries(self):
+        """SGLANG_TPU_RPA_F32_SOFTMAX: scores, m and l stay in f32, so the merged LSE
+        is far inside the bf16 scores' error (about 0.006 on these logits)."""
+        from unittest import mock
+
+        import jax
+
+        geo = DCP2
+        with mock.patch.dict(os.environ, {"SGLANG_TPU_RPA_F32_SOFTMAX": "1"}):
+            # The wrapper reads the flag while tracing; drop cached traces.
+            jax.clear_caches()
+            partials = [
+                self._run_shard(geo, rank, None, None) for rank in range(geo.cp)
+            ]
+        jax.clear_caches()
+        _, lse = _merge_by_lse(partials)
+        _, ref_lse = self._reference(geo, None)
+        finite = np.isfinite(ref_lse)
+        diff = float(np.abs(lse[finite] - ref_lse[finite]).max())
+        print(f"{self.id()} max_lse_diff={diff:.6f}")
+        self.assertLess(diff, 1e-3)
+
     def test_searched_blocks_at_a_page_wider_than_the_mxu(self):
         """At a page wider than the MXU the searched k blocks must cover whole
         pages; otherwise a shard past one block attends keys from the wrong pages."""

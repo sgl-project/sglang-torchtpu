@@ -148,6 +148,21 @@ class TpuPallasRpaBatchedAttnBackend(BaseTpuPallasRpaAttnBackend):
         parallel = get_parallel()
         self._pp_schedule_runner = model_runner if parallel.pp_size > 1 else None
         self._cp_schedule_runner = model_runner if parallel.attn_cp_size > 1 else None
+        if envs.SGLANG_TPU_RPA_F32_SOFTMAX.get():
+            self._check_f32_softmax()
+
+    def _check_f32_softmax(self):
+        """Refuse SGLANG_TPU_RPA_F32_SOFTMAX at startup where a tile would ignore it."""
+        from sglang_tpu.attention.pallas.batched_rpa.wrapper import (
+            resolve_f32_softmax,
+        )
+
+        resolve_f32_softmax()
+        if self._pcp_ring_op is not None:
+            raise NotImplementedError(
+                "SGLANG_TPU_RPA_F32_SOFTMAX: not supported by ring-mode prefill "
+                "context parallelism (batched_rpa_pcp)"
+            )
 
     def init_forward_metadata(self, forward_batch):
         cp_layout = get_tpu_cp_layout(forward_batch)

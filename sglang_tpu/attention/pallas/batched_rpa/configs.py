@@ -121,6 +121,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "transposed_tri": False,
     "transposed_out_tok": False,
     "guard_new_kv": False,
+    "f32_softmax": False,
 }
 
 
@@ -157,6 +158,9 @@ class ServingConfigs:
     exp2_softmax: bool = False
     # Row sums from ones rows appended to V (l rides in the accumulator).
     ones_v: bool = False
+    # Scores, p's row sum, the m / l / acc carries and the final divide in float32;
+    # p rounds to dtype_out only as the PV matmul operand.
+    f32_softmax: bool = False
     # Transposed scores with split fp8 q (see transposed.py), where use_transposed holds.
     transposed: bool = False
     # Softmax without the running row max: scores must be bounded so exp cannot overflow
@@ -188,12 +192,21 @@ class ServingConfigs:
             object.__setattr__(self, "cache_only", True)
         if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
             raise ValueError("skip_pad_q and transposed_tri need no_max.")
+        if self.f32_softmax and (self.ones_v or self.transposed or self.exp2_softmax):
+            raise ValueError(
+                "f32_softmax is not implemented for the ones_v, transposed and "
+                "exp2_softmax tiles."
+            )
         if self.mask_invalid_v is None:
             object.__setattr__(
                 self,
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
+
+    @property
+    def softmax_dtype(self) -> jnp.dtype:
+        return jnp.dtype(jnp.float32 if self.f32_softmax else self.dtype_out)
 
     @property
     def pages_per_seq(self) -> int:

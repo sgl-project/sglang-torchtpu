@@ -215,6 +215,23 @@ def get_kv_cache_shape(
     )
 
 
+def resolve_f32_softmax() -> bool:
+    """SGLANG_TPU_RPA_F32_SOFTMAX, refused with the tile flags it is not implemented for."""
+    if not envs.SGLANG_TPU_RPA_F32_SOFTMAX.get():
+        return False
+    tile_flags = {
+        "SGLANG_TPU_RPA_EXP2_SOFTMAX": envs.SGLANG_TPU_RPA_EXP2_SOFTMAX.get(),
+        "SGLANG_TPU_RPA_ONES_V": envs.SGLANG_TPU_RPA_ONES_V.get(),
+        "SGLANG_TPU_RPA_TRANSPOSED": envs.SGLANG_TPU_RPA_TRANSPOSED.get(),
+    }
+    if on := [name for name, value in tile_flags.items() if value]:
+        raise ValueError(
+            f"SGLANG_TPU_RPA_F32_SOFTMAX needs {', '.join(on)} unset: it is not "
+            "implemented for those tiles."
+        )
+    return True
+
+
 def _transposed_prefill_block_sizes(
     model_cfgs: configs.ModelConfigs,
     serve_cfgs: configs.ServingConfigs,
@@ -366,6 +383,7 @@ def calculate_block_sizes(
     q_bytes = jnp.dtype(serve_cfgs.dtype_q).itemsize
     kv_bytes = jnp.dtype(serve_cfgs.dtype_kv).itemsize
     out_bytes = jnp.dtype(serve_cfgs.dtype_out).itemsize
+    softmax_bytes = serve_cfgs.softmax_dtype.itemsize
 
     def calculate_vmem_usage(
         batch_size: int, n_buffer: int, bq_sz: int, bkv_sz: int
@@ -411,7 +429,10 @@ def calculate_block_sizes(
             lse_rows = (2 + num_packed) * num_kv_heads + aligned_num_q_heads_per_kv_head
             lse_bytes = lse_rows * num_lanes * 4
             lse_bytes += (
-                num_kv_heads * aligned_num_q_heads_per_kv_head * num_lanes * out_bytes
+                num_kv_heads
+                * aligned_num_q_heads_per_kv_head
+                * num_lanes
+                * softmax_bytes
             )
             buffer_bytes += lse_bytes * bq_sz
 
@@ -427,7 +448,7 @@ def calculate_block_sizes(
         # Convert to bytes.
         loaded_bq_bytes = loaded_bq_size * q_bytes
         loaded_bkv_bytes = loaded_bkv_size * kv_bytes
-        qk_bytes = qk_size * out_bytes
+        qk_bytes = qk_size * softmax_bytes
 
         # Sum up all compute memory usage.
         compute_bytes = loaded_bq_bytes + loaded_bkv_bytes + qk_bytes
@@ -438,16 +459,25 @@ def calculate_block_sizes(
         # Account for batch size.
         total_bytes *= batch_size
 
+        carry_rows = model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
         if high_head_count:
             # When unsharded query heads span >= 128 lanes (e.g. 128 Q / 16 KV
             # heads on PP=8), the m and l scratch carries add two 128-lane tiles
             # per (KV head, token, q-head-per-kv) row beyond what qk_size proxies
             # at smaller head counts. Counted at 4 bytes so the tiles still fit
             # if the carries move to float32.
-            carry_rows = (
-                model_cfgs.num_kv_heads * bq_sz * aligned_num_q_heads_per_kv_head
-            )
             total_bytes += carry_rows * (2 * num_lanes) * 4
+        if serve_cfgs.f32_softmax:
+            # What the m, l and acc carries grow by over dtype_out.
+            carry_lanes = aligned_kv_head_dim + (
+                0 if high_head_count else 2 * num_lanes
+            )
+            # Each batch lane past the first holds its own o and l, and m with a sink
+            # (the LSE bytes above count m).
+            sink_m = model_cfgs.has_attention_sink and not serve_cfgs.return_lse
+            lane_lanes = aligned_kv_head_dim + (2 if sink_m else 1) * num_lanes
+            carry_lanes += (batch_size - 1) * lane_lanes
+            total_bytes += carry_rows * carry_lanes * (4 - out_bytes)
 
         return total_bytes
 
@@ -928,6 +958,7 @@ def ragged_paged_attention(
             and attention_sink is None
             and not return_lse
         ),
+        f32_softmax=resolve_f32_softmax(),
         ones_v=(
             envs.SGLANG_TPU_RPA_ONES_V.get()
             and kv_layout == configs.KVLayout.SEQ_ALONG_LANE

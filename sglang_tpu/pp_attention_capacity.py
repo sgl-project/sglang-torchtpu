@@ -21,6 +21,7 @@ def _capacity_for_shape(
     dtype_q,
     dtype_kv,
     layout,
+    f32_softmax=False,
 ):
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
@@ -47,6 +48,7 @@ def _capacity_for_shape(
             dtype_kv=jnp.dtype(dtype_kv),
             dtype_out=jnp.dtype(dtype_q),
             kv_layout=layout,
+            f32_softmax=f32_softmax,
         )
         vmem = pltpu.get_tpu_info().vmem_capacity_bytes
         decode, mixed = calculate_block_sizes(model, serve, vmem)
@@ -73,6 +75,7 @@ def capacity_for_batch(
     runner, backend, *, mode, num_seqs, total_q_tokens, attn_tp_size=1
 ):
     """Use the kernel's actual padded batch shape, dtype, layout and tile choice."""
+    from sglang_tpu.attention.pallas.batched_rpa.wrapper import resolve_f32_softmax
     from sglang_tpu.attention_pallas_rpa_batched import kv_layout
 
     config = runner.model_config
@@ -88,6 +91,7 @@ def capacity_for_batch(
         str(config.dtype).removeprefix("torch."),
         str(runner.token_to_kv_pool.dtype).removeprefix("torch."),
         kv_layout(),
+        resolve_f32_softmax(),
     )
 
 
