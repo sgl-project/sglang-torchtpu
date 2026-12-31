@@ -587,6 +587,10 @@ class TpuEnvs:
     # (independent of the Full leaf window when set). Unset: 131072 on the unified
     # KV pool, else 1/4 of SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.
     SGLANG_TPU_HICACHE_WRITE_BACK_SWA_COPY_AHEAD_TOKENS = EnvInt(None)
+    # HiCache host hits of at least this many tokens load while decode batches
+    # run, before their prefill is admitted (hooks/hicache_load_back_overlap.py).
+    # 0 or less: the prefill's forward waits for its load.
+    SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_MIN_TOKENS = EnvInt(16384)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.

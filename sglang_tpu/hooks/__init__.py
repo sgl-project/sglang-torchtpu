@@ -58,6 +58,9 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.hicache_load_back_overlap import (
+    hook_specs as hicache_load_back_overlap_hooks,
+)
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.hyperconnection import eager_gated_residual
@@ -539,6 +542,8 @@ HOOKS.extend(qwen4_ngram_shift_hooks())
 HOOKS.extend(qwen4_ple_batch_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
+
+HOOKS.extend(hicache_load_back_overlap_hooks())
 
 HOOKS.extend(swa_miss_metrics_hooks())
 
