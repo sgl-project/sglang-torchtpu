@@ -346,10 +346,6 @@ def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
     return num_tokens
 
 
-# Query tokens per SparseCore gather chunk of the pooled-DSA window op
-# (attention token split), as its unsplit prefill op takes them.
-_WINDOW_GATHER_CHUNK_TOKENS = 256
-
 # Token split: fewer rows per rank than this would make the SparseCore top-k
 # pick a different partition than the unsplit call (_pick_partition depends
 # on the row count below 32), so rows could be ordered or tie-broken
@@ -562,14 +558,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
 
         get_oneshot_all_to_all_op(world)  # build before torch.compile traces
-        gather_chunk_tokens = None  # plain DSA: the kernel's default chunk
         if self._kpool > 1:
-            gather_chunk_tokens = _WINDOW_GATHER_CHUNK_TOKENS
             self._kpool_expand_window_op = build_dsa_kpool_expand_window_op()
+        # The kernel's default gather chunk: a window holds at most
+        # ceil(T / attn_tp) rows, and on GLM-5.3-Flash at TP8 (512-row windows)
+        # 64-token chunks ran no slower than 128 or 256.
         self._window_op = _build_pallas_sparse_mla_kernel_op(
-            gather_chunk_tokens=gather_chunk_tokens,
-            zero_rope=self._zero_rope,
-            window=True,
+            zero_rope=self._zero_rope, window=True
         )
         self._attn_split_world = world
 
@@ -799,7 +794,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         """Run one layer's indexer: store its index keys, return its top-k rows.
 
         Returns ``i32[num_tokens, index_topk]``, or only this rank's window of
-        rows under the attention token split. Each row lists the chosen key
+        rows under the attention token split (unless the rows leave the layer,
+        _topk_rows_leave_layer). Each row lists the chosen key
         positions, counted from the start of the token's own sequence. The
         chosen positions come first and the rest of the row is ``-1``.
         Under DCP with sharded index keys, see ``_index_topk_dcp``.
@@ -868,7 +864,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         ``[rank * split_rows, (rank + 1) * split_rows)``; ``_assemble_split_rows``
         puts the slices of the attention-TP group together. Under the attention
         token split, each rank attends its own slice and gets ``i32[split_rows,
-        topk]`` back instead. The rank enters as a device tensor, so all ranks
+        topk]`` back instead, unless the rows leave the layer
+        (_topk_rows_leave_layer). The rank enters as a device tensor, so all ranks
         run one compiled program.
 
         ``index_key_cache``, ``page_indices`` and ``kv_lens`` replace the
@@ -1462,7 +1459,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         )
         split_rows = self._attention_split_rows(forward_batch, q.shape[0])
         if split_rows:
-            out = self._forward_mla_token_split(args, topk_indices, split_rows)
+            out = self._forward_mla_token_split(
+                args,
+                topk_indices,
+                split_rows,
+                whole_rows=_topk_rows_leave_layer(forward_batch),
+            )
         elif (
             self._prefill_op is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
@@ -1486,13 +1488,14 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
 
     def _forward_mla_token_split(
-        self, args: tuple, topk_indices: torch.Tensor, rows: int
+        self, args: tuple, topk_indices: torch.Tensor, rows: int, whole_rows: bool
     ) -> torch.Tensor:
         """Prefill attention with SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.
 
         Each rank holds its heads' queries for all T tokens and the indexer
-        rows of its window ``[rank * rows, (rank + 1) * rows)`` (or of the whole
-        batch, when they also leave the layer). An all-to-all
+        rows of its window ``[rank * rows, (rank + 1) * rows)`` (``whole_rows``:
+        the whole batch's, as the indexer returns rows that leave the layer).
+        An all-to-all
         gives each rank its window's queries for every head; the window op
         stores the step's latents (every token, on every rank) and attends the
         window; a second all-to-all returns each rank's heads for every token.
@@ -1505,15 +1508,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         num_tokens, heads, nope = ql_nope.shape
         world = self._attn_split_world
         rank = _rank_tensor("attn_tp", ql_nope.device)
-        if topk_indices.shape[0] != rows:
-            # The whole batch's rows: take this rank's window.
-            if world * rows != topk_indices.shape[0]:
+        if whole_rows:
+            # Take this rank's window.
+            assert topk_indices.shape[0] == num_tokens, topk_indices.shape
+            if world * rows != num_tokens:
                 topk_indices = torch.nn.functional.pad(
                     topk_indices,
                     (0, 0, 0, world * rows - topk_indices.shape[0]),
                     value=-1,
                 )
-            topk_indices = topk_indices.view(world, rows, -1).index_select(
+            topk_indices = topk_indices.reshape(world, rows, -1).index_select(
                 0, rank.reshape(1)
             )[0]
         # Send block j = window j's tokens: [world, rows * heads * (512 + 64)].

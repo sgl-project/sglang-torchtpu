@@ -320,7 +320,6 @@ def sparse_mla_prefill_window(
     *,
     sm_scale: float,
     k_scale: float,
-    gather_chunk_tokens: int = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     zero_rope: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Store every token of the step, then attend one window of it.
@@ -333,8 +332,7 @@ def sparse_mla_prefill_window(
     ``sparse_mla_attention_fused`` as it does there: the same gathered cache
     rows, mask and softmax.
 
-    ``gather_chunk_tokens`` and ``zero_rope`` are as in
-    ``sparse_mla_attention_fused``.
+    ``zero_rope`` is as in ``sparse_mla_attention_fused``.
 
     Returns ``(output, cache_nope, cache_rope)``: ``[window, all heads, 512]``
     and the two updated buffers.
@@ -362,7 +360,7 @@ def sparse_mla_prefill_window(
         k_scale=k_scale,
         cache_layout=TENSORCORE_CACHE_LAYOUT,
         gather_and_attention_chunk_size=min(
-            gather_chunk_tokens, max(64, ql_nope.shape[0])
+            DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, ql_nope.shape[0])
         ),
         gather_rope=not zero_rope,
     )

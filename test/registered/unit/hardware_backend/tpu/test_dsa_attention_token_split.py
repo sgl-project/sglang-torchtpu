@@ -177,9 +177,7 @@ class TestAttentionSplitNeedsTheIndexerSplit(CustomTestCase):
         build_window, build_expand = mock.MagicMock(), mock.MagicMock()
         self._init(backend, build_window=build_window, build_expand=build_expand)
         self.assertEqual(backend._attn_split_world, 4)
-        build_window.assert_called_once_with(
-            gather_chunk_tokens=256, zero_rope=True, window=True
-        )
+        build_window.assert_called_once_with(zero_rope=True, window=True)
         build_expand.assert_called_once_with()
         self.assertIs(backend._kpool_expand_window_op, build_expand.return_value)
 
@@ -188,9 +186,7 @@ class TestAttentionSplitNeedsTheIndexerSplit(CustomTestCase):
         backend._kpool, backend._zero_rope = 1, False
         build_window, build_expand = mock.MagicMock(), mock.MagicMock()
         self._init(backend, build_window=build_window, build_expand=build_expand)
-        build_window.assert_called_once_with(
-            gather_chunk_tokens=None, zero_rope=False, window=True
-        )
+        build_window.assert_called_once_with(zero_rope=False, window=True)
         build_expand.assert_not_called()
 
 
@@ -381,7 +377,9 @@ class TestForwardMlaTokenSplit(CustomTestCase):
                 rank_topk = topk[:num_tokens]
             else:
                 rank_topk = topk[rank * rows : (rank + 1) * rows]
-            return backend._forward_mla_token_split(args, rank_topk, rows)
+            return backend._forward_mla_token_split(
+                args, rank_topk, rows, whole_rows=whole_rows
+            )
 
         with (
             mock.patch(

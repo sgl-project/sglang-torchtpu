@@ -107,10 +107,11 @@ def _case(requests, num_tokens, seed):
 class TestPrefillWindow(CustomTestCase):
     def _check(self, requests, num_tokens, seed, zero_rope=False):
         c = _case(requests, num_tokens, seed)
-        op_kwargs = {}
+        fused_kwargs, window_kwargs = {}, {}
         if zero_rope:
             # A model without rope (GLM-5.3-Flash): zero rope lane, a one-row
-            # placeholder rope cache, 256-token gather chunks as its prefill op.
+            # placeholder rope cache, 256-token gather chunks in its unsplit
+            # prefill op.
             c["q_pe"] = jnp.zeros_like(c["q_pe"])
             nope_store = c["store"]
             c["store"] = (
@@ -119,7 +120,8 @@ class TestPrefillWindow(CustomTestCase):
                 nope_store[2],
                 jnp.zeros((1, 1, 4, 128), jnp.uint8),
             )
-            op_kwargs = dict(zero_rope=True, gather_chunk_tokens=256)
+            fused_kwargs = dict(zero_rope=True, gather_chunk_tokens=256)
+            window_kwargs = dict(zero_rope=True)
         # Rows per rank as the backend splits them: ceil(T / ranks), rounded to 8.
         window = -(-num_tokens // _WORLD)
         window = -(-window // 8) * 8
@@ -135,7 +137,7 @@ class TestPrefillWindow(CustomTestCase):
                 jnp.asarray(c["rows"]),
                 sm_scale=_SM_SCALE,
                 k_scale=_K_SCALE,
-                **op_kwargs,
+                **fused_kwargs,
             )
             full.append(np.asarray(out[:real].astype(jnp.float32)))
             full_caches = full_caches or (np.asarray(nope), np.asarray(rope))
@@ -164,7 +166,7 @@ class TestPrefillWindow(CustomTestCase):
                 jnp.asarray(rows[win]),
                 sm_scale=_SM_SCALE,
                 k_scale=_K_SCALE,
-                **op_kwargs,
+                **window_kwargs,
             )
             np.testing.assert_array_equal(np.asarray(nope), full_caches[0])
             np.testing.assert_array_equal(np.asarray(rope), full_caches[1])
@@ -187,6 +189,9 @@ class TestPrefillWindow(CustomTestCase):
     def test_windows_zero_rope(self):
         requests = [(5000, 2000), (0, 1500), (3000, 400)]
         self._check(requests, 4096, seed=2, zero_rope=True)
+        # T=4000: the fused op's last 256-token gather chunk is partial, and
+        # the window op's 125-row windows end in padding rows.
+        self._check(requests, 4000, seed=3, zero_rope=True)
 
 
 if __name__ == "__main__":
