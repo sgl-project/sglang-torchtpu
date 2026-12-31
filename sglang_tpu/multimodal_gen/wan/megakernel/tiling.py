@@ -25,10 +25,14 @@ class Tiling:
     # (QKV, output projections, cross q, MLP up).
     cols: int = 512
     # Phase B (self-attention): query rows a tile, key rows a tile, and key
-    # rows a score block inside a key tile.
+    # rows a score block inside a key tile. When ``0 < block_q_last < block_q``,
+    # the final query tile of the sequence is trimmed to ``block_q_last`` rows
+    # (skipping trailing padding rows past ``valid`` without shrinking ``R``,
+    # ``qkv_rows``, ``mlp_rows``, or losing 512-wide MXU pairing on full tiles).
     block_q: int = 4096
     block_kv: int = 2048
     sub_kv: int = 1024
+    block_q_last: int = 0
     # Phase C2's MLP down projection: output tiles this many columns wide, each
     # one dot over the whole F (up + GELU first fill a [rows, F] buffer).
     down_cols: int = 256
@@ -126,6 +130,15 @@ class Tiling:
             self.block_kv % self.sub_kv == 0 and self.sub_kv % 128 == 0,
             "sub_kv must divide block_kv",
         )
+        if self.block_q_last != 0:
+            need(
+                0 < self.block_q_last < self.block_q and self.block_q_last % 128 == 0,
+                "block_q_last must be a positive multiple of 128 below block_q",
+            )
+            need(
+                total // self.block_q >= 2,
+                "block_q_last needs at least two query tiles",
+            )
         need(heads % devices == 0, f"{devices} devices must divide {heads} heads")
         need(
             devices == 1 or heads >= 2 * devices,
@@ -224,7 +237,9 @@ def _attention_tiles(rows: int, devices: int, base: Tiling) -> Tiling:
     bkv = next(
         k for k in (2048, 1024, 512) if total % k == 0 and bq * k <= MAX_STEP_SCORES
     )
-    return dataclasses.replace(base, block_q=bq, block_kv=bkv, sub_kv=bkv // 2)
+    return dataclasses.replace(
+        base, block_q=bq, block_kv=bkv, sub_kv=bkv // 2, block_q_last=0
+    )
 
 
 def for_tokens(tokens: int, devices: int, base: Tiling) -> tuple[Tiling, int]:
@@ -244,4 +259,14 @@ def for_tokens(tokens: int, devices: int, base: Tiling) -> tuple[Tiling, int]:
         cost = rows * (1.0 if q >= 4096 else 1.2 if q >= 2048 else 1.6)
         if best is None or cost < best[0]:
             best = (cost, tiling, rows)
-    return best[1], best[2]
+    tiling, rows = best[1], best[2]
+    q_tiles = (rows * devices) // tiling.block_q
+    k_end = -(-tokens // tiling.block_kv) * tiling.block_kv
+    tail_start = (q_tiles - 1) * tiling.block_q
+    if q_tiles >= 2 and k_end > tail_start:
+        # Align the trimmed tail query tile to 512 (TPU7x dual-MXU width) and
+        # cover all rows read by key tiles (k_end) so masked keys stay finite.
+        bq_last = -(-(max(tokens, k_end) - tail_start) // 512) * 512
+        if 0 < bq_last < tiling.block_q:
+            tiling = dataclasses.replace(tiling, block_q_last=bq_last)
+    return tiling, rows

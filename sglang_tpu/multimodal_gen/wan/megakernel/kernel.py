@@ -693,10 +693,14 @@ def _kernel(
             pltpu.VMEM((TA, D), F32),  # q's or k's RMSNorm factor, lane-broadcast
         )
 
+    BQ_LAST = tiling.block_q_last or tiling.block_q
+    TRIMMED = tiling.block_q - BQ_LAST
+
     # ------------------------------------------------------------ phase B
     def phase_b(parity):
         BQ, BKV, SUB = tiling.block_q, tiling.block_kv, tiling.sub_kv
         q_tiles = S // BQ
+        full_q_tiles = q_tiles - 1 if TRIMMED > 0 else q_tiles
         full_tiles = valid // BKV  # key tiles of real rows only
         has_edge = valid % BKV != 0
         n_all = full_tiles + has_edge.astype(jnp.int32)
@@ -718,298 +722,349 @@ def _kernel(
                     )
                     pl.when(o != me)(remote.wait_send if wait_only else remote.start)
 
-        def scoped(qd, k, v, m_run, l_run, o_run, mrow, kall, stage, bsem, osem):
-            ones8 = jnp.ones((8, D), BF16)
+        def run_phase_b_pass(bq, *, is_tail):
+            tail_q_start = (q_tiles - 1) * BQ
+            tail_owner = P - 1
+            tail_dst_row = R - BQ
+            n_qt = 1 if is_tail else full_q_tiles
 
-            def kv_fetch(lh, j, slot):
-                rs = pl.ds(pl.multiple_of(j * BKV, BKV), BKV)
-                return [
-                    copy(kv_buf.at[parity, 1, lh, rs], k.at[slot], bsem.at[slot]),
-                    copy(kv_buf.at[parity, 2, lh, rs], v.at[slot], bsem.at[2 + slot]),
-                ]
+            def scoped(qd, k, v, m_run, l_run, o_run, mrow, kall, stage, bsem, osem):
+                ones8 = jnp.ones((8, D), BF16)
 
-            def sq_rows(x):
-                """``[8, n]`` f32 upper bounds of each row's squared norm (``x [n, D]``)."""
-                xf = x.astype(F32)
-                return (
-                    lax.dot_general(
-                        ones8, (xf * xf).astype(BF16), LAST, preferred_element_type=F32
+                def kv_fetch(lh, j, slot):
+                    rs = pl.ds(pl.multiple_of(j * BKV, BKV), BKV)
+                    return [
+                        copy(kv_buf.at[parity, 1, lh, rs], k.at[slot], bsem.at[slot]),
+                        copy(
+                            kv_buf.at[parity, 2, lh, rs], v.at[slot], bsem.at[2 + slot]
+                        ),
+                    ]
+
+                def sq_rows(x):
+                    """``[8, n]`` f32 upper bounds of each row's squared norm (``x [n, D]``)."""
+                    xf = x.astype(F32)
+                    return (
+                        lax.dot_general(
+                            ones8,
+                            (xf * xf).astype(BF16),
+                            LAST,
+                            preferred_element_type=F32,
+                        )
+                        * NORM_SLACK
                     )
-                    * NORM_SLACK
-                )
 
-            # Every device's per-head key peaks (phase A): the largest over devices.
-            if P > 1:
-                await_bytes(kmax_in.at[parity, pl.ds(0, P - 1)], kmax_recv.at[0])
-            ck = copy(kmax_in.at[parity], kall, bsem.at[4])
-            ck.start()
-            ck.wait()
-            kpeak_heads = (
-                jnp.max(kall[:, 0:1, :], axis=0) * NORM_SLACK
-            )  # [1, 128]: lane = head
-            lane = lax.broadcasted_iota(jnp.int32, kpeak_heads.shape, 1)
+                # Every device's per-head key peaks (phase A): awaited once in the full pass.
+                if not is_tail and P > 1:
+                    await_bytes(kmax_in.at[parity, pl.ds(0, P - 1)], kmax_recv.at[0])
+                ck = copy(kmax_in.at[parity], kall, bsem.at[4])
+                ck.start()
+                ck.wait()
+                kpeak_heads = (
+                    jnp.max(kall[:, 0:1, :], axis=0) * NORM_SLACK
+                )  # [1, 128]: lane = head
+                lane = lax.broadcasted_iota(jnp.int32, kpeak_heads.shape, 1)
 
-            def q_copy(it, slot):
-                lh, qt = it // q_tiles, it % q_tiles
-                return copy(
-                    kv_buf.at[parity, 0, lh, pl.ds(pl.multiple_of(qt * BQ, BQ), BQ)],
-                    qd.at[slot],
-                    bsem.at[5 + slot],
-                )
-
-            def update(slot, start, variant, masked, q):
-                s = (
-                    lax.dot_general(
-                        k[slot, pl.ds(start, SUB), :],
-                        q[...],
-                        LAST,
-                        preferred_element_type=F32,
+                def q_copy(it, slot):
+                    if is_tail:
+                        lh = it
+                        q_slice = pl.ds(tail_q_start, bq)
+                    else:
+                        lh, qt = it // n_qt, it % n_qt
+                        q_slice = pl.ds(pl.multiple_of(qt * bq, bq), bq)
+                    return copy(
+                        kv_buf.at[parity, 0, lh, q_slice],
+                        qd.at[slot],
+                        bsem.at[5 + slot],
                     )
-                    * scale_l2
-                )
-                if masked is not None and tiling.mask_scores and variant == "fixed":
-                    # A per-key column: s - 0 is s, s - inf is -inf (scores are
-                    # finite), whose exp2 is the select's 0. The fixed path only:
-                    # there exp2 takes s as is, so a fused multiply-add of the
-                    # scale and the column rounds once, as the product alone does;
-                    # rowfix and online subtract an offset next, which the select
-                    # keeps a separate rounding of the scaled score.
-                    kcol = lax.broadcasted_iota(jnp.int32, (SUB, 1), 0) + masked
-                    s = s - jnp.where(kcol < valid, 0.0, jnp.inf)
-                elif masked is not None:
-                    kidx = lax.broadcasted_iota(jnp.int32, s.shape, 0) + masked
-                    s = jnp.where(kidx < valid, s, _MASK)
-                vs = v[slot, pl.ds(start, SUB), :]
-                if variant == "online":
-                    m_prev = m_run[0:1, :]
-                    m_new = jnp.maximum(m_prev, jnp.max(s, axis=0, keepdims=True))
-                    alpha = jnp.exp2(m_prev - m_new)
-                    p_ = jnp.exp2(s - m_new)
-                    l_run[0:1, :] = alpha * l_run[0:1, :] + jnp.sum(
-                        p_, axis=0, keepdims=True
+
+                def update(slot, start, variant, masked, q):
+                    s = (
+                        lax.dot_general(
+                            k[slot, pl.ds(start, SUB), :],
+                            q[...],
+                            LAST,
+                            preferred_element_type=F32,
+                        )
+                        * scale_l2
                     )
-                    o_run[...] = alpha * o_run[...] + lax.dot_general(
+                    if masked is not None and tiling.mask_scores and variant == "fixed":
+                        # A per-key column: s - 0 is s, s - inf is -inf (scores are
+                        # finite), whose exp2 is the select's 0. The fixed path only:
+                        # there exp2 takes s as is, so a fused multiply-add of the
+                        # scale and the column rounds once, as the product alone does;
+                        # rowfix and online subtract an offset next, which the select
+                        # keeps a separate rounding of the scaled score.
+                        kcol = lax.broadcasted_iota(jnp.int32, (SUB, 1), 0) + masked
+                        s = s - jnp.where(kcol < valid, 0.0, jnp.inf)
+                    elif masked is not None:
+                        kidx = lax.broadcasted_iota(jnp.int32, s.shape, 0) + masked
+                        s = jnp.where(kidx < valid, s, _MASK)
+                    vs = v[slot, pl.ds(start, SUB), :]
+                    if variant == "online":
+                        m_prev = m_run[0:1, :]
+                        m_new = jnp.maximum(m_prev, jnp.max(s, axis=0, keepdims=True))
+                        alpha = jnp.exp2(m_prev - m_new)
+                        p_ = jnp.exp2(s - m_new)
+                        l_run[0:1, :] = alpha * l_run[0:1, :] + jnp.sum(
+                            p_, axis=0, keepdims=True
+                        )
+                        o_run[...] = alpha * o_run[...] + lax.dot_general(
+                            vs, p_.astype(BF16), FIRST, preferred_element_type=F32
+                        )
+                        m_run[0:1, :] = m_new
+                        return
+                    p_ = jnp.exp2(s if variant == "fixed" else s - mrow[0:1, :])
+                    l_run[0:1, :] += jnp.sum(p_, axis=0, keepdims=True)
+                    o_run[...] += lax.dot_general(
                         vs, p_.astype(BF16), FIRST, preferred_element_type=F32
                     )
-                    m_run[0:1, :] = m_new
-                    return
-                p_ = jnp.exp2(s if variant == "fixed" else s - mrow[0:1, :])
-                l_run[0:1, :] += jnp.sum(p_, axis=0, keepdims=True)
-                o_run[...] += lax.dot_general(
-                    vs, p_.astype(BF16), FIRST, preferred_element_type=F32
-                )
 
-            def attend(lh, variant, q, zero=True):
-                """The key tiles of real rows only against the query tile in ``q``, one
-                softmax variant, from a fresh state (online: its running max at
-                ``_MASK``, which only online reads). Starts the edge tile's copy;
-                ``edge`` finishes it. ``zero`` False: the sum and output are already
-                zero (zero_ahead)."""
-                if variant == "online":
-                    m_run[0:1, :] = jnp.full((1, BQ), _MASK, F32)
-                if zero:
-                    l_run[...] = jnp.zeros(l_run.shape, F32)
-                    o_run[...] = jnp.zeros(o_run.shape, F32)
-                for c in kv_fetch(lh, 0, 0):
-                    c.start()
+                def attend(lh, variant, q, zero=True):
+                    """The key tiles of real rows only against the query tile in ``q``, one
+                    softmax variant, from a fresh state (online: its running max at
+                    ``_MASK``, which only online reads). Starts the edge tile's copy;
+                    ``edge`` finishes it. ``zero`` False: the sum and output are already
+                    zero (zero_ahead)."""
+                    if variant == "online":
+                        m_run[0:1, :] = jnp.full((1, bq), _MASK, F32)
+                    if zero:
+                        l_run[...] = jnp.zeros(l_run.shape, F32)
+                        o_run[...] = jnp.zeros(o_run.shape, F32)
+                    for c in kv_fetch(lh, 0, 0):
+                        c.start()
 
-                def step(j, carry):
-                    slot = j % 2
-                    for c in kv_fetch(lh, j, slot):
+                    def step(j, carry):
+                        slot = j % 2
+                        for c in kv_fetch(lh, j, slot):
+                            c.wait()
+
+                        @pl.when(j + 1 < n_all)
+                        def _next():
+                            for c in kv_fetch(lh, j + 1, 1 - slot):
+                                c.start()
+
+                        for st in range(0, BKV, SUB):
+                            update(slot, st, variant, None, q)
+                        return carry
+
+                    lax.fori_loop(0, full_tiles, step, None)
+
+                def edge_wait(lh):
+                    for c in kv_fetch(lh, full_tiles, full_tiles % 2):
                         c.wait()
 
-                    @pl.when(j + 1 < n_all)
-                    def _next():
-                        for c in kv_fetch(lh, j + 1, 1 - slot):
-                            c.start()
+                def edge(lh, q, variant):
+                    """The tile holding the last real row, masked keys weighing 0, in the
+                    variant of the state before it."""
 
-                    for st in range(0, BKV, SUB):
-                        update(slot, st, variant, None, q)
-                    return carry
+                    @pl.when(has_edge)
+                    def _():
+                        edge_wait(lh)
+                        base = full_tiles * BKV
 
-                lax.fori_loop(0, full_tiles, step, None)
+                        def sub(
+                            i, c
+                        ):  # rolled: one sub-block of code a variant (the edge is 1 tile of many)
+                            st = pl.multiple_of(i * SUB, SUB)
+                            update(full_tiles % 2, st, variant, base + st, q)
+                            return c
 
-            def edge_wait(lh):
-                for c in kv_fetch(lh, full_tiles, full_tiles % 2):
-                    c.wait()
+                        lax.fori_loop(0, BKV // SUB, sub, None)
 
-            def edge(lh, q, variant):
-                """The tile holding the last real row, masked keys weighing 0, in the
-                variant of the state before it."""
+                def out_send(it, slot, wait_only):
+                    if is_tail:
+                        lh = it
+                        owner = tail_owner
+                        dst = attn_buf.at[parity, me * LH + lh, pl.ds(tail_dst_row, bq)]
+                    else:
+                        lh, qt = it // n_qt, it % n_qt
+                        owner = (qt * bq) // R
+                        row = qt * bq - owner * R
+                        dst = attn_buf.at[
+                            parity, me * LH + lh, pl.ds(pl.multiple_of(row, bq), bq)
+                        ]
+                    src = stage.at[slot]
+                    local = copy(src, dst, osem.at[slot, 1])
+                    if P == 1:
+                        (local.wait if wait_only else local.start)()
+                        return
+                    remote = pltpu.make_async_remote_copy(
+                        src,
+                        dst,
+                        osem.at[slot, 0],
+                        attn_recv.at[0],
+                        device_id=device(owner),
+                    )
+                    if wait_only:
+                        pl.when(owner == me)(local.wait)
+                        pl.when(owner != me)(remote.wait_send)
+                    else:
+                        pl.when(owner == me)(local.start)
+                        pl.when(owner != me)(remote.start)
 
-                @pl.when(has_edge)
-                def _():
-                    edge_wait(lh)
-                    base = full_tiles * BKV
+                items = LH * n_qt
 
-                    def sub(
-                        i, c
-                    ):  # rolled: one sub-block of code a variant (the edge is 1 tile of many)
-                        st = pl.multiple_of(i * SUB, SUB)
-                        update(full_tiles % 2, st, variant, base + st, q)
-                        return c
+                def item(it, carry):
+                    if is_tail:
+                        lh = it
+                        q_start = tail_q_start
+                    else:
+                        lh, qt = it // n_qt, it % n_qt
+                        q_start = qt * bq
 
-                    lax.fori_loop(0, BKV // SUB, sub, None)
+                    qs = it % 2
+                    q = qd.at[qs]
 
-            def item(it, carry):
-                lh, qt = it // q_tiles, it % q_tiles
+                    if not is_tail:
 
-                qs = it % 2
-                q = qd.at[qs]
+                        @pl.when(qt == 0)
+                        def _new_head():
+                            if bulk:  # this head's rows from every peer, then the next head's out
+                                with scope("B.headwait", 2):
+                                    await_bytes(
+                                        kv_buf.at[parity, :, lh, pl.ds(0, (P - 1) * R)],
+                                        kv_recv.at[lh],
+                                    )
 
-                @pl.when(qt == 0)
-                def _new_head():
-                    if (
-                        bulk
-                    ):  # this head's rows from every peer, then the next head's out
-                        with scope("B.headwait", 2):
-                            await_bytes(
-                                kv_buf.at[parity, :, lh, pl.ds(0, (P - 1) * R)],
-                                kv_recv.at[lh],
+                                @pl.when(lh + 1 < LH)
+                                def _():
+                                    bulk_sends(lh + 1, wait_only=False)
+
+                            q_copy(
+                                it, qs
+                            ).start()  # a head's first query tile: only once its data is in
+
+                    q_copy(it, qs).wait()
+
+                    prefetch_cond = (
+                        (it + 1 < items)
+                        if is_tail
+                        else ((it + 1 < items) & ((it + 1) % n_qt != 0))
+                    )
+
+                    @pl.when(prefetch_cond)
+                    def _prefetch_q():
+                        q_copy(it + 1, 1 - qs).start()
+
+                    # Per query row, an upper bound of its scores (log2 units): |q| max|k| scale.
+                    qsq = sq_rows(q[...])
+                    kmax_s = jnp.max(
+                        jnp.where(lane == me * LH + lh, kpeak_heads, 0.0),
+                        axis=1,
+                        keepdims=True,
+                    )
+                    bound_row = jnp.sqrt(qsq[0:1, :] * kmax_s) * scale_l2
+                    bound = jnp.max(bound_row)
+                    if softmax == "auto":
+                        # A row whose sum is under ROW_FLOOR may have lost its largest
+                        # weights to underflow: the item reruns with a running max.
+                        # Fixed: a real row whose best score is under about -80 sums
+                        # under the floor (its products p v 2^-17 can flush to zero);
+                        # padding rows do not count. Rowfix: every row, as its own guard
+                        # (a padding row's sum can underflow to 0, and 0/0 would reach
+                        # the next layer's masked keys). Laid out so the fixed path
+                        # (~98% of items) runs one span of code: its check ends the
+                        # fixed branch, and rowfix and the rerun sit in one branch it
+                        # skips. floor_flag carries the check out of the branch that
+                        # made it.
+                        fixed_ok = bound <= min(
+                            FIXED_BOUND, FIXED_SUM_LOG2 - math.log2(S)
+                        )
+
+                        @pl.when(fixed_ok)
+                        def _fixed():
+                            attend(lh, "fixed", q, zero=not tiling.zero_ahead)
+                            edge(lh, q, "fixed")
+                            # Real rows only: padding rows' fixed sums are >= 2^-109 a
+                            # key, their outputs finite.
+                            qrow = lax.broadcasted_iota(jnp.int32, (1, bq), 1) + q_start
+                            lmin = jnp.min(
+                                jnp.where(qrow < valid, l_run[0:1, :], ROW_FLOOR)
                             )
-
-                        @pl.when(lh + 1 < LH)
-                        def _():
-                            bulk_sends(lh + 1, wait_only=False)
-
-                    q_copy(
-                        it, qs
-                    ).start()  # a head's first query tile: only once its data is in
-
-                q_copy(it, qs).wait()
-
-                @pl.when((it + 1 < LH * q_tiles) & ((it + 1) % q_tiles != 0))
-                def _prefetch_q():  # the next query tile of this head, during this item
-                    q_copy(it + 1, 1 - qs).start()
-
-                # Per query row, an upper bound of its scores (log2 units): |q| max|k| scale.
-                qsq = sq_rows(q[...])
-                kmax_s = jnp.max(
-                    jnp.where(lane == me * LH + lh, kpeak_heads, 0.0),
-                    axis=1,
-                    keepdims=True,
-                )
-                bound_row = jnp.sqrt(qsq[0:1, :] * kmax_s) * scale_l2
-                bound = jnp.max(bound_row)
-                if softmax == "auto":
-                    # A row whose sum is under ROW_FLOOR may have lost its largest
-                    # weights to underflow: the item reruns with a running max.
-                    # Fixed: a real row whose best score is under about -80 sums
-                    # under the floor (its products p v 2^-17 can flush to zero);
-                    # padding rows do not count. Rowfix: every row, as its own guard
-                    # (a padding row's sum can underflow to 0, and 0/0 would reach
-                    # the next layer's masked keys). Laid out so the fixed path
-                    # (~98% of items) runs one span of code: its check ends the
-                    # fixed branch, and rowfix and the rerun sit in one branch it
-                    # skips. floor_flag carries the check out of the branch that
-                    # made it.
-                    fixed_ok = bound <= min(FIXED_BOUND, FIXED_SUM_LOG2 - math.log2(S))
-
-                    @pl.when(fixed_ok)
-                    def _fixed():
-                        attend(lh, "fixed", q, zero=not tiling.zero_ahead)
-                        edge(lh, q, "fixed")
-                        # Real rows only: padding rows' fixed sums are >= 2^-109 a
-                        # key, their outputs finite.
-                        qrow = lax.broadcasted_iota(jnp.int32, (1, BQ), 1) + qt * BQ
-                        lmin = jnp.min(
-                            jnp.where(qrow < valid, l_run[0:1, :], ROW_FLOOR)
-                        )
-                        floor_flag[0] = jnp.logical_not(lmin >= ROW_FLOOR).astype(
-                            jnp.int32
-                        )
-
-                    # Without the fixed path the flag is stale, but the branch runs.
-                    @pl.when(jnp.logical_not(fixed_ok) | (floor_flag[0] != 0))
-                    def _cold():
-                        @pl.when(jnp.logical_not(fixed_ok))  # also a NaN bound
-                        def _rowfix():
-                            mrow[0:1, :] = bound_row - ROW_HEADROOM
-                            attend(lh, "rowfix", q)
-                            edge(lh, q, "rowfix")
-                            lmin = jnp.min(l_run[0:1, :])  # every row
                             floor_flag[0] = jnp.logical_not(lmin >= ROW_FLOOR).astype(
                                 jnp.int32
                             )
 
-                        @pl.when(floor_flag[0] != 0)
-                        def _online():
-                            attend(lh, "online", q)
-                            edge(lh, q, "online")
+                        # Without the fixed path the flag is stale, but the branch runs.
+                        @pl.when(jnp.logical_not(fixed_ok) | (floor_flag[0] != 0))
+                        def _cold():
+                            @pl.when(jnp.logical_not(fixed_ok))  # also a NaN bound
+                            def _rowfix():
+                                mrow[0:1, :] = bound_row - ROW_HEADROOM
+                                attend(lh, "rowfix", q)
+                                edge(lh, q, "rowfix")
+                                lmin = jnp.min(l_run[0:1, :])  # every row
+                                floor_flag[0] = jnp.logical_not(
+                                    lmin >= ROW_FLOOR
+                                ).astype(jnp.int32)
 
-                else:  # forced (tests): the caller vouches for the bounds
-                    mrow[0:1, :] = bound_row - ROW_HEADROOM
-                    attend(lh, softmax, q)
-                    edge(lh, q, softmax)
+                            @pl.when(floor_flag[0] != 0)
+                            def _online():
+                                attend(lh, "online", q)
+                                edge(lh, q, "online")
 
-                slot = it % 2
+                    else:  # forced (tests): the caller vouches for the bounds
+                        mrow[0:1, :] = bound_row - ROW_HEADROOM
+                        attend(lh, softmax, q)
+                        edge(lh, q, softmax)
 
-                @pl.when(it >= 2)
-                def _free():  # the slot's send from two items ago
-                    out_send(it - 2, slot, wait_only=True)
+                    slot = it % 2
 
-                stage[slot] = (o_run[...] / (l_run[0:1, :] * V_SCALE)).T.astype(BF16)
-                if tiling.zero_ahead and softmax == "auto":
-                    # The next item's sum and output, zeroed beside the output's
-                    # transposes (ahead of the send, which orders the stores).
+                    @pl.when(it >= 2)
+                    def _free():  # the slot's send from two items ago
+                        out_send(it - 2, slot, wait_only=True)
+
+                    stage[slot] = (o_run[...] / (l_run[0:1, :] * V_SCALE)).T.astype(
+                        BF16
+                    )
+                    if tiling.zero_ahead and softmax == "auto":
+                        # The next item's sum and output, zeroed beside the output's
+                        # transposes (ahead of the send, which orders the stores).
+                        l_run[...] = jnp.zeros(l_run.shape, F32)
+                        o_run[...] = jnp.zeros(o_run.shape, F32)
+                    out_send(it, slot, wait_only=False)
+                    return carry
+
+                if is_tail:
+                    q_copy(0, 0).start()
+                if tiling.zero_ahead and softmax == "auto":  # the first item's state
                     l_run[...] = jnp.zeros(l_run.shape, F32)
                     o_run[...] = jnp.zeros(o_run.shape, F32)
-                out_send(it, slot, wait_only=False)
-                return carry
+                lax.fori_loop(0, items, item, None)
+                for back in range(min(2, items), 0, -1):
+                    out_send(items - back, (items - back) % 2, wait_only=True)
+                if not is_tail and bulk:
 
-            def out_send(it, slot, wait_only):
-                lh, qt = it // q_tiles, it % q_tiles
-                owner = (qt * BQ) // R
-                row = qt * BQ - owner * R
-                dst = attn_buf.at[
-                    parity, me * LH + lh, pl.ds(pl.multiple_of(row, BQ), BQ)
-                ]
-                src = stage.at[slot]
-                local = copy(src, dst, osem.at[slot, 1])
-                if P == 1:
-                    (local.wait if wait_only else local.start)()
-                    return
-                remote = pltpu.make_async_remote_copy(
-                    src, dst, osem.at[slot, 0], attn_recv.at[0], device_id=device(owner)
-                )
-                if wait_only:
-                    pl.when(owner == me)(local.wait)
-                    pl.when(owner != me)(remote.wait_send)
-                else:
-                    pl.when(owner == me)(local.start)
-                    pl.when(owner != me)(remote.start)
+                    def wait_bulk(lh_next, c):
+                        bulk_sends(lh_next, wait_only=True)
+                        return c
 
-            items = LH * q_tiles
-            if tiling.zero_ahead and softmax == "auto":  # the first item's state
-                l_run[...] = jnp.zeros(l_run.shape, F32)
-                o_run[...] = jnp.zeros(o_run.shape, F32)
-            lax.fori_loop(0, items, item, None)
-            for back in range(min(2, items), 0, -1):
-                out_send(items - back, (items - back) % 2, wait_only=True)
-            if bulk:
+                    lax.fori_loop(1, LH, wait_bulk, None)
 
-                def wait_bulk(lh_next, c):
-                    bulk_sends(lh_next, wait_only=True)
-                    return c
+            pl.run_scoped(
+                scoped,
+                pltpu.VMEM(
+                    (2, bq, D), BF16
+                ),  # query tiles (this item's, the next one's)
+                pltpu.VMEM((2, BKV, D), BF16),
+                pltpu.VMEM((2, BKV, D), BF16),
+                pltpu.VMEM((8, bq), F32),  # running max (online)
+                pltpu.VMEM((8, bq), F32),  # running sum
+                pltpu.VMEM((D, bq), F32),  # running output, transposed
+                pltpu.VMEM((8, bq), F32),  # per-query offsets (rowfix)
+                pltpu.VMEM((P, 8, 128), F32),  # every device's per-head key peaks
+                pltpu.VMEM((2, bq, D), BF16),
+                pltpu.SemaphoreType.DMA((7,)),
+                pltpu.SemaphoreType.DMA(
+                    (2, 2)
+                ),  # output sends per stage slot: remote, local
+            )
 
-                lax.fori_loop(1, LH, wait_bulk, None)
-
-        pl.run_scoped(
-            scoped,
-            pltpu.VMEM((2, BQ, D), BF16),  # query tiles (this item's, the next one's)
-            pltpu.VMEM((2, BKV, D), BF16),
-            pltpu.VMEM((2, BKV, D), BF16),
-            pltpu.VMEM((8, BQ), F32),  # running max (online)
-            pltpu.VMEM((8, BQ), F32),  # running sum
-            pltpu.VMEM((D, BQ), F32),  # running output, transposed
-            pltpu.VMEM((8, BQ), F32),  # per-query offsets (rowfix)
-            pltpu.VMEM((P, 8, 128), F32),  # every device's per-head key peaks
-            pltpu.VMEM((2, BQ, D), BF16),
-            pltpu.SemaphoreType.DMA((7,)),
-            pltpu.SemaphoreType.DMA(
-                (2, 2)
-            ),  # output sends per stage slot: remote, local
-        )
+        run_phase_b_pass(BQ, is_tail=False)
+        if TRIMMED > 0:
+            # Separate scoped pass for the trimmed last query tile (width BQ_LAST):
+            # keeps the full-tile loop's bundle count within a single instruction overlay.
+            run_phase_b_pass(BQ_LAST, is_tail=True)
 
     # ------------------------------------------------------------ phase C
     def phase_c(layer, parity):
@@ -1281,9 +1336,28 @@ def _kernel(
             x_in(0).start()
             if P > 1:  # every peer's heads' output for my rows (mine were waited)
                 with scope("C.wait", 2):
-                    await_bytes(
-                        attn_buf.at[parity, pl.ds(0, (P - 1) * LH)], attn_recv.at[0]
-                    )
+                    if TRIMMED == 0:
+                        await_bytes(
+                            attn_buf.at[parity, pl.ds(0, (P - 1) * LH)],
+                            attn_recv.at[0],
+                        )
+                    else:
+                        pl.when(me < P - 1)(
+                            lambda: await_bytes(
+                                attn_buf.at[parity, pl.ds(0, (P - 1) * LH)],
+                                attn_recv.at[0],
+                            )
+                        )
+                        pl.when(me == P - 1)(
+                            lambda: await_bytes(
+                                attn_buf.at[
+                                    parity,
+                                    pl.ds(0, (P - 1) * LH),
+                                    pl.ds(0, R - TRIMMED),
+                                ],
+                                attn_recv.at[0],
+                            )
+                        )
             start(attn_rows(0))
             lax.fori_loop(0, tiles, row_tile, None)
             x_out(tiles - 1).wait()
@@ -1487,6 +1561,40 @@ def _kernel(
     if counts:
         cw.wait()
 
+    if TRIMMED > 0:
+        # Rank P - 1's trailing TRIMMED rows are never written by phase B; zero
+        # them once so phase C never reads uninitialized HBM garbage/NaNs.
+        def _zero_attn_tail():
+            chunk_r = 128
+
+            def _run(zbuf, zsem):
+                zbuf[...] = jnp.zeros(zbuf.shape, BF16)
+
+                def _copy_chunk(c, carry):
+                    r_off = (R - TRIMMED) + pl.multiple_of(c * chunk_r, chunk_r)
+                    for par in range(2):
+                        cp = copy(
+                            zbuf,
+                            attn_buf.at[par, :, pl.ds(r_off, chunk_r)],
+                            zsem.at[0],
+                        )
+                        cp.start()
+                        cp.wait()
+                    return carry
+
+                lax.fori_loop(0, TRIMMED // chunk_r, _copy_chunk, None)
+
+            pl.run_scoped(
+                _run,
+                pltpu.VMEM((heads, chunk_r, D), BF16),
+                pltpu.SemaphoreType.DMA((1,)),
+            )
+
+        if P == 1:
+            _zero_attn_tail()
+        else:
+            pl.when(me == P - 1)(_zero_attn_tail)
+
     def layer_body(layer, carry):
         parity = layer % 2
         cv = copy(vecs_ref.at[layer], vec_v, sems.at[0])
@@ -1564,6 +1672,12 @@ def stack(
         raise ValueError(f"stack: {T} text rows in k2/v2, cfg.text_len {cfg.text_len}")
     if isinstance(valid, int) and not 0 < valid <= S:  # phase B's key tiles
         raise ValueError(f"stack: valid must be in [1, {S}], got {valid}")
+    if tiling.block_q_last:
+        q_end = S - (tiling.block_q - tiling.block_q_last)
+        if isinstance(valid, int) and valid > q_end:
+            raise ValueError(
+                f"stack: valid ({valid}) exceeds trimmed query rows ({q_end})"
+            )
     if softmax not in ("auto", "fixed", "rowfix", "online"):
         raise ValueError(f"stack: softmax {softmax!r}")
     if (keys is None) != (key_weights is None):

@@ -749,6 +749,35 @@ class TestKernelInterpret(CustomTestCase):
             with self.subTest(dma=dma):
                 self._run(valid_pad=0, dma=dma)
 
+    def test_trimmed_last_query_tile(self):
+        """Trimming the final query tile (``block_q_last``) matches the untrimmed
+        kernel bit for bit on all real rows with no races or leaked semaphores."""
+        valid = 360
+        case = _case(
+            rows=512, valid_pad=512 - valid, layers=1, heads=4, ffn=512, text_len=32
+        )
+        base = Tiling(
+            qkv_rows=128,
+            mlp_rows=128,
+            cols=256,
+            block_q=256,
+            block_kv=128,
+            sub_kv=128,
+            down_cols=256,
+            cross_keys=(16,),
+            cross_step=2,
+            pipelined_epilogues=True,
+            mask_scores=True,
+            zero_ahead=True,
+        )
+        want = _interpret(case, base, dma="on_wait")
+        trimmed = dataclasses.replace(base, block_q_last=128)
+        for dma in ("on_wait", "eager"):
+            with self.subTest(dma=dma):
+                got = _interpret(case, trimmed, dma=dma)
+                self.assertTrue(np.isfinite(got).all())
+                _same_bits(self, got[:valid], want[:valid])
+
     def test_padding_rows_do_not_reach_real_rows(self):
         """The real rows' output is the same bits whatever the padding rows hold
         (zeros, or random values like real rows'), under each softmax variant
@@ -1245,10 +1274,12 @@ class TestKernelInterpretMultiDevice(CustomTestCase):
     streaming, races and semaphores watched), and a 2 x 2 ("cfg", "sp") mesh."""
 
     CASE = dict(layers=2, devices=2, text_len=256, text_real=40, valid_pad=6)
+    TRIMMED_CASE = {**CASE, "rows": 512, "valid_pad": 152}
 
     @classmethod
     def setUpClass(cls):
         one_device = {**cls.CASE, "devices": 1, "rows": 512}
+        trim_tiling = {**_OPTIONS, "block_q": 256, "block_kv": 128, "sub_kv": 128}
         cls.results = _on_devices(
             2,
             [
@@ -1256,6 +1287,15 @@ class TestKernelInterpretMultiDevice(CustomTestCase):
                 dict(mesh=[2], case=cls.CASE, keys=(64, 64)),
                 dict(mesh=[2], case=cls.CASE, keys=(64, 64), tiling=_OPTIONS),
                 dict(mesh=1, case=one_device, keys=(64,)),
+                dict(
+                    mesh=[2], case=cls.TRIMMED_CASE, keys=(64, 64), tiling=trim_tiling
+                ),
+                dict(
+                    mesh=[2],
+                    case=cls.TRIMMED_CASE,
+                    keys=(64, 64),
+                    tiling={**trim_tiling, "block_q_last": 128},
+                ),
             ],
         )
 
@@ -1266,6 +1306,19 @@ class TestKernelInterpretMultiDevice(CustomTestCase):
         r = self.results[0]
         self.assertEqual((r["races"], r["keys"], r["finite"]), (False, [64, 128], True))
         self.assertLess(r["err"], 1.1 * r["ref_err"] + 1e-4)
+
+    def test_two_devices_trimmed_last_query_tile(self):
+        """Trimming the last query tile on rank P - 1 over two ranks and two
+        layers (two query tiles a rank, so the last rank owns both a full tile
+        and the trimmed tail) matches the untrimmed kernel bit for bit on every
+        real row with no races or leaked semaphores."""
+        untrimmed, trimmed = self.results[4], self.results[5]
+        valid = (
+            self.TRIMMED_CASE["devices"] * self.TRIMMED_CASE["rows"]
+            - self.TRIMMED_CASE["valid_pad"]
+        )
+        self.assertEqual((trimmed["races"], trimmed["finite"]), (False, True))
+        _same_bits(self, trimmed["got"][:valid], untrimmed["got"][:valid])
 
     def test_two_devices_match_one_device(self):
         """Each row's arithmetic is the same whichever device holds it: the
@@ -1587,6 +1640,12 @@ class TestTiling(CustomTestCase):
                 self.assertTrue(tiling.pipelined_epilogues)
                 self.assertGreaterEqual(rows * devices, tokens)
                 tiling.check(rows, devices, 5120, 13824, 40)
+        t4, _ = for_tokens(21 * 45 * 80, 4, Tiling(pipelined_epilogues=True))
+        self.assertEqual(t4.block_q_last, 7680)
+        t8, _ = for_tokens(21 * 45 * 80, 8, Tiling(pipelined_epilogues=True))
+        self.assertEqual(t8.block_q_last, 4096)
+        t480, _ = for_tokens(21 * 30 * 52, 4, Tiling(pipelined_epilogues=True))
+        self.assertEqual(t480.block_q_last, 0)
 
     def test_rejects_misfit(self):
         with self.assertRaises(ValueError):
@@ -1624,6 +1683,14 @@ class TestTiling(CustomTestCase):
             (Tiling(sub_kv=768), 8192, 4, "sub_kv must divide"),
             (Tiling(down_cols=384), 8192, 4, "down_cols must divide"),
             (Tiling(), 8192, 3, "3 devices must divide 40 heads"),
+            (Tiling(block_q=4096, block_q_last=4096), 8192, 4, "block_q_last must be"),
+            (Tiling(block_q=4096, block_q_last=500), 8192, 4, "block_q_last must be"),
+            (
+                Tiling(block_q=8192, block_q_last=4096),
+                8192,
+                1,
+                "at least two query tiles",
+            ),
         ):
             with self.subTest(why), self.assertRaisesRegex(ValueError, why):
                 tiling.check(rows, devices, 5120, 13824, 40)
@@ -1643,10 +1710,10 @@ class TestOp(CustomTestCase):
         torch_tpu, the export and the shard_map are stand-ins."""
         import inspect
 
+        import torch
         from jax.sharding import Mesh
         from jax.sharding import PartitionSpec as P
 
-        from sglang_tpu import pallas_jax_op
         from sglang_tpu.multimodal_gen.wan.megakernel import op
 
         meshes, exported = [], {}
@@ -1661,6 +1728,8 @@ class TestOp(CustomTestCase):
 
         pallas = types.ModuleType("torch_tpu._internal.pallas")
         pallas.get_pallas_mesh = get_pallas_mesh
+        pallas_jax_op = types.ModuleType("sglang_tpu.pallas_jax_op")
+        pallas_jax_op.cpu_export_jax_op = export
         tiling = Tiling(
             block_q=8192,
             block_kv=1024,
@@ -1676,33 +1745,45 @@ class TestOp(CustomTestCase):
                     "torch_tpu": types.ModuleType("torch_tpu"),
                     "torch_tpu._internal": types.ModuleType("torch_tpu._internal"),
                     "torch_tpu._internal.pallas": pallas,
+                    "sglang_tpu.pallas_jax_op": pallas_jax_op,
                 },
             ),
-            unittest.mock.patch.object(pallas_jax_op, "cpu_export_jax_op", export),
+            unittest.mock.patch.object(
+                torch, "tpu", types.SimpleNamespace(pallas=pallas), create=True
+            ),
             unittest.mock.patch.object(
                 op, "sharded_stack", lambda *a, **k: lambda *args: args
             ),
         ):
             self.assertEqual(op.build_stack_op(ref.Config(), 2, 4, tiling, 2), "op")
-        self.assertEqual(meshes, [(("cfg", "sp"), (2, 4))])
+            full_exported = dict(exported)
+            trimmed = dataclasses.replace(tiling, block_q_last=4096)
+            self.assertEqual(op.build_stack_op(ref.Config(), 2, 4, trimmed, 2), "op")
+            trimmed_exported = dict(exported)
+        self.assertEqual(meshes, [(("cfg", "sp"), (2, 4))] * 2)
         self.assertEqual(
-            exported["name"],
+            full_exported["name"],
             "sglang_tpu_pallas::wan_stack_cfg2_sp4_L40_q8192_kv1024_s512_r1024x1024"
+            "_pe_nb_ns_ms_za_up8_tr2",
+        )
+        self.assertEqual(
+            trimmed_exported["name"],
+            "sglang_tpu_pallas::wan_stack_cfg2_sp4_L40_q8192_ql4096_kv1024_s512_r1024x1024"
             "_pe_nb_ns_ms_za_up8_tr2",
         )
         rows, branch, rep = P(("cfg", "sp")), P("cfg"), P()
         self.assertEqual(
-            exported["input_partition_specs"],
+            full_exported["input_partition_specs"],
             (rows,) * 3 + (rep,) + (branch,) * 4 + (rep,) * 8,
         )
-        self.assertEqual(exported["output_partition_specs"], (rows,))
-        names = list(inspect.signature(exported["function"]).parameters)
+        self.assertEqual(full_exported["output_partition_specs"], (rows,))
+        names = list(inspect.signature(full_exported["function"]).parameters)
         self.assertEqual(
             names,
             ["x", "cos", "sin", "e", "k2", "v2", "keys", "key_weights", "valid"]
             + list(mk.KERNEL_WEIGHTS),
         )
-        self.assertEqual(exported["function"](*names), tuple(names))
+        self.assertEqual(full_exported["function"](*names), tuple(names))
 
 
 if __name__ == "__main__":
