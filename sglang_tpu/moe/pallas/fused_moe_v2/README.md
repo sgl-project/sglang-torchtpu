@@ -62,6 +62,54 @@ from the same expert location metadata, so weights and table cannot disagree.
 Runtime EPLB and `--ep-dispatch-algorithm fake` are refused, as is a file without
 a row for every fused layer. The DSpark draft layers are not placed.
 
+### Building a layout from recorded load in DeepSeek-V4.1
+
+SGLang's recorder flow works with fused EP, and the counts are the kernel's.
+With `--expert-distribution-recorder-mode stat` every placed layer's op also
+returns `expert_load` (the rows routed to each physical slot), and a
+direct-compile callback adds this rank's slots to the recorder while it is
+recording. Without the flag the op has no such output.
+
+1. Start with the default layout and the recorder:
+   `--expert-distribution-recorder-mode stat
+   --expert-distribution-recorder-buffer-size 4096 --admin-api-key <key>`.
+   The buffer keeps the last N forward passes (40 layers x 384 slots of int32:
+   61 KB a pass on every rank). The unbounded buffer (`-1`) is refused: it
+   compiles one program a pass on TPU.
+2. Record a window of the phase you will serve: prefill-only or decode-only
+   traffic. One window mixes whatever ran while it was recording.
+
+   ```bash
+   H="Authorization: Bearer <key>"
+   curl -X POST -H "$H" localhost:30000/start_expert_distribution_record
+   # ... traffic ...
+   curl -X POST -H "$H" localhost:30000/stop_expert_distribution_record
+   curl -X POST -H "$H" localhost:30000/dump_expert_distribution_record
+   ```
+
+   Rank 0 writes `expert_distribution_recorder_<time>.pt` under
+   `SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR` (default `/tmp`).
+3. Restart without the recorder and with `--init-expert-location <that file>`.
+   SGLang's `--eplb-algorithm` computes the layout from the counts at start-up:
+   it reorders the experts over the ranks and, with the optional
+   `--ep-num-redundant-experts N`, gives N replica slots to the most loaded
+   experts. The default algorithm balances the window's totals and may put a
+   replica on a rank that already holds that expert; that slot then adds no
+   balance.
+4. Compare the two servers on traffic the counts did not come from: the tokens
+   of fixed prompts sent to the same DP ranks (a placement moves an expert, it
+   does not change what the expert computes), `max_total_num_tokens` in the
+   server log (replica slots take HBM from the KV cache), and throughput and
+   latency under the same load. Bracket the layout server with default-layout
+   servers: two servers with the same settings differ by a few percent, more
+   while the compile cache is still filling.
+
+The counts are the rows the kernel routed, real rows only: the layer masks
+padding rows before the kernel. Prefill and plain decode use
+`num_token_non_padded`; a DSpark target-verify batch, which is built at its
+batch bucket, uses its live requests (pool row not 0) times the rows each
+verifies.
+
 ## Dispatch and optional fusion
 
 `all_gather` remains the default. `push` sends routed activations directly to
