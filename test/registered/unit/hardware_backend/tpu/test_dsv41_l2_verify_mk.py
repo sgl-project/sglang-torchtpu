@@ -6,7 +6,7 @@ stacked expert tables after the hooks that rewrite weights; runs a segment at it
 first layer (after the boundary's qa epilogue, else through the identity seam) and
 closes it with the serving MoE post at its last; its local writer updates the SWA
 pages bit for bit as the unfused publish; its program exports for TPU on 8 CPU
-devices with the stub and with the segment kernel (segment 3-7, rows 6/12/24); and
+devices with the stub and with the segment kernel (segment 3-7, rows 6 to 48); and
 through the op on 8 interpreted CPU devices the segment kernel matches the stub
 within the FP8-requantization rel-L2 bounds (dsv41_l2_mk_cpu_numerics.py)."""
 
@@ -40,7 +40,7 @@ from sglang_tpu.models.deepseek_v41 import l2_verify_mk as l2
 from sglang_tpu.models.deepseek_v41.kernels import l2_mk_writer, paged_swa
 from sglang_tpu.models.deepseek_v41.layer_split import SplitHeadDone
 
-register_cpu_ci(est_time=300, suite="base-a-test-cpu")
+register_cpu_ci(est_time=340, suite="base-a-test-cpu")
 
 # A-333 section 3: DSv4.1 Flash's index layers and the plain segments between them.
 INDEX_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
@@ -212,6 +212,8 @@ class TestFlagAndGates(_Isolated):
 
     def test_boot_gate_is_the_planner_conditions(self):
         self.assertIsNone(prog.boot_reason(**_GOOD_BOOT))
+        # A 24-row expert loop still serves the buckets up to 24 rows.
+        self.assertIsNone(prog.boot_reason(**{**_GOOD_BOOT, "loop_max_rows": 24}))
         for change, why in (
             (dict(mode="off"), "mode=off"),
             (dict(attn_tp=4), "attn_tp=4"),
@@ -256,9 +258,16 @@ class TestFlagAndGates(_Isolated):
 
     def test_verify_rows(self):
         for rows in prog.VERIFY_ROWS:
-            self.assertIsNone(prog.rows_reason(rows, 64))
-        for rows in (1, 8, 30, 48):
+            self.assertIsNone(prog.rows_reason(rows, 64, 48))
+        for rows in (1, 8, 30, 54):
+            self.assertEqual(prog.rows_reason(rows, 64, 48), f"rows={rows}")
+        # 36 and 48 rows are opt-in, and need an expert loop that takes them.
+        self.assertEqual(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS.default, 24)
+        for rows in (36, 48):
             self.assertEqual(prog.rows_reason(rows, 64), f"rows={rows}")
+            self.assertEqual(
+                prog.rows_reason(rows, 24, 48), f"rows={rows}>expert_loop_max_rows=24"
+            )
         self.assertIsNone(prog.rows_reason(12, 12))
         self.assertEqual(prog.rows_reason(18, 12), "rows=18>expert_loop_max_rows=12")
 
@@ -295,6 +304,7 @@ class TestFlagAndGates(_Isolated):
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.override("3-7,21-23"),
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT.override("none"),
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS.override(48),
             mock.patch.object(l2, "_boot_reason", return_value=None),
             mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
             mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._loop_max_rows", return_value=64),
@@ -313,6 +323,7 @@ class TestFlagAndGates(_Isolated):
         )
         self.assertEqual(l2._PLAN[0].segments, A333_SEGMENTS)
         self.assertEqual(l2._PLAN[0].moe_tp, 2)
+        self.assertEqual(l2._PLAN[0].max_rows, 48)
 
 
 # --------------------------------------------------------------------------- #
@@ -2877,12 +2888,12 @@ class TestPallasRmwWriter(CustomTestCase):
                 )  # fmt: skip
 
     def test_verify_records_match_xla_at_every_bucket(self):
-        """Serving's record layout at rows 6/12/18/24 for the split forms'
+        """Serving's record layout at every verify bucket for the split forms'
         writers: 6 layers (2-7 > 8, 8-13 with its exit refused) and 4 (20-23 >
         24, 36-39): page crossings 61-63 -> 0-2, tile crossings 14-15 -> 16,
         null-page padding requests, -1 padding rows, then a call that wraps a
         request onto the slots the previous one wrote."""
-        num_pages = 20
+        num_pages = 28  # 8 requests x 3 pages + the null page
         for layers in (6, 4):
             for rows in prog.VERIFY_ROWS:
                 b = rows // 6
@@ -3013,10 +3024,10 @@ class TestPallasRmwWriter(CustomTestCase):
             b = rows // 6
             rng = np.random.default_rng(rows)
             calls = [
-                _verify_records(rng, rows, 20, starts=[61 + 64 * i for i in range(b)]),
-                _verify_records(rng, rows, 20, pad_requests=b - 1, pad_rows=3),
+                _verify_records(rng, rows, 28, starts=[61 + 64 * i for i in range(b)]),
+                _verify_records(rng, rows, 28, pad_requests=b - 1, pad_rows=3),
             ]  # fmt: skip
-            self._stack_chain((6, 4, 1), rows, 20, calls)
+            self._stack_chain((6, 4, 1), rows, 28, calls)
         cap = num_pages * PAGE
         edges = [
             [79, 80, 127, 128, cap - 17, cap - 16, cap - 1, 64, -1, 5, cap, cap + 3],
@@ -3323,7 +3334,7 @@ _EXPORT = textwrap.dedent(
         ))
         if kernel == "l2_mk_segment":
             from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
-            cfg = {**mk.DEFAULT_CFG, **dict(static.knobs)}
+            cfg = prog.wide_cfg({**mk.DEFAULT_CFG, **dict(static.knobs)}, t)
             budget = mk.vmem_budget(t, n_layers, cols, enter, int(cfg["expert_loop_depth"]),
                                     int(cfg.get("mk_rec_bufs", mk.REC_BUFS)), int(cfg.get("mk_combine1", 0)),
                                     int(cfg.get("mk_dedup_vec", 0)), 640,
@@ -3494,12 +3505,12 @@ class TestExport(CustomTestCase):
 
     def test_segment_kernel_exports_for_tpu_on_segment_3_7(self):
         """The c4 path with the real kernel: segment 3-7 entered after the
-        boundary's qa epilogue, serving forms, rows 6/12/24. One Mosaic call (the
+        boundary's qa epilogue, serving forms, rows 6 to 48. One Mosaic call (the
         segment kernel, collective id 21, its declared VMEM + 12 MiB) besides the
         local writer's XLA scatter; the 5 pools donated, nothing else aliased."""
         cases = [
             [t, [3, 4, 5, 6, 7], "xla", "l2_mk_segment", "residual"]
-            for t in (6, 12, 24)
+            for t in (6, 12, 24, 36, 48)
         ]
         for result in _run_export(cases):
             t = result["case"][0]
@@ -3507,8 +3518,8 @@ class TestExport(CustomTestCase):
             self.assertEqual(result["donated"], 5)
             self.assertEqual(result["outs"], _expected_outs(t, 5))
             self.assertEqual(result["collective_id"], 21)
-            # The PB-megakernel declared-VMEM rule (<= 48-52 MiB) at every bucket.
-            self.assertLessEqual(result["declared_mib"], 48)
+            # The PB-megakernel declared-VMEM rule (<= 48-52 MiB) up to 24 rows.
+            self.assertLessEqual(result["declared_mib"], 48 if t <= 24 else 56)
             self.assertEqual(
                 result["mosaic"],
                 [[f"dsv41_l2_mk_segment_L5_t{t}_res", 21, result["limit_mib"]]],
@@ -3589,6 +3600,28 @@ class TestExport(CustomTestCase):
             self.assertEqual(result["mosaic"], [[name, 21, result["limit_mib"]]])
             self.assertEqual(result["misaligned"], [], result["case"])
             self.assertLessEqual(result["limit_mib"], 62)
+
+    def test_wide_rows_export_with_three_record_buffers(self):
+        """36 and 48 rows with the serving knobs' 12 record buffers: the program
+        hands the kernel 3 (12 would pass the 62 MiB cap, which the kernel refuses),
+        for a 6-layer and a 4-layer index-led call."""
+        cases = [
+            [t, layers, "pallas_rmw_once", "l2_mk_segment", "attention",
+             {"kinds": [kind] * len(layers), "knobs": _KNOBS_C4, "exit_layer": exit_layer}]
+            for t in (36, 48)
+            for layers, kind, exit_layer in (
+                ([2, 3, 4, 5, 6, 7], 2, 8), ([20, 21, 22, 23], 1, 24),
+            )
+        ]  # fmt: skip
+        for result in _run_export(cases):
+            t, layers = result["case"][:2]
+            [(name, cid, limit)] = result["mosaic"]
+            prefix = f"dsv41_l2_mk_segment_L{len(layers)}_t{t}_att_xpre"
+            self.assertTrue(name.startswith(prefix), name)
+            self.assertEqual((cid, limit), (21, result["limit_mib"]))
+            self.assertLessEqual(limit, 62)
+            self.assertEqual(result["misaligned"], [], result["case"])
+            self.assertLessEqual(result["declared_mib"], 56)
 
     def test_engram_kv_gather_rebuilds_whole_rows_on_every_rank(self):
         """The program's gather of the TP8 split kv slices (ENGRAM_EXIT with
@@ -4165,6 +4198,21 @@ class TestSegmentNumerics(CustomTestCase):
                 )  # fmt: skip
                 self._assert_close(case["kernel"], "kernel", first=segment[0])
 
+    def test_wide_rows_match_the_stub(self):
+        """The 6- and 8-request buckets (36 rows with a padding request, 48 rows):
+        20-23 > 24 with the serving knobs, whose 12 record buffers become 3 here."""
+        runs = [
+            ["stub", "stub", "attention", None],
+            ["kernel", "l2_mk_segment", "attention", None],
+        ]
+        for rows, pad in ((36, 1), (48, 0)):
+            with self.subTest(rows=rows, pad=pad):
+                case = self._run(
+                    rows, runs, pad_requests=pad, segment=(20, 21, 22, 23), index="split",
+                    exit=24, knobs=_KNOBS_C4,
+                )  # fmt: skip
+                self._assert_close(case["kernel"], "kernel", first=20)
+
     def test_trow_operands_are_bitwise(self):
         """SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS: index-led calls with mk_trow_in=1
         against the same calls without it (serving's c4 r4 knobs): every output and
@@ -4241,6 +4289,34 @@ class TestL01(_Isolated):
         self.assertIn(flag.name, fields)
         self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
         self.assertFalse(_plan().l01)
+
+    def test_l01_stays_unfused_above_24_rows(self):
+        """Layers 0 + 1 hold the Engram buffers too, so their call keeps the 24-row
+        limit while the plain calls take 36 and 48 rows."""
+
+        class _OnTpu(torch.Tensor):
+            device = SimpleNamespace(type="tpu")
+
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+        )
+        plan = msgspec.structs.replace(_plan(), l01=True, max_rows=48)
+        streams = torch.zeros(1, dtype=torch.bfloat16).expand(
+            48, prog.MULT, prog.HIDDEN
+        )
+        state = mhc.HcState(streams.as_subclass(_OnTpu))
+        for rows in (36, 48):
+            self.assertIsNone(prog.rows_reason(rows, plan.loop_max_rows, plan.max_rows))
+            self.assertEqual(
+                l2._l01_reason(plan, None, state, forward_batch, rows), f"rows={rows}"
+            )
+        with mock.patch(
+            "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+            return_value=True,
+        ):
+            self.assertEqual(
+                l2._l01_reason(plan, None, state, forward_batch, 24), "batch_invariant"
+            )
 
     def test_static_tag_and_operands(self):
         """The L0 + L1 call's program is its own (tag _l01eg, V-534's knobs), with the

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1 Layout-2 whole-draft megakernel: the serving program (JAX side).
 
-One program per (static config, batch-size bucket bs in {1, 2, 3, 4}), run as one
+One program per (static config, batch-size bucket bs in DRAFT_BATCH_SIZES), run as one
 custom op (``l2_draft_mk``) inside the direct-compiled Draft PJRT program: per
 device, inside one ``shard_map`` over the TP8 ("model",) mesh,
 
@@ -34,7 +34,7 @@ Q_RANK = mk.Q_RANK
 N_STAGES = mk.N_STAGES
 GAMMA = mk.GAMMA
 ROWS_PER_REQUEST = mk.ROWS_PER_REQUEST
-DRAFT_BATCH_SIZES = (1, 2, 3, 4)
+DRAFT_BATCH_SIZES = (1, 2, 3, 4, 6, 8)
 DRAFT_ROWS = tuple(bs * ROWS_PER_REQUEST for bs in DRAFT_BATCH_SIZES)
 WRITERS = ("pallas_rmw", "xla", "sparsecore")
 

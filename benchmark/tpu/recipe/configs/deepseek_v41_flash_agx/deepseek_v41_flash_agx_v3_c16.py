@@ -7,7 +7,7 @@ Layout 2 (TP8 attention / attn_dp 1 / EP4 local MoE), max_running_requests 16, d
 [1, 2, 4, 8, 16] (no bs=3), extend bucket [2048], mem_fraction_static 0.90,
 prefill_decode_interval 32 (alt 48/64), prefill_max_requests 4, Raiden host KV tier
 (HICACHE=1, 20M host tokens, HICACHE_POLL_STRIDE=8 with submission-triggered immediate polling
-and evict shortfall drain). Buckets above 4 requests run unfused by design (EXPECT_NONE_ENV).
+and evict shortfall drain). Buckets above 8 requests run unfused by design (EXPECT_NONE_ENV).
 
 Draft precision: strict BF16 draft head (MARKOV_FP8_HEAD=0, VOCAB_PARALLEL_FP8_DROP_BF16=0).
 Accuracy gate: 2-boot GSM8K-1319 x6 pooled (R-281 + R-282) 0.966768, real AL 4.2852, 0 errors.

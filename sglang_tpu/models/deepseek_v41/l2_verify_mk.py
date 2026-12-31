@@ -68,8 +68,9 @@ one TP all-gather per layer; boot line ``site=l2_mk_replicas used=True``) and
 every kernel call runs mk_replicas, except the L0 + L1 call (L01_KNOBS).
 
 Engages only with attention TP 8, attention DP 1, the local EP4 expert loop,
-TPU7x and verify rows 6/12/18/24 (boot: ``site=l2_verify_mk used=...``); per
-call it also needs a target-verify forward, one gathered main-KV group per
+TPU7x and verify rows 6/12/18/24 (36/48 too with
+SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS=48; boot: ``site=l2_verify_mk used=...``);
+per call it also needs a target-verify forward, one gathered main-KV group per
 segment, no SWA window plan, and no Engram, decoder stop or loop end inside the
 segment (logged once per segment, rows and reason). Everything
 else keeps the original path. Kernel env flags are read through ``envs`` in
@@ -161,6 +162,7 @@ class Plan(msgspec.Struct, frozen=True):
     loop_max_rows: int
     topk: int
     moe_tp: int
+    max_rows: int = prog.FULL_ROWS  # SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS
     knobs: tuple = ()  # l2_mk_program.parse_knobs
     knobs_by_layers: tuple = ()  # l2_mk_program.parse_knobs_by_layers
     index: str = "off"  # l2_mk_program.INDEX_MODES
@@ -288,6 +290,7 @@ def build_plan(config, *, current_mode: str) -> Plan:
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.get()
         ),
         loop_max_rows=local_expert_moe._loop_max_rows(),
+        max_rows=tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS.get(),
         topk=int(config.num_experts_per_tok),
         moe_tp=parallel.tp_size // parallel.moe_ep_size,
         knobs=prog.parse_knobs(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS.get()),
@@ -1353,7 +1356,7 @@ def _call_reason(plan: Plan, segment, state, forward_batch, rows: int):
     residual = state.residual
     if residual.device.type != "tpu" or residual.dtype != torch.bfloat16:
         return "residual"
-    why = prog.rows_reason(rows, plan.loop_max_rows)
+    why = prog.rows_reason(rows, plan.loop_max_rows, plan.max_rows)
     if why is not None:
         return why
     if is_batch_invariant_mode_enabled():

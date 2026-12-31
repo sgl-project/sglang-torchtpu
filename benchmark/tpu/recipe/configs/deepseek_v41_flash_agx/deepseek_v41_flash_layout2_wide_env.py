@@ -11,7 +11,7 @@ Rows (6 verify rows per request). Engaged at every bucket: BAKE_SMALL_CONSTANTS,
 SIM_ACCEPT_ON_DEVICE, ENGRAM_HBM_TP8_DEDUP, HEAD_TOP1_LOCAL_ROWS, MARKOV_REPLICATED_ROWS, the step-start / memo /
 launch host cuts. Up to 64 rows (bucket <= 10): ENGRAM_TP8_SPLIT, DECODE_VMEM_SEAM, MHC_RESIDUAL_ALIAS and the
 expert loop (LOCAL_EXPERT_LOOP_MAX_ROWS; the push op above). Only at 6 / 12 / 18 / 24 rows: L2_VERIFY_MK
-(l2_mk_program.VERIFY_ROWS), MHC_SIX_ROWS, MAIN_RECORDS_SMALL_FUSED (1-4 requests); at <= 24 rows: IDX_MAIN_Q_FENCE,
+(L2_VERIFY_MK_MAX_ROWS), MHC_SIX_ROWS, MAIN_RECORDS_SMALL_FUSED (1-4 requests); at <= 24 rows: IDX_MAIN_Q_FENCE,
 IDX_SCORER_V382; at <= 6 rows: IDX_FUSED_TOPK_MAX_ROWS=6. Each of these keeps its unfused path above its rows
 (logged used=False), except that the megakernel's expected-engagement check fails the boot after warmup when an
 expected segment stays unfused in any verify rows bucket (l2_verify_mk.check_engagement): with buckets of 6+

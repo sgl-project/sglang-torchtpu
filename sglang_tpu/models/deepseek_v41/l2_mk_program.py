@@ -59,8 +59,11 @@ HIDDEN = 5120
 MULT = 4
 HEAD_DIM = 512
 Q_RANK = 1280
-# The DSpark c4 verify buckets (5 drafts + 1 per request, up to 4 requests).
-VERIFY_ROWS = (6, 12, 18, 24)
+# The DSpark verify buckets (5 drafts + 1 per request, up to 8 requests).
+VERIFY_ROWS = (6, 12, 18, 24, 36, 48)
+# Up to here the recipes' record buffers and the L0 + L1 call fit the kernel's VMEM.
+# More rows are opt-in (SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS).
+FULL_ROWS = 24
 MODES = ("off", "layer", "segment")
 # SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER: kernels/l2_mk_writer.write_segment_rows's impl,
 # or "pallas_rmw_once": the call returns its rows (KV_ROWS) and donates no pool;
@@ -580,7 +583,7 @@ def boot_reason(
         (tp8_layout, "tp8_layout_off"),
         (local_expert_moe and not fused_ep, "local_expert_moe_off"),
         (ep == 4, f"ep={ep}"),
-        (loop_max_rows >= max(VERIFY_ROWS), f"expert_loop_max_rows={loop_max_rows}"),
+        (loop_max_rows >= FULL_ROWS, f"expert_loop_max_rows={loop_max_rows}"),
         (device_kind == "TPU7x", f"device={device_kind}"),
     )
     for ok, why in checks:
@@ -589,9 +592,11 @@ def boot_reason(
     return None
 
 
-def rows_reason(rows: int, loop_max_rows: int) -> Optional[str]:
+def rows_reason(
+    rows: int, loop_max_rows: int, max_rows: int = FULL_ROWS
+) -> Optional[str]:
     """Why a verify of ``rows`` rows keeps the unfused path, or None."""
-    if rows not in VERIFY_ROWS:
+    if rows not in VERIFY_ROWS or rows > max_rows:
         return f"rows={rows}"
     if rows > loop_max_rows:
         return f"rows={rows}>expert_loop_max_rows={loop_max_rows}"
@@ -730,6 +735,18 @@ def gather_engram_kv(kv_slice, world: int):
     every = jax.lax.all_to_all(copies, "model", 0, 0, tiled=True)
     every = every.reshape(world, rows, blocks, part)  # [source rank, row, block, lane]
     return jnp.transpose(every, (1, 2, 0, 3)).reshape(rows, blocks * HIDDEN)
+
+
+# Above FULL_ROWS the per-row scratch leaves room for the kernel's default 3 record
+# buffers only (48 rows: 52 to 55 of the 62 MiB VMEM limit).
+WIDE_REC_BUFS = 3
+
+
+def wide_cfg(cfg: dict, rows: int) -> dict:
+    """The call's knobs, with at most WIDE_REC_BUFS record buffers above FULL_ROWS."""
+    if rows > FULL_ROWS:
+        cfg["mk_rec_bufs"] = min(int(cfg.get("mk_rec_bufs", 3)), WIDE_REC_BUFS)
+    return cfg
 
 
 def build_body(static: SegmentStatic):
@@ -908,7 +925,7 @@ def build_body(static: SegmentStatic):
                 )
             extra = dict(
                 step=step,
-                cfg=dict(static.knobs),
+                cfg=wide_cfg(dict(static.knobs), t),
             )
             if static.stack_96r:
                 extra["replicas"] = (ops["rflex"],)
