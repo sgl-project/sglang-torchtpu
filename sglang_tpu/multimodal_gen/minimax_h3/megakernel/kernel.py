@@ -369,6 +369,12 @@ def _kernel(
     # A traced ``used`` is not checked: past the rows it reads as all rows.
     used = jnp.clip(meta_ref[0], 0, rows * devices)
     layers = norm1_ref.shape[0]
+    chunk_ids_at = (
+        1
+        + 3 * layers
+        + rows // tiling.qkv_rows
+        + (rows // tiling.mlp_rows if uniform_adaln else 0)
+    )
     me = lax.axis_index(axis) if devices > 1 else 0
     scale = math.log2(math.e) / math.sqrt(dim)
     copy = pltpu.make_async_copy
@@ -440,7 +446,11 @@ def _kernel(
             device_id=device(owner),
         )
         first = orders[owner, 0] == local
-        sent, kept = (owner != me) & first, (owner != me) & ~first
+        # On 8-TensorCore TPU7x (2 cores/chip), stream all heads for the
+        # intra-chip D2D sibling (me ^ 1) directly from VMEM during phase A,
+        # bypassing the kv_mine HBM bounce without using off-chip ICI links.
+        direct = first | (owner == (me ^ 1)) if devices == 8 else first
+        sent, kept = (owner != me) & direct, (owner != me) & ~direct
 
         def begin():
             pl.when(owner == me)(mine.start)
@@ -510,23 +520,111 @@ def _kernel(
         for i, slot in enumerate(slots):
             firsts[i] = lookup(onehot, buffer, slot, pl.ds(0, 16))[0:1]
 
-    def modulate(src, dst, onehot, buffer, weight, count, rows=None):
+    def modulate(src, dst, onehot, buffer, weight, count, rows=None, base=0):
         """``dst = bf16(rms(src) * weight * (1 + scale) + shift)``, in chunks.
 
         ``rows``: the ``[1, H]`` f32 refs of a shift and scale every row shares
         (``shared_rows``, ``fill``), in place of each chunk's lookups.
+        ``base``: optional (possibly traced) row offset into ``src`` and ``dst``
+        (a multiple of ``chunk``); ``onehot`` is indexed from row 0.
         """
 
-        def one(rs):
-            normed = ref.rms(src[rs, :].astype(_F32), config.eps)
-            normed *= weight[...].astype(_F32)
-            if rows is None:
-                shift, scale_ = (lookup(onehot, buffer, k, rs) for k in (0, 1))
-            else:
-                shift, scale_ = (row[...] for row in rows)
-            dst[rs, :] = (normed * (1.0 + scale_) + shift).astype(dst.dtype)
+        cap = 768 if (rows is not None and chunk <= 32) else 256
+        width = tl.divisor(hidden, cap, 128)
 
-        _for_chunks(count, chunk, one)
+        def one(index: jax.Array, carry: None) -> None:
+            rs = pl.ds(pl.multiple_of(index * chunk, chunk), chunk)
+            rs_io = (
+                rs
+                if isinstance(base, numbers.Integral) and base == 0
+                else pl.ds(pl.multiple_of(base + index * chunk, chunk), chunk)
+            )
+            # Compute the RMS factor without retaining the full (chunk, hidden)
+            # F32 tile, then stream the affine pass in lane slabs so the loop
+            # stays inside the vector register file without spilling.
+            x = src[rs_io, :].astype(_F32)
+            inv = lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + config.eps)
+            for lane in range(0, hidden, width):
+                ls = pl.ds(lane, width)
+                normed = src[rs_io, ls].astype(_F32) * inv
+                normed *= weight[:, ls].astype(_F32)
+                if rows is None:
+                    shift = lookup(onehot, buffer, 0, rs, ls)
+                    scale_ = lookup(onehot, buffer, 1, rs, ls)
+                else:
+                    shift = rows[0][:, ls]
+                    scale_ = rows[1][:, ls]
+                dst[rs_io, ls] = (normed * (1.0 + scale_) + shift).astype(dst.dtype)
+            return carry
+
+        lax.fori_loop(0, count // chunk, one, None)
+
+    def fill_row(dst, buffer, slot, row_id, *, round_bf16: bool = False):
+        """Writes row ``row_id`` of ``buffer[slot]`` into ``[1, H]`` f32 ``dst``."""
+        w = tl.divisor(hidden, 256, 128)
+        iota = lax.broadcasted_iota(jnp.int32, (table_rows, 1), 0)
+        mask = iota == row_id
+        for lane in range(0, hidden, w):
+            ls = pl.ds(lane, w)
+            tbl = buffer.at[slot][pl.ds(0, table_rows), ls].astype(_F32)
+            val = jnp.sum(jnp.where(mask, tbl, 0.0), axis=0, keepdims=True)
+            if round_bf16:
+                val = ref.round_bf16(val)
+            dst[:, ls] = val
+
+    def modulate_mixed(
+        src, dst, onehot, buffer, weight, count, cache, chunk_base, base=0
+    ):
+        """``modulate`` with per-chunk uniform fast path using ``meta_ref``.
+
+        ``cache`` is a ``[2, 1, H]`` f32 VMEM scratch holding the last uniform
+        chunk's shift and scale rows; mixed chunks fall back to ``lookup``.
+        """
+        w_u = tl.divisor(hidden, 768 if chunk <= 32 else 256, 128)
+        w_m = tl.divisor(hidden, 256, 128)
+
+        def one(index: jax.Array, prev_cid: jax.Array) -> jax.Array:
+            rs = pl.ds(pl.multiple_of(index * chunk, chunk), chunk)
+            rs_io = (
+                rs
+                if isinstance(base, numbers.Integral) and base == 0
+                else pl.ds(pl.multiple_of(base + index * chunk, chunk), chunk)
+            )
+            cid = meta_ref[chunk_ids_at + chunk_base + index]
+            is_u = cid >= 0
+
+            @pl.when(is_u & (cid != prev_cid))
+            def _reload():
+                fill_row(cache.at[0], buffer, 0, cid)
+                fill_row(cache.at[1], buffer, 1, cid)
+
+            @pl.when(is_u)
+            def _uni():
+                x = src[rs_io, :].astype(_F32)
+                inv = lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + config.eps)
+                for lane in range(0, hidden, w_u):
+                    ls = pl.ds(lane, w_u)
+                    normed = src[rs_io, ls].astype(_F32) * inv
+                    normed *= weight[:, ls].astype(_F32)
+                    shift = cache.at[0][:, ls]
+                    scale_ = cache.at[1][:, ls]
+                    dst[rs_io, ls] = (normed * (1.0 + scale_) + shift).astype(dst.dtype)
+
+            @pl.when(~is_u)
+            def _mix():
+                x = src[rs_io, :].astype(_F32)
+                inv = lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + config.eps)
+                for lane in range(0, hidden, w_m):
+                    ls = pl.ds(lane, w_m)
+                    normed = src[rs_io, ls].astype(_F32) * inv
+                    normed *= weight[:, ls].astype(_F32)
+                    shift = lookup(onehot, buffer, 0, rs, ls)
+                    scale_ = lookup(onehot, buffer, 1, rs, ls)
+                    dst[rs_io, ls] = (normed * (1.0 + scale_) + shift).astype(dst.dtype)
+
+            return jnp.where(is_u, cid, prev_cid)
+
+        lax.fori_loop(0, count // chunk, one, jnp.int32(-1))
 
     def modulate_slabs(src, dst, weight, rows, factors, count, base=0):
         """``modulate`` of rows ``[base, base + count)`` that share one shift
@@ -535,9 +633,9 @@ def _kernel(
         matmul: per chunk, ``ref.rms``'s factor of each row into ``factors``
         (``[T, 1]`` f32 VMEM; the same sum of squares, lowered alike), then the
         elementwise pass in lane slabs, each slab's weight, shift and scale
-        loaded beside it. ``modulate`` holds a chunk's whole rows and broadcast
-        parameters instead, whose spills keep the scheduler from interleaving
-        it with the matmul. ``base`` may be traced (a multiple of the chunk).
+        loaded beside it. Unlike ``modulate`` (which wraps chunks in a
+        ``fori_loop``), unrolling lets the scheduler interleave it with the
+        caller's matmul. ``base`` may be traced (a multiple of the chunk).
         """
         width = tl.divisor(hidden, 256, 128)
         shift, scale_ = rows
@@ -593,6 +691,18 @@ def _kernel(
             start = pl.multiple_of(start, align)
         return pl.ds(start, length)
 
+    def phase_a_offset(groups: int):
+        """Starting head group for this device in phase A.
+
+        On an 8-core (4-chip, 2x2 open-mesh) slice with 28 head groups, stagger
+        the two cores sharing a chip (``me`` and ``me ^ 1``) by one group and
+        place each chip's own heads last, avoiding link contention on the
+        initial remote head sends and draining them well before phase B.
+        """
+        if devices == 8 and groups == 28:
+            return ((me >> 1) * 7 + 7 - (me & 1)) % groups
+        return me * groups // devices
+
     def await_kv(parity: jax.Array) -> None:
         """Waits for peers' phase A Q/K/V writes (under ``bulk_exchange``, only
         the first head of this device's order; the rest arrive in phase B)."""
@@ -629,7 +739,7 @@ def _kernel(
         tile, slots = tiling.qkv_rows, tiling.stage_slots
         groups = heads // group
         steps = rows // tile * groups
-        offset = me * groups // devices
+        offset = phase_a_offset(groups)
 
         def scoped(step_ref, head_ref):
             def fill(step, carry):
@@ -663,12 +773,487 @@ def _kernel(
 
     # ------------------------------------------------------------ phase A
     def phase_a(layer: jax.Array, parity: jax.Array, with_peaks: bool) -> None:
+        # Continuous double-buffered-h Phase A at 2x qkv_rows (1216 at 8x4864):
+        # halves wqkv HBM reads (8x -> 4x), keeps one unbroken step loop across
+        # all row tiles with fine-grained ahead modulation (no tile-boundary
+        # epilogue bubble and no exposed modulation on tiles 1..T-1), packs step
+        # scalars in SMEM to avoid integer divisions in the hot loop, splits
+        # tile 0's x load and mixed-tile modulation per qkv_rows half,
+        # pairs two qkv_rows matmuls in one basic block, and uses
+        # double-buffered BF16 accumulators with a
+        # 2-bit Gray-code ring order across the 2x2 mesh.
+        _q_tile = tiling.qkv_rows
+        _q_tiles = rows // _q_tile
+        _groups = heads // group
+        _n_ch_half = _q_tile // chunk if _q_tile % chunk == 0 else 0
+        _a_parts = 1
+        for _cand in range(1, min(19, max(_groups - 2, 1)) + 1):
+            if _n_ch_half and _n_ch_half % _cand == 0:
+                _a_parts = _cand
+        _a_part_rows = 2 * (_q_tile // _a_parts)
+        use_a_db = (
+            _q_tiles >= 4
+            and _q_tiles % 2 == 0
+            and (_q_tiles // 2) < _STEP_FIELD
+            and _q_tile <= 608
+            and rows % _q_tile == 0
+            and rows <= 19456
+            and _q_tile % 16 == 0
+            and _q_tile % chunk == 0
+            and _a_part_rows <= 192
+            and hidden <= 5376
+            and group == 2
+            and dim == 128
+            and _groups >= 4
+            and _groups < _STEP_FIELD
+            and tiling.stage_slots >= 3
+            and table_rows % 16 == 0
+            and table_rows <= 16
+            and wqkv_ref.dtype == _BF16
+        )
+        if use_a_db:
+            q_tile = _q_tile
+            w_tile = 2 * q_tile
+            w_tiles = rows // w_tile
+            w_groups = _groups
+            w_steps = w_tiles * w_groups
+            g_cols = group * 3 * dim
+            w_slots = min(6, tiling.stage_slots)
+            a_parts = _a_parts
+            a_half_part = q_tile // a_parts
+            a_part_rows = _a_part_rows
+            a_ahead_at = min(w_groups // 2, w_groups - a_parts)
+            a_offset = me * w_groups // devices
+            a_norm_ref, a_qk_norm_ref = layer_norms(parity)
+            a_modes_at = 1 + 3 * layers
+            a_epi = 64
+            a_loop_epi = tl.divisor(w_tile, 64, 16)
+
+            def _hg_of(raw_g):
+                if devices == 8 and w_groups == 28:
+                    c, r = me >> 1, me & 1
+                    rp = c ^ (c >> 1)
+                    dp = (rp + 1 + 2 * r + (raw_g // 7)) % 4
+                    dc = dp ^ (dp >> 1)
+                    return dc * 7 + ((raw_g % 7) + 3 * (1 - r)) % 7
+                return (raw_g + a_offset) % w_groups
+
+            def _db_scoped(
+                h,
+                w,
+                acc,
+                stage,
+                cos,
+                sin,
+                onehot,
+                tables,
+                shared,
+                factors,
+                a_st,
+                sems,
+                w_sems,
+            ):
+                def _word(step):
+                    return a_st[jnp.clip(step, 0, w_steps - 1)]
+
+                def place(step):
+                    if isinstance(step, numbers.Integral):
+                        return step // w_groups, _hg_of(step % w_groups)
+                    wd = _word(step)
+                    return wd & 0xFF, (wd >> 8) & 0xFF
+
+                def s_slot_of(step):
+                    if isinstance(step, numbers.Integral):
+                        return step % w_slots
+                    return (_word(step) >> 24) & 0xFF
+
+                def x0_half(hb):
+                    rs = _rslice(hb * q_tile, 0, q_tile)
+                    return copy(x_ref.at[rs], h.at[0, rs], sems.at[hb])
+
+                def x_copy(idx):
+                    return copy(
+                        x_ref.at[_rslice(idx * w_tile, 0, w_tile)],
+                        h.at[idx % 2],
+                        sems.at[idx % 2],
+                    )
+
+                def cos_copy(idx):
+                    return copy(
+                        cos_ref.at[_rslice(idx * w_tile, 0, w_tile)],
+                        cos.at[idx % 2],
+                        sems.at[2],
+                    )
+
+                def sin_copy(idx):
+                    return copy(
+                        sin_ref.at[_rslice(idx * w_tile, 0, w_tile)],
+                        sin.at[idx % 2],
+                        sems.at[3],
+                    )
+
+                def oh_copy(idx):
+                    return copy(
+                        onehot_ref.at[_rslice(idx * w_tile, 0, w_tile)],
+                        onehot,
+                        sems.at[4],
+                    )
+
+                def fetch_g(hg, wslot):
+                    return copy(wqkv_ref.at[layer, hg], w.at[wslot], w_sems.at[wslot])
+
+                def kv_transfer(step, j):
+                    s_idx, s_hg = place(step)
+                    head = s_hg * group + j
+                    s_slot = s_slot_of(step)
+                    if bulk_exchange:
+                        return bulk_transfer(
+                            stage.at[s_slot, j],
+                            parity,
+                            head,
+                            s_idx * w_tile,
+                            w_tile,
+                            sems.at[7 + s_slot * group + j],
+                            kv_send.at[s_slot * group + j],
+                        )
+                    rs = _rslice(me * rows + s_idx * w_tile, 0, w_tile)
+                    owner, local = owner_local(head)
+                    return transfer(
+                        stage.at[s_slot, j],
+                        kv_ref.at[parity, local, :, rs],
+                        sems.at[7 + s_slot * group + j],
+                        kv_send.at[s_slot * group + j],
+                        kv_recv.at[parity],
+                        owner,
+                    )
+
+                def free_stage(step):
+                    @pl.when(step >= w_slots)
+                    def _free():
+                        prev = jnp.maximum(step - w_slots, 0)
+                        for j in range(group):
+                            kv_transfer(prev, j)[1]()
+
+                def send_step(step):
+                    for j in range(group):
+                        kv_transfer(step, j)[0]()
+
+                ch_per_half = q_tile // chunk
+                ch_per_wtile = w_tile // chunk
+                ch_per_part = a_part_rows // chunk
+
+                def _load_shared(oh_h, cid0):
+                    def _vpu():
+                        fill_row(shared.at[0], tables, 0, cid0)
+                        fill_row(shared.at[1], tables, 1, cid0)
+
+                    pl.when(cid0 >= 0)(_vpu)
+                    pl.when(cid0 < 0)(lambda: shared_rows(oh_h, tables, shared))
+
+                def mod_half(view, idx, hb):
+                    mh = meta_ref[a_modes_at + 2 * idx + hb]
+                    mp = meta_ref[a_modes_at + 2 * idx]
+                    oh_h = onehot.at[_rslice(hb * q_tile, 0, q_tile)]
+                    c_base = (2 * idx + hb) * ch_per_half
+                    cid0 = meta_ref[chunk_ids_at + c_base]
+                    need_sr = (mh != 0) & ~((hb == 1) & (mh == 2) & (mp != 0))
+                    pl.when(need_sr)(lambda: _load_shared(oh_h, cid0))
+                    pl.when(mh != 0)(
+                        lambda: modulate(
+                            view,
+                            view,
+                            oh_h,
+                            tables,
+                            a_norm_ref.at[0],
+                            q_tile,
+                            (shared.at[0], shared.at[1]),
+                            base=hb * q_tile,
+                        )
+                    )
+                    pl.when(mh == 0)(
+                        lambda: modulate_mixed(
+                            view,
+                            view,
+                            oh_h,
+                            tables,
+                            a_norm_ref.at[0],
+                            q_tile,
+                            shared,
+                            c_base,
+                            base=hb * q_tile,
+                        )
+                    )
+
+                def _epi_chunk(a_ref, c_ref, sn_ref, s_slot, s_hg, rs, nw, lane):
+                    cos_f = c_ref[rs, :].astype(_F32)
+                    sin_f = sn_ref[rs, :].astype(_F32)
+                    for j in range(group):
+                        base = j * 3 * dim
+                        for part in (0, 1):
+                            raw = a_ref[rs, pl.ds(base + part * dim, dim)]
+                            val = ref.rms(raw.astype(_F32), config.qk_eps)
+                            val = rope(
+                                ref.round_bf16(val * nw[part]), cos_f, sin_f
+                            ).astype(_BF16)
+                            stage[s_slot, j, part, rs, :] = val
+                            if not with_peaks:
+                                continue
+                            vf = val.astype(_F32)
+                            peak = jnp.sum(vf * vf, axis=1, keepdims=True).max(
+                                axis=0, keepdims=True
+                            )
+                            hit = lane == s_hg * group + j
+                            peaks[part, 0:1, :] = jnp.maximum(
+                                peaks[part, 0:1, :], jnp.where(hit, peak, 0.0)
+                            )
+                        stage[s_slot, j, 2, rs, :] = a_ref[
+                            rs, pl.ds(base + 2 * dim, dim)
+                        ]
+
+                def epi_span(step, r0, rlen):
+                    s_idx, s_hg = place(step)
+                    s_slot = s_slot_of(step)
+                    a_ref = acc.at[step % 2]
+                    c_ref = cos.at[s_idx % 2]
+                    sn_ref = sin.at[s_idx % 2]
+                    nw = (
+                        a_qk_norm_ref[0].astype(_F32) * scale,
+                        a_qk_norm_ref[1].astype(_F32),
+                    )
+                    lane = (
+                        lax.broadcasted_iota(jnp.int32, (1, TABLE_LANES), 1)
+                        if with_peaks
+                        else None
+                    )
+                    for off in range(0, rlen, a_epi):
+                        ln = min(a_epi, rlen - off)
+                        rs = _rslice(r0, off, ln)
+                        _epi_chunk(a_ref, c_ref, sn_ref, s_slot, s_hg, rs, nw, lane)
+
+                def epi_tail(step):
+                    s_idx, s_hg = place(step)
+                    s_slot = s_slot_of(step)
+                    a_ref = acc.at[step % 2]
+                    c_ref = cos.at[s_idx % 2]
+                    sn_ref = sin.at[s_idx % 2]
+                    nw = (
+                        a_qk_norm_ref[0].astype(_F32) * scale,
+                        a_qk_norm_ref[1].astype(_F32),
+                    )
+                    lane = (
+                        lax.broadcasted_iota(jnp.int32, (1, TABLE_LANES), 1)
+                        if with_peaks
+                        else None
+                    )
+
+                    def _one(ci, _):
+                        rs = _rslice(ci * a_loop_epi, 0, a_loop_epi, a_loop_epi)
+                        _epi_chunk(a_ref, c_ref, sn_ref, s_slot, s_hg, rs, nw, lane)
+                        return None
+
+                    lax.fori_loop(0, w_tile // a_loop_epi, _one, None)
+
+                def mm_half(h_slot, w_slot, a_slot, hb):
+                    rs = _rslice(hb * q_tile, 0, q_tile)
+                    acc[a_slot, rs, :] = jnp.dot(
+                        h[h_slot, rs, :],
+                        w.at[w_slot][:, :],
+                        preferred_element_type=_F32,
+                    ).astype(_BF16)
+
+                with scope("A.stream", 2):
+                    # Start tables, x[0] half 0, and onehot[0] first so half 0
+                    # modulates while x[0] half 1 and wqkv[0] finish streaming.
+                    tbl_copies = load_tables(
+                        layer, (_SHIFT_MSA, _SCALE_MSA), tables, sems.at[pl.ds(5, 2)]
+                    )
+                    x0_half(0).start()
+                    oh_copy(0).start()
+                    x0_half(1).start()
+                    hg0 = _hg_of(0)
+                    hg1 = _hg_of(1)
+                    fetch_g(hg0, 0).start()
+                    cos_copy(0).start()
+                    sin_copy(0).start()
+                    prepare_layer_state(layer)
+
+                    def _fill_st(st, _):
+                        rg = st % w_groups
+                        a_st[st] = (
+                            (st // w_groups)
+                            | (_hg_of(rg) << 8)
+                            | (rg << 16)
+                            | ((st % w_slots) << 24)
+                        )
+                        return None
+
+                    lax.fori_loop(0, w_steps, _fill_st, None)
+                    for one in tbl_copies:
+                        one.wait()
+                    oh_copy(0).wait()
+
+                    def _mod_t0(hb, _):
+                        x0_half(hb).wait()
+                        mod_half(h.at[0], 0, hb)
+                        return None
+
+                    lax.fori_loop(0, 2, _mod_t0, None)
+                    fetch_g(hg0, 0).wait()
+                    fetch_g(hg1, 1).start()
+                    # Defer tile-1 prefetch past wqkv[0] wait and wqkv[1] start
+                    # so it does not contend for HBM bandwidth on the critical path.
+                    x_copy(1).start()
+                    oh_copy(1).start()
+                    mm_half(0, 0, 0, 0)
+                    mm_half(0, 0, 0, 1)
+
+                    cos_copy(0).wait()
+                    sin_copy(0).wait()
+                    cos_copy(1).start()
+                    sin_copy(1).start()
+
+                    def step_body(step: jax.Array, last_pid: jax.Array) -> jax.Array:
+                        slot = step % 2
+                        wd = _word(step)
+                        idx = wd & 0xFF
+                        cur_hg = (wd >> 8) & 0xFF
+                        raw_g = (wd >> 16) & 0xFF
+                        fetch_g(cur_hg, slot).wait()
+
+                        @pl.when(step + 1 < w_steps)
+                        def _nw():
+                            _, nhg = place(jnp.minimum(step + 1, w_steps - 1))
+                            fetch_g(nhg, 1 - slot).start()
+
+                        free_stage(step - 1)
+
+                        @pl.when(raw_g == 0)
+                        def _next_tile():
+                            cos_copy(idx).wait()
+                            sin_copy(idx).wait()
+                            nxt_i = jnp.minimum(idx + 1, w_tiles - 1)
+
+                            @pl.when(idx + 1 < w_tiles)
+                            def _pf():
+                                x_copy(nxt_i).start()
+                                oh_copy(nxt_i).start()
+
+                        nxt = idx + 1
+                        part = raw_g - a_ahead_at
+                        now = (part >= 0) & (part < a_parts) & (nxt < w_tiles)
+                        first = (part == 0) & (nxt < w_tiles)
+                        nxt_c = jnp.minimum(nxt, w_tiles - 1)
+                        part_c = jnp.clip(part, 0, a_parts - 1)
+                        c0 = nxt_c * ch_per_wtile + part_c * ch_per_part
+                        # Check uniformity at a_part_rows granularity so mixed
+                        # wide tiles still overlap every uniform part with MXU.
+                        pid = meta_ref[chunk_ids_at + c0]
+                        for _cj in range(1, ch_per_part):
+                            pid = jnp.where(
+                                meta_ref[chunk_ids_at + c0 + _cj] == pid,
+                                pid,
+                                jnp.int32(-1),
+                            )
+                        view = h.at[nxt % 2]
+                        shared_now = now & (pid >= 0)
+                        mixed_now = now & (pid < 0)
+
+                        @pl.when(first)
+                        def _land():
+                            x_copy(nxt_c).wait()
+                            oh_copy(nxt_c).wait()
+
+                        @pl.when(shared_now & (pid != last_pid))
+                        def _fill_sh():
+                            fill_row(shared.at[0], tables, 0, pid)
+                            fill_row(shared.at[1], tables, 1, pid)
+
+                        def _main():
+                            # Epilogue first so the scheduler fills matmul around it.
+                            epi_span(step - 1, 0, w_tile)
+                            mm_half(idx % 2, slot, slot, 0)
+                            mm_half(idx % 2, slot, slot, 1)
+
+                        def _main_mod():
+                            _main()
+                            modulate_slabs(
+                                view,
+                                view,
+                                a_norm_ref.at[0],
+                                (shared.at[0], shared.at[1]),
+                                factors,
+                                a_part_rows,
+                                part * a_part_rows,
+                            )
+
+                        pl.when(shared_now)(_main_mod)
+                        pl.when(~shared_now)(_main)
+
+                        @pl.when(mixed_now)
+                        def _mod_mix():
+                            p_off = part_c * a_part_rows
+                            modulate_mixed(
+                                view,
+                                view,
+                                onehot.at[_rslice(p_off, 0, a_part_rows)],
+                                tables,
+                                a_norm_ref.at[0],
+                                a_part_rows,
+                                shared,
+                                c0,
+                                base=p_off,
+                            )
+
+                        send_step(step - 1)
+
+                        @pl.when((raw_g == 0) & (idx + 1 < w_tiles))
+                        def _pf_cs():
+                            nxt_i = jnp.minimum(idx + 1, w_tiles - 1)
+                            cos_copy(nxt_i).start()
+                            sin_copy(nxt_i).start()
+
+                        return jnp.where(
+                            shared_now,
+                            pid,
+                            jnp.where(mixed_now, jnp.int32(-1), last_pid),
+                        )
+
+                    lax.fori_loop(1, w_steps, step_body, jnp.int32(-1))
+                    free_stage(w_steps - 1)
+                    epi_tail(w_steps - 1)
+                    send_step(w_steps - 1)
+
+                with scope("A.drain"):
+                    for st in range(max(w_steps - w_slots, 0), w_steps):
+                        for j in range(group):
+                            kv_transfer(st, j)[1]()
+
+                # Incoming peer Q/K/V writes are awaited in phase B (await_kv).
+
+            pl.run_scoped(
+                _db_scoped,
+                pltpu.VMEM((2, w_tile, hidden), _BF16),
+                pltpu.VMEM((2, hidden, g_cols), wqkv_ref.dtype),
+                pltpu.VMEM((2, w_tile, g_cols), _BF16),
+                pltpu.VMEM((w_slots, group, 3, w_tile, dim), _BF16),
+                pltpu.VMEM((2, w_tile, dim), _BF16),
+                pltpu.VMEM((2, w_tile, dim), _BF16),
+                pltpu.VMEM((w_tile, TABLE_LANES), _BF16),
+                pltpu.VMEM((2, table_rows, hidden), _BF16),
+                pltpu.VMEM((2, 1, hidden), _F32),
+                pltpu.VMEM((w_tile, 1), _F32),
+                pltpu.SMEM((w_steps,), jnp.int32),
+                pltpu.SemaphoreType.DMA((7 + w_slots * group,)),
+                pltpu.SemaphoreType.DMA((2,)),
+            )
+            return
+
         tile, slots = tiling.qkv_rows, tiling.stage_slots
         groups = heads // group
         tiles, steps = rows // tile, rows // tile * groups
         # Each device walks the head groups from its own offset, so at any step
         # the devices send to different owners instead of all into one.
-        offset = me * groups // devices
+        offset = phase_a_offset(groups)
 
         # Each step's epilogue runs under the next step's matmul (double
         # buffered acc, cos, sin); each row tile's cos, sin and one-hot load a
@@ -1247,13 +1832,20 @@ def _kernel(
                     live = live & also
 
                 def start():
-                    for offset in range(1, devices):
-                        owner = (me + offset) % devices
-                        bulk_copy(owner, orders[owner, k + 1], t).start()
+                    if devices == 8:
+                        # Skip me ^ 1 (already sent directly over D2D in phase A).
+                        for mask in range(2, devices):
+                            owner = me ^ mask
+                            bulk_copy(owner, orders[owner, k + 1], t).start()
+                    else:
+                        for offset in range(1, devices):
+                            owner = (me + offset) % devices
+                            bulk_copy(owner, orders[owner, k + 1], t).start()
 
                 def wait():
                     # Every send is one chunk: any descriptor of one waits for it.
-                    for _ in range(1, devices):
+                    n_send = devices - 2 if devices == 8 else devices - 1
+                    for _ in range(n_send):
                         bulk_copy(me, 0, 0).wait_send()
 
                 return (lambda: pl.when(live)(start)), (lambda: pl.when(live)(wait))
@@ -2390,6 +2982,28 @@ def uniform_row_tiles(onehot: jax.Array, tile: int) -> jax.Array:
     return _equal_rows(bits).astype(jnp.int32)
 
 
+def row_chunk_ids(onehot: jax.Array, chunk: int, table_rows: int) -> jax.Array:
+    """``[T_l / chunk]`` int32: shared 1-hot row index in ``[0, table_rows)``,
+    or ``-1`` when a ``chunk``-row slice is mixed or not strictly 1-hot.
+
+    Uses ``_equal_rows`` so XLA TPU's fusion emitter stays happy for large
+    ``T_l``.
+    """
+    bits = lax.bitcast_convert_type(jnp.asarray(onehot, _BF16), jnp.uint16).astype(
+        jnp.int32
+    )
+    bits = bits.reshape(-1, chunk, bits.shape[-1])
+    same = _equal_rows(bits)
+    first = bits[:, 0]
+    is_one = first == jnp.int32(0x3F80)
+    is_zero = first == jnp.int32(0)
+    one_i = is_one.astype(jnp.int32)
+    valid = same & (is_one | is_zero).all(axis=1) & (one_i.sum(axis=1) == 1)
+    lanes = jnp.arange(first.shape[-1], dtype=jnp.int32)
+    idx = (one_i * lanes).sum(axis=1)
+    return jnp.where(valid & (idx < table_rows), idx, jnp.int32(-1))
+
+
 def check_options(
     config: ref.Config,
     tiling: tl.Tiling,
@@ -2764,6 +3378,15 @@ def stack(
             head_words(head_fixed).reshape(-1),
             row_tile_modes(onehot, tiling.qkv_rows),
             *((uniform_row_tiles(onehot, tiling.mlp_rows),) if uniform_adaln else ()),
+            *(
+                (row_chunk_ids(onehot, tiling.chunk_rows, tables.shape[2]),)
+                if (
+                    tables.shape[2] % 16 == 0
+                    and tables.shape[2] <= 16
+                    and rows % tiling.chunk_rows == 0
+                )
+                else ()
+            ),
         )
     )
     # The loops' shape comes from a static ``used`` (or ``static_structure``
