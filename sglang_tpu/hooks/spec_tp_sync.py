@@ -15,12 +15,13 @@ broadcast_undeferred
        under DEFER_AND_FUSE.
 
 sampler_sync_undeferred
-  Why: core Sampler._sync_token_ids_across_tp makes the same in-place
-       broadcast of the sampled tokens on TPU. TpuSampler runs its own sync
-       under DEFER_NEVER, but --sampling-backend pytorch (which prefill context
-       parallelism forces) builds core's Sampler.
-  How: AROUND Sampler._sync_token_ids_across_tp: run it inside
-       torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER).
+  Why: core Sampler._sync_token_ids_across_tp uses MIN all-reduce, which is
+       unsupported on TPU, and an in-place broadcast under DEFER_AND_FUSE
+       corrupts tokens or hangs. TpuSampler runs its own undeferred broadcast,
+       but --sampling-backend pytorch (which prefill context parallelism
+       forces) builds core's Sampler.
+  How: AROUND Sampler._sync_token_ids_across_tp: delegate to TPU's undeferred
+       broadcast helper (sync_tpu_token_ids_across_tp).
   Upstream PR or issue: as above.
   Remove when: as above.
 """
@@ -35,6 +36,13 @@ def broadcast_undeferred(original, sync, site, values: torch.Tensor) -> torch.Te
         return original(sync, site, values)
 
 
-def sampler_sync_undeferred(original, sampler, *args, **kwargs):
-    with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
-        return original(sampler, *args, **kwargs)
+def sampler_sync_undeferred(
+    original, sampler, batch_next_token_ids: torch.Tensor, sampling_info
+):
+    # Keep non-TPU tensors (e.g. CPU gloo unit tests with plugins loaded) on
+    # core Sampler's path; TPU tensors use undeferred broadcast.
+    if batch_next_token_ids.device.type != "tpu":
+        return original(sampler, batch_next_token_ids, sampling_info)
+    from sglang_tpu.sampler import sync_tpu_token_ids_across_tp
+
+    return sync_tpu_token_ids_across_tp(batch_next_token_ids, sampling_info)

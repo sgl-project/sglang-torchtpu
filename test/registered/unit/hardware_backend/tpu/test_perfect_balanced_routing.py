@@ -6,18 +6,22 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt import platforms
 from sglang.srt.layers.moe.topk import (
     _simulate_tpu_perfect_balanced_routing,
     _tpu_perfect_balanced_routing_enabled,
 )
+from sglang.srt.platforms.cuda import CudaSRTPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.platform import TpuOOTPlatform
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def test_tpu_flag_is_ignored_on_other_platforms():
     with (
-        patch("sglang.srt.layers.moe.topk._is_tpu", False),
+        patch.object(platforms, "_current_platform", CudaSRTPlatform()),
         patch(
             "sglang.srt.layers.moe.topk.envs."
             "SGLANG_TPU_SIMULATE_PERFECT_BALANCED_EXPERTS.get",
@@ -28,15 +32,16 @@ def test_tpu_flag_is_ignored_on_other_platforms():
 
 
 def test_tpu_flag_is_enabled_on_tpu():
-    with (
-        patch("sglang.srt.layers.moe.topk._is_tpu", True),
-        patch(
-            "sglang.srt.layers.moe.topk.envs."
-            "SGLANG_TPU_SIMULATE_PERFECT_BALANCED_EXPERTS.get",
-            return_value=True,
-        ),
-    ):
-        assert _tpu_perfect_balanced_routing_enabled()
+    for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+        with (
+            patch.object(platforms, "_current_platform", platform_cls()),
+            patch(
+                "sglang.srt.layers.moe.topk.envs."
+                "SGLANG_TPU_SIMULATE_PERFECT_BALANCED_EXPERTS.get",
+                return_value=True,
+            ),
+        ):
+            assert _tpu_perfect_balanced_routing_enabled()
 
 
 def test_tpu_perfect_balanced_routing_spreads_assignments_across_ranks():

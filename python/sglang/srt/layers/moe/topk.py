@@ -37,6 +37,7 @@ import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.ops.moe.dsv4 import mask_topk_ids
+from sglang.srt import platforms
 from sglang.srt.compilation.helper_compile import maybe_compile
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -86,7 +87,6 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
     is_sail,
-    is_tpu,
     is_xpu,
 )
 
@@ -105,9 +105,6 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
-# torch_tpu's compile backend cannot lower the top-k routing graphs (Inductor
-# LoweringException in scheduling); the eager math runs fine on TPU.
-_is_tpu = is_tpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 _is_musa = is_musa()
 _is_sail = is_sail()
@@ -655,7 +652,12 @@ def _simulate_tpu_perfect_balanced_routing(
 
 
 def _tpu_perfect_balanced_routing_enabled() -> bool:
-    return _is_tpu and envs.SGLANG_TPU_SIMULATE_PERFECT_BALANCED_EXPERTS.get()
+    # Platforms without Triton cannot launch _simulate_balanced_routing_kernel;
+    # fall back to the portable pure-Torch balanced routing simulator.
+    return (
+        not platforms.current_platform.capabilities.supports_triton
+        and envs.SGLANG_TPU_SIMULATE_PERFECT_BALANCED_EXPERTS.get()
+    )
 
 
 def _can_bypass_trtllm_routing(config: TopKConfig) -> bool:
@@ -1700,7 +1702,7 @@ def biased_topk_impl(
             else topk_weights[:, :-1].sum(dim=-1, keepdim=True, dtype=torch.float32)
         )
         topk_weights = topk_weights / (topk_weights_sum + _RENORMALIZE_SUM_EPSILON)
-    if apply_routed_scaling_factor_on_output:
+    if apply_routed_scaling_factor_on_output and routed_scaling_factor is not None:
         topk_weights *= routed_scaling_factor
 
     topk_weights, topk_ids = topk_weights.to(torch.float32), topk_ids.to(torch.int32)
@@ -1974,11 +1976,18 @@ def _fused_gate_emits_packed_ids(
 
 
 def _padded_row_mask(
-    x: torch.Tensor, num_token_non_padded: torch.Tensor
+    x: torch.Tensor, num_token_non_padded: Union[torch.Tensor, int]
 ) -> torch.Tensor:
+    # Match the tensor's dtype (avoiding int64 on TPU) while keeping Python int
+    # callers working.
+    dtype = (
+        num_token_non_padded.dtype
+        if isinstance(num_token_non_padded, torch.Tensor)
+        else torch.int64
+    )
     rows = torch.arange(
         x.shape[0],
-        dtype=num_token_non_padded.dtype,
+        dtype=dtype,
         device=x.device,
     )
     return rows >= num_token_non_padded
@@ -2803,17 +2812,16 @@ def _post_process_topk_ids(
         # That final pass re-zeros after any shared-expert append/remap, so a
         # second zeroing here would be redundant (zeroing is idempotent).
 
-    elif _is_tpu:
+    elif platforms.current_platform.capabilities.rank_uniform_graphs:
         if num_token_non_padded is not None:
-            # Compile-bucket pad rows would route to random experts and stream their
-            # weights; send them to -1 with zero weight (every TPU MoE path maps
-            # negative ids to a zero-weight slot). Out of place: boolean-index
-            # assignment does not lower on torch_tpu.
-            row_ids = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-            valid = (row_ids < num_token_non_padded).unsqueeze(1)
-            topk_ids = torch.where(valid, topk_ids, torch.full_like(topk_ids, -1))
+            # Compile-bucket pad rows would route to random experts and stream
+            # their weights; send them to -1 with zero weight out-of-place so
+            # compiled rank-uniform graphs do not mutate buffer aliases or
+            # emit boolean-index scatter assignments.
+            padded = _padded_row_mask(topk_ids, num_token_non_padded).unsqueeze(1)
+            topk_ids = torch.where(padded, torch.full_like(topk_ids, -1), topk_ids)
             topk_weights = torch.where(
-                valid, topk_weights, torch.zeros_like(topk_weights)
+                padded, torch.zeros_like(topk_weights), topk_weights
             )
     else:
         if num_shared_topk_slots > 0:
@@ -3105,8 +3113,15 @@ def select_experts(
             )
             padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
     elif torch_native and custom_routing_function is None:
+        # On platforms where @maybe_compile keeps helpers eager (e.g. TPU),
+        # biased_topk_impl stays eager and lets backend router hooks intercept
+        # biased sigmoid/sqrtsoftplus routing without triggering Inductor on
+        # torch_native callers on other platforms (CPU/CUDA/ROCm/XPU).
+        # Compare against fused_topk_cpu rather than fused_topk_torch_native:
+        # AROUND hooks (e.g. true_on_policy_router) wrap fused_topk_native.
         if (
-            _is_tpu
+            platforms.current_platform.capabilities.eager_helpers
+            and fused_topk_native is not fused_topk_cpu
             and correction_bias is not None
             and scoring_func in ("sqrtsoftplus", "sigmoid")
         ):

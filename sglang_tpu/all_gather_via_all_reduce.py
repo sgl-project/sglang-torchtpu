@@ -40,6 +40,7 @@ from typing import Any, Callable
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -75,6 +76,19 @@ def _use_all_reduce_gather(group: Any) -> bool:
     return torch.compiler.is_dynamo_compiling() and group.world_size > 1
 
 
+def _maybe_contiguous_float_logits(logits: torch.Tensor) -> torch.Tensor:
+    # Workaround for a TPU v7 warmup crash under DPA + TP: cast local logits to
+    # contiguous float32 right before the TP gather when enabled.
+    parallel = get_parallel()
+    if (
+        envs.SGLANG_TPU_ENABLE_CONTIGUOUS_FLOAT_LOGITS.get()
+        and getattr(parallel, "tp_size", 1) > 1
+        and getattr(parallel, "attn_dp_size", 1) > 1
+    ):
+        return logits.contiguous().float()
+    return logits
+
+
 class TpuLogitsGatherer:
     """Wraps ``LogitsProcessor._logits_gatherer`` for the TP logits gather.
 
@@ -86,10 +100,21 @@ class TpuLogitsGatherer:
         self._fallback = fallback
 
     def __call__(self, logits: torch.Tensor) -> torch.Tensor:
+        logits = _maybe_contiguous_float_logits(logits)
         group = get_parallel().tp_group
         if not _use_all_reduce_gather(group):
             return self._fallback(logits)
         return gather_last_dim_via_all_reduce(group, logits)
+
+
+class _TpuTpLmHeadAllToAll:
+    """Wraps ``LogitsProcessor._tp_lm_head_all_to_all`` to apply the DPA+TP cast."""
+
+    def __init__(self, fallback: Callable[[torch.Tensor], torch.Tensor]):
+        self._fallback = fallback
+
+    def __call__(self, logits: torch.Tensor) -> torch.Tensor:
+        return self._fallback(_maybe_contiguous_float_logits(logits))
 
 
 def wrap_logits_gatherer(result: Any, processor: Any, *args: Any, **kwargs: Any):
@@ -97,6 +122,9 @@ def wrap_logits_gatherer(result: Any, processor: Any, *args: Any, **kwargs: Any)
     gatherer = getattr(processor, "_logits_gatherer", None)
     if gatherer is not None and not isinstance(gatherer, TpuLogitsGatherer):
         processor._logits_gatherer = TpuLogitsGatherer(gatherer)
+    all_to_all = getattr(processor, "_tp_lm_head_all_to_all", None)
+    if all_to_all is not None and not isinstance(all_to_all, _TpuTpLmHeadAllToAll):
+        processor._tp_lm_head_all_to_all = _TpuTpLmHeadAllToAll(all_to_all)
     return result
 
 
@@ -109,6 +137,7 @@ def gather_attn_tp_logits_around(
     group. Rows of zero and a vocabulary that does not divide evenly use the
     original, as do eager and direct-tracer calls.
     """
+    logits = _maybe_contiguous_float_logits(logits)
     group = get_parallel().attn_tp_group
     if (
         not _use_all_reduce_gather(group)

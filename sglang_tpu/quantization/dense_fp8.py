@@ -16,6 +16,7 @@ from sglang.srt.runtime_context import get_exec
 from sglang_tpu.fp8_linear import (
     apply_tpu_fp8_linear,
     compute_tpu_fp8_linear_scale_shape,
+    make_tpu_block_scale_loader,
     prepare_tpu_fp8_linear_weights,
     prepare_tpu_online_fp8_linear_weights,
     prepare_tpu_per_tensor_fp8_linear_weights,
@@ -50,6 +51,14 @@ def _requantize_ct_block_fp8_to_channelwise(layer: torch.nn.Module) -> None:
     layer.weight_block_size = None
 
 
+def _rebind_weight_loader(param: Parameter, loader) -> None:
+    """Rebind a parameter's loader (BasevLLMParameter backs it with _weight_loader)."""
+    if hasattr(param, "_weight_loader"):
+        param._weight_loader = loader
+    else:
+        param.weight_loader = loader
+
+
 class TpuDenseFp8LinearMethod(Fp8LinearMethod):
     """``Fp8LinearMethod`` with the TPU scale geometry, weight preparation and GEMM.
 
@@ -68,7 +77,7 @@ class TpuDenseFp8LinearMethod(Fp8LinearMethod):
         **extra_weight_attrs,
     ):
         # Sub-block TP shards load on TPU: the scale covers every block a shard overlaps.
-        return super().create_weights(
+        result = super().create_weights(
             layer,
             input_size_per_partition,
             output_partition_sizes,
@@ -78,6 +87,20 @@ class TpuDenseFp8LinearMethod(Fp8LinearMethod):
             skip_block_quant_check=skip_block_quant_check or not self.use_mxfp8,
             **extra_weight_attrs,
         )
+        scale = getattr(layer, "weight_scale_inv", None)
+        if self.block_quant and not self.use_mxfp8 and scale is not None:
+            # Bind TPU's overlapping sub-block scale loader on parallel linear
+            # layers (BasevLLMParameter exposes weight_loader as a read-only
+            # property backed by _weight_loader).
+            _rebind_weight_loader(
+                scale,
+                make_tpu_block_scale_loader(
+                    layer,
+                    scale.weight_loader,
+                    weight_block_size=self.quant_config.weight_block_size,
+                ),
+            )
+        return result
 
     @staticmethod
     def _block_scale_shape(layer, *, use_mxfp8, **shape):
@@ -111,6 +134,40 @@ class TpuDenseFp8LinearMethod(Fp8LinearMethod):
 
 
 class TpuCompressedTensorsW8A8Fp8(CompressedTensorsW8A8Fp8):
+    def create_weights(
+        self,
+        layer,
+        input_size_per_partition,
+        output_partition_sizes,
+        input_size,
+        output_size,
+        params_dtype,
+        weight_loader,
+        **kwargs,
+    ):
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            weight_loader,
+            **kwargs,
+        )
+        scale = getattr(layer, "weight_scale", None)
+        if layer.weight_block_size is not None and scale is not None:
+            # Keep QKV/Merged/Row block-scale loader parity (e.g. tail padding)
+            # with TpuDenseFp8LinearMethod for blockwise compressed-tensors.
+            _rebind_weight_loader(
+                scale,
+                make_tpu_block_scale_loader(
+                    layer,
+                    scale.weight_loader,
+                    weight_block_size=layer.weight_block_size,
+                ),
+            )
+
     def process_weights_after_loading(self, layer):
         super().process_weights_after_loading(layer)
         if (

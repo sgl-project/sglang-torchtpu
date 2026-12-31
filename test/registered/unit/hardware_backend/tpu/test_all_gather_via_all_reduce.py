@@ -230,13 +230,66 @@ class TestLogitsGatherHooks(CustomTestCase):
 
     def test_init_hook_wraps_the_logits_gatherer_once(self):
         inner = mock.Mock()
-        processor = SimpleNamespace(_logits_gatherer=inner)
+        inner_a2a = mock.Mock()
+        processor = SimpleNamespace(
+            _logits_gatherer=inner, _tp_lm_head_all_to_all=inner_a2a
+        )
 
         agar.wrap_logits_gatherer(None, processor)
         agar.wrap_logits_gatherer(None, processor)
 
         self.assertIsInstance(processor._logits_gatherer, agar.TpuLogitsGatherer)
         self.assertIs(processor._logits_gatherer._fallback, inner)
+        self.assertIsInstance(
+            processor._tp_lm_head_all_to_all, agar._TpuTpLmHeadAllToAll
+        )
+        self.assertIs(processor._tp_lm_head_all_to_all._fallback, inner_a2a)
+
+    def test_contiguous_float_logits_workaround_runs_under_dpa_and_tp(self):
+        # Non-contiguous bf16 logits (transposed view) must be materialized to
+        # contiguous float32 before gathering under DPA + TP when enabled.
+        raw = torch.randn(8, 4, dtype=torch.bfloat16).t()
+        self.assertFalse(raw.is_contiguous())
+        group = mock.Mock(world_size=2)
+        dpa_parallel = SimpleNamespace(
+            tp_group=group, attn_tp_group=group, tp_size=2, attn_dp_size=2
+        )
+        seen = []
+
+        def _capture_fallback(t):
+            seen.append((t.is_contiguous(), t.dtype))
+            return t
+
+        def _capture_original(proc, t):
+            seen.append((t.is_contiguous(), t.dtype))
+            return t
+
+        processor = SimpleNamespace(
+            vocab_size=16,
+            _logits_gatherer=_capture_fallback,
+            _tp_lm_head_all_to_all=_capture_fallback,
+        )
+        agar.wrap_logits_gatherer(None, processor)
+
+        with (
+            mock.patch.object(agar, "get_parallel", return_value=dpa_parallel),
+            agar.envs.SGLANG_TPU_ENABLE_CONTIGUOUS_FLOAT_LOGITS.override(True),
+        ):
+            processor._logits_gatherer(raw)
+            agar.gather_attn_tp_logits_around(_capture_original, processor, raw)
+            processor._tp_lm_head_all_to_all(raw)
+        self.assertEqual(seen, [(True, torch.float32)] * 3)
+
+        # Disabled env var leaves logits untouched across all 3 collective paths.
+        seen.clear()
+        with (
+            mock.patch.object(agar, "get_parallel", return_value=dpa_parallel),
+            agar.envs.SGLANG_TPU_ENABLE_CONTIGUOUS_FLOAT_LOGITS.override(False),
+        ):
+            processor._logits_gatherer(raw)
+            agar.gather_attn_tp_logits_around(_capture_original, processor, raw)
+            processor._tp_lm_head_all_to_all(raw)
+        self.assertEqual(seen, [(False, torch.bfloat16)] * 3)
 
 
 class TestDraftVocabGather(CustomTestCase):

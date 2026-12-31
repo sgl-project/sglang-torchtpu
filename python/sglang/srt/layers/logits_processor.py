@@ -1481,18 +1481,6 @@ class LogitsProcessor(nn.Module):
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
 
-        # FIXME: Without this change, TPU v7 will crash at warming up:
-        # https://gist.github.com/junyanxu/164a6246b01253ad3bddbec724ad192e.
-        # Need to investigate exactly why. Disable the env var to debug.
-        # See this issue on DPA + TP.
-        if (
-            _is_tpu
-            and envs.SGLANG_TPU_ENABLE_CONTIGUOUS_FLOAT_LOGITS.get()
-            and get_parallel().tp_size > 1
-            and get_parallel().attn_dp_size > 1
-        ):
-            logits = logits.contiguous().float()
-
         if self._can_gather_softcap_fused(
             logits, local_hidden_states, lm_head, logits_metadata
         ):
@@ -1555,7 +1543,11 @@ class LogitsProcessor(nn.Module):
         )
 
         if self.final_logit_softcapping and not fuse_cast_softcap:
-            if not (_is_npu or _is_cpu or _is_tpu):
+            # fused_softcap is a Triton kernel; fall back to torch.tanh on
+            # platforms without Triton (and on NPU / CPU).
+            if platforms.current_platform.capabilities.supports_triton and not (
+                _is_npu or _is_cpu
+            ):
                 fused_softcap(logits, self.final_logit_softcapping)
             else:
                 logits = self.final_logit_softcapping * torch.tanh(

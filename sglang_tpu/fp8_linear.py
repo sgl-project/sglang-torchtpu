@@ -82,6 +82,231 @@ def compute_tpu_fp8_linear_scale_shape(
     return scale_rows, scale_cols
 
 
+def pad_block_scale_tail(
+    loaded_weight: torch.Tensor, dim: int, blocks: int
+) -> torch.Tensor:
+    """Zero-pad a blockwise scale tensor along ``dim`` when TP-padded weights exceed the tail."""
+    shortfall = blocks - loaded_weight.size(dim)
+    if shortfall <= 0:
+        return loaded_weight
+    pad_shape = list(loaded_weight.shape)
+    pad_shape[dim] = shortfall
+    pad = torch.zeros(pad_shape, dtype=loaded_weight.dtype, device=loaded_weight.device)
+    return torch.cat([loaded_weight, pad], dim=dim)
+
+
+def make_tpu_block_scale_loader(
+    layer: Module,
+    fallback_loader: Callable | None,
+    *,
+    weight_block_size: list[int] | tuple[int, int],
+) -> Callable | None:
+    """Return a block-FP8 scale loader matching ``compute_tpu_fp8_linear_scale_shape``.
+
+    For ``MergedColumnParallelLinear``, ``QKVParallelLinear``, and
+    ``RowParallelLinear``, each TP shard owns every global scale block it
+    overlaps (including sub-block shards and tail-padded checkpoints). Other
+    layers keep ``fallback_loader`` unchanged.
+    """
+    from sglang.srt.layers.linear import (
+        MergedColumnParallelLinear,
+        QKVParallelLinear,
+        RowParallelLinear,
+    )
+    from sglang.srt.layers.parameter import BlockQuantScaleParameter
+
+    block_n, block_k = weight_block_size[0], weight_block_size[1]
+
+    if isinstance(layer, MergedColumnParallelLinear):
+
+        def _load_merged(
+            param,
+            loaded_weight: torch.Tensor,
+            loaded_shard_id: tuple[int, ...] | int | None = None,
+        ):
+            if not isinstance(param, BlockQuantScaleParameter) or getattr(
+                param, "format_ue8m0", False
+            ):
+                return fallback_loader(param, loaded_weight, loaded_shard_id)
+            tp_rank, tp_size = get_group_rank_size(layer.tp_group)
+            if loaded_shard_id is None or isinstance(loaded_shard_id, tuple):
+                param_offset = 0
+                loaded_block_offsets = [0]
+                for output_size in layer.output_sizes[:-1]:
+                    loaded_block_offsets.append(
+                        loaded_block_offsets[-1]
+                        + (output_size + block_n - 1) // block_n
+                    )
+                for shard_id, output_size in enumerate(layer.output_sizes):
+                    local_size = output_size // tp_size
+                    global_start = tp_rank * local_size
+                    block_start = global_start // block_n
+                    block_end = (global_start + local_size + block_n - 1) // block_n
+                    block_count = block_end - block_start
+                    param_data = param.data.narrow(
+                        param.output_dim, param_offset, block_count
+                    )
+                    loaded_weight_shard = loaded_weight.narrow(
+                        param.output_dim,
+                        loaded_block_offsets[shard_id] + block_start,
+                        block_count,
+                    )
+                    assert param_data.shape == loaded_weight_shard.shape
+                    param_data.copy_(loaded_weight_shard)
+                    param_offset += block_count
+                return
+
+            assert loaded_shard_id < len(layer.output_sizes)
+            local_size = layer.output_sizes[loaded_shard_id] // tp_size
+            global_start = tp_rank * local_size
+            shard_offset = sum(
+                (
+                    tp_rank * layer.output_sizes[i] // tp_size
+                    + layer.output_sizes[i] // tp_size
+                    + block_n
+                    - 1
+                )
+                // block_n
+                - (tp_rank * layer.output_sizes[i] // tp_size) // block_n
+                for i in range(loaded_shard_id)
+            )
+            shard_size = (
+                global_start + local_size + block_n - 1
+            ) // block_n - global_start // block_n
+            loaded_weight = pad_block_scale_tail(
+                loaded_weight,
+                param.output_dim,
+                global_start // block_n + shard_size,
+            )
+            loaded_weight = loaded_weight.narrow(
+                param.output_dim, global_start // block_n, shard_size
+            )
+            param_data = param.data.narrow(param.output_dim, shard_offset, shard_size)
+            assert param_data.shape == loaded_weight.shape
+            param_data.copy_(loaded_weight)
+
+        return _load_merged
+
+    if isinstance(layer, QKVParallelLinear):
+
+        def _load_qkv(
+            param,
+            loaded_weight: torch.Tensor,
+            loaded_shard_id: Optional[str] = None,
+        ):
+            if not isinstance(param, BlockQuantScaleParameter) or getattr(
+                param, "format_ue8m0", False
+            ):
+                return fallback_loader(param, loaded_weight, loaded_shard_id)
+            tp_rank, tp_size = get_group_rank_size(layer.tp_group)
+            kv_tp_rank, _ = get_group_rank_size(layer.kv_tp_group)
+            if loaded_shard_id is None:
+                param_offset = 0
+                loaded_block_offsets = [0]
+                loaded_output_sizes = [
+                    layer.total_num_heads * layer.head_size,
+                    layer.total_num_kv_heads * layer.head_size,
+                    layer.total_num_kv_heads * layer.v_head_size,
+                ]
+                for output_size in loaded_output_sizes[:-1]:
+                    loaded_block_offsets.append(
+                        loaded_block_offsets[-1]
+                        + (output_size + block_n - 1) // block_n
+                    )
+                for shard_idx, (shard_id, output_size) in enumerate(
+                    zip(("q", "k", "v"), layer.output_sizes)
+                ):
+                    local_size = output_size // tp_size
+                    source_rank = (
+                        tp_rank
+                        if shard_id == "q"
+                        else kv_tp_rank // layer.num_kv_head_replicas
+                    )
+                    global_start = source_rank * local_size
+                    block_start = global_start // block_n
+                    block_end = (global_start + local_size + block_n - 1) // block_n
+                    block_count = block_end - block_start
+                    param_data = param.data.narrow(
+                        param.output_dim, param_offset, block_count
+                    )
+                    loaded_weight_shard = loaded_weight.narrow(
+                        param.output_dim,
+                        loaded_block_offsets[shard_idx] + block_start,
+                        block_count,
+                    )
+                    assert param_data.shape == loaded_weight_shard.shape
+                    param_data.copy_(loaded_weight_shard)
+                    param_offset += block_count
+                return
+
+            assert loaded_shard_id in ("q", "k", "v")
+            shard_idx = {"q": 0, "k": 1, "v": 2}[loaded_shard_id]
+            local_size = layer.output_sizes[shard_idx] // tp_size
+            source_rank = (
+                tp_rank
+                if loaded_shard_id == "q"
+                else kv_tp_rank // layer.num_kv_head_replicas
+            )
+            global_start = source_rank * local_size
+            param_offset = sum(
+                (
+                    tp_rank * layer.output_sizes[i] // tp_size
+                    + layer.output_sizes[i] // tp_size
+                    + block_n
+                    - 1
+                )
+                // block_n
+                - (tp_rank * layer.output_sizes[i] // tp_size) // block_n
+                for i in range(shard_idx)
+            )
+            shard_size = (
+                global_start + local_size + block_n - 1
+            ) // block_n - global_start // block_n
+            loaded_weight = pad_block_scale_tail(
+                loaded_weight,
+                param.output_dim,
+                global_start // block_n + shard_size,
+            )
+            loaded_weight = loaded_weight.narrow(
+                param.output_dim, global_start // block_n, shard_size
+            )
+            param_data = param.data.narrow(param.output_dim, param_offset, shard_size)
+            assert param_data.shape == loaded_weight.shape
+            param_data.copy_(loaded_weight)
+
+        return _load_qkv
+
+    if isinstance(layer, RowParallelLinear):
+
+        def _load_row(param, loaded_weight: torch.Tensor):
+            if not isinstance(param, BlockQuantScaleParameter) or getattr(
+                param, "format_ue8m0", False
+            ):
+                return fallback_loader(param, loaded_weight)
+            if len(loaded_weight.shape) == 0:
+                assert loaded_weight.numel() == 1
+                loaded_weight = loaded_weight.reshape(1)
+            tp_rank, _ = get_group_rank_size(layer.tp_group)
+            global_start = tp_rank * layer.input_size_per_partition
+            block_start = global_start // block_k
+            block_end = (
+                global_start + layer.input_size_per_partition + block_k - 1
+            ) // block_k
+            block_count = block_end - block_start
+            loaded_weight = pad_block_scale_tail(
+                loaded_weight, param.input_dim, block_end
+            )
+            loaded_weight = loaded_weight.narrow(
+                param.input_dim, block_start, block_count
+            )
+            assert param.data.shape == loaded_weight.shape
+            param.data.copy_(loaded_weight)
+
+        return _load_row
+
+    return fallback_loader
+
+
 def _requantize_tpu_block_fp8_to_channelwise(
     layer: Module,
     weight_block_size: list[int] | tuple[int, int],

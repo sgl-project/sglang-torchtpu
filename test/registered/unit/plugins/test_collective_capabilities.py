@@ -444,5 +444,126 @@ class TestCollectiveCapabilities(CustomTestCase):
         self.assertEqual(result.item(), int(dp_attention.DpPaddingMode.MAX_LEN))
 
 
+class TestHotPathLayerCapabilities(CustomTestCase):
+    def test_row_parallel_defers_bias_only_for_rank_uniform_graphs(self):
+        from sglang.srt.layers import linear as linear_module
+        from sglang.srt.layers.linear import RowParallelLinear
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        def _run_forward(platform, tp_rank):
+            seen_biases = []
+            layer = RowParallelLinear.__new__(RowParallelLinear)
+            torch.nn.Module.__init__(layer)
+            layer.tp_group = SimpleNamespace(rank_in_group=tp_rank, world_size=2)
+            layer.input_is_parallel = True
+            layer.reduce_results = True
+            layer.skip_bias_add = False
+            layer.use_dp_attention_reduce = False
+            layer.use_decode_attn_tp = False
+            layer.parallel_group = "tp"
+            layer.bias = torch.nn.Parameter(torch.tensor([10.0, 20.0]))
+
+            def _apply(_layer, x, bias=None):
+                seen_biases.append(bias)
+                return x if bias is None else x + bias
+
+            layer.quant_method = SimpleNamespace(apply=_apply)
+            tp_group = SimpleNamespace(all_reduce=lambda t: t * 2)
+            parallel = SimpleNamespace(tp_group=tp_group, attn_tp_group=tp_group)
+            with (
+                patch.object(platforms, "_current_platform", platform),
+                patch.object(linear_module, "get_parallel", return_value=parallel),
+                patch.object(
+                    linear_module,
+                    "get_forward",
+                    return_value=SimpleNamespace(sp_active=False),
+                ),
+                patch.object(
+                    linear_module,
+                    "should_skip_mlp_all_reduce",
+                    return_value=False,
+                ),
+                patch.object(
+                    linear_module, "is_allocation_symmetric", return_value=False
+                ),
+            ):
+                out, out_bias = layer.forward(torch.tensor([[1.0, 2.0]]))
+            return out, out_bias, seen_biases
+
+        # TPU Mode A & Mode B defer bias past the all-reduce on every rank.
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            for rank in (0, 1):
+                with self.subTest(platform=platform_cls.__name__, rank=rank):
+                    out, out_bias, seen = _run_forward(platform_cls(), rank)
+                    self.assertEqual(seen, [None])
+                    self.assertIsNone(out_bias)
+                    torch.testing.assert_close(out, torch.tensor([[12.0, 24.0]]))
+
+        # Non-TPU (rank_uniform_graphs=False) passes bias only on rank 0.
+        out0, _, seen0 = _run_forward(_platform(), 0)
+        out1, _, seen1 = _run_forward(_platform(), 1)
+        self.assertIsNotNone(seen0[0])
+        self.assertEqual(seen1, [None])
+        torch.testing.assert_close(out0, torch.tensor([[22.0, 44.0]]))
+        torch.testing.assert_close(out1, torch.tensor([[2.0, 4.0]]))
+
+    def test_logits_softcap_uses_fused_triton_only_when_supported(self):
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+        from sglang.srt.platforms.npu import NPUSRTPlatform
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        cases = [
+            (CudaSRTPlatform(), False, False, True),
+            (NPUSRTPlatform(), True, False, False),
+            (TpuSRTPlatform(), False, False, False),
+            (TpuOOTPlatform(), False, False, False),
+            (_platform(supports_triton=True), False, True, False),
+        ]
+        for platform, is_npu, is_cpu, expect_fused in cases:
+            with self.subTest(
+                platform=type(platform).__name__,
+                is_npu=is_npu,
+                is_cpu=is_cpu,
+            ):
+                proc = logits_processor.LogitsProcessor.__new__(
+                    logits_processor.LogitsProcessor
+                )
+                torch.nn.Module.__init__(proc)
+                proc.do_tensor_parallel_all_gather_dp_attn = False
+                proc.do_tensor_parallel_all_gather = False
+                proc._lm_head_row_bucket = None
+                proc.logit_scale = None
+                proc.final_logit_softcapping = 30.0
+                proc.defer_verify_gather = False
+                proc.defer_plain_gather = False
+                raw = torch.tensor([[3.0, -6.0]], dtype=torch.float32)
+                proc._gather_dp_attn_hidden_states = lambda h, m: (h, h)
+                proc._compute_lm_head = lambda h, head, bias=None, out=None: raw.clone()
+                proc._scatter_dp_attn_logits = lambda lg, lh, m: lg
+                proc._copy_logits_to_buffer = lambda lg, m, **kw: lg
+                metadata = SimpleNamespace(
+                    next_token_logits_buffer=None, forward_mode=ForwardMode.DECODE
+                )
+                with (
+                    patch.object(platforms, "_current_platform", platform),
+                    patch.object(logits_processor, "_is_npu", is_npu),
+                    patch.object(logits_processor, "_is_cpu", is_cpu),
+                    patch.object(
+                        logits_processor,
+                        "get_forward",
+                        return_value=SimpleNamespace(
+                            scoped=lambda **kw: contextmanager(lambda: (yield))()
+                        ),
+                    ),
+                    patch.object(logits_processor, "fused_softcap") as fused,
+                ):
+                    out = proc._get_logits(raw, SimpleNamespace(), metadata)
+                self.assertEqual(fused.called, expect_fused)
+                if not expect_fused:
+                    torch.testing.assert_close(out, 30.0 * torch.tanh(raw / 30.0))
+
+
 if __name__ == "__main__":
     unittest.main()
