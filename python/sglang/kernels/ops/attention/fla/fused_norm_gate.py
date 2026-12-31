@@ -8,19 +8,13 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.utils import (
     cdiv,
     cpu_has_amx_support,
-    is_cpu,
-    is_npu,
-    is_tpu,
     next_power_of_2,
 )
-
-_is_npu = is_npu()
-_is_tpu = is_tpu()
-_use_cpu = is_cpu() and cpu_has_amx_support()
 
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
@@ -406,7 +400,7 @@ def rms_norm_gated(
     )
 
 
-class FusedRMSNormGated(nn.Module):
+class FusedRMSNormGated(BaseFusedOp):
     def __init__(
         self,
         hidden_size: int,
@@ -433,22 +427,20 @@ class FusedRMSNormGated(nn.Module):
             self.register_parameter("weight", None)
         self.register_parameter("bias", None)
 
-    def forward(
+    def _torch_compile_forward(self, num_tokens: int) -> None:
+        # Keep the platform/OOT dispatch (Triton on GPU, forward_native or OOT
+        # compile forward on non-Triton backends) inside compiled models.
+        return None
+
+    def forward_cpu(
         self,
         x: torch.Tensor,
         g: torch.Tensor,
         residual: torch.Tensor | None = None,
         prenorm: bool = False,
         residual_in_fp32: bool = False,
-    ) -> torch.Tensor:
-        if _use_cpu:
-            assert self.activation == "silu", (
-                "CPU rmsnorm_gated currently only supports activation silu"
-            )
-            return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
-                x, self.weight, g, self.eps
-            )
-        if _is_tpu:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if not cpu_has_amx_support():
             return self.forward_native(
                 x,
                 g,
@@ -456,6 +448,19 @@ class FusedRMSNormGated(nn.Module):
                 prenorm=prenorm,
                 residual_in_fp32=residual_in_fp32,
             )
+        assert self.activation == "silu", (
+            "CPU rmsnorm_gated currently only supports activation silu"
+        )
+        return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(x, self.weight, g, self.eps)
+
+    def forward_triton(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return rms_norm_gated(
             x,
             g,
@@ -468,6 +473,102 @@ class FusedRMSNormGated(nn.Module):
             residual_in_fp32=residual_in_fp32,
         )
 
+    def forward_cuda(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_triton(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
+    def forward_hip(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_triton(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
+    def forward_npu(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_triton(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
+    def forward_xpu(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_triton(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
+    def forward_musa(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_triton(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
+    def forward_mlu(
+        self,
+        x: torch.Tensor,
+        g: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        prenorm: bool = False,
+        residual_in_fp32: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return self.forward_triton(
+            x,
+            g,
+            residual=residual,
+            prenorm=prenorm,
+            residual_in_fp32=residual_in_fp32,
+        )
+
     def forward_native(
         self,
         x: torch.Tensor,
@@ -476,7 +577,7 @@ class FusedRMSNormGated(nn.Module):
         prenorm: bool = False,
         residual_in_fp32: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        """Eager path for TPU, which has no Triton.
+        """Pure-PyTorch reference path for platforms without Triton (e.g. TPU, non-AMX CPU).
 
         Computes rmsnorm(x + residual) * weight + bias, then applies the gate:
         silu/swish multiplies by g * sigmoid(g), sigmoid by sigmoid(g).

@@ -11,6 +11,7 @@ import test_declared_decoder_boundary as fixture
 import torch
 from torch import nn
 
+from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.layer_boundary import (
     BatchVariant,
     ExitRows,
@@ -580,7 +581,7 @@ def cut_batch():
             is_context_parallel_extend=lambda: False,
             is_decode_or_idle=lambda: False,
         ),
-        dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+        dp_padding_mode=DpPaddingMode.SUM_LEN,
         global_dp_buffer_len=CUT_ROWS,
         input_ids=torch.zeros(CUT_ROWS),
         residual_stream=None,

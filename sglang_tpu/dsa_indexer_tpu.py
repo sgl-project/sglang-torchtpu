@@ -24,6 +24,7 @@ from sglang_tpu.pallas_export import (
     argnums,
     tpu_info_for_cpu_export,
 )
+from sglang_tpu.rope import tpu_rope_tables
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
@@ -549,7 +550,7 @@ def indexer_forward(
     if _fused_query_prep(
         indexer, backend=backend, forward_batch=forward_batch, query=query
     ):
-        cos_sin, rot = indexer.rotary_emb.tpu_rope_tables(positions)
+        cos_sin, rot = tpu_rope_tables(indexer.rotary_emb, positions)
         query, q_scale, key = build_dsa_index_query_prep_op()(
             query.reshape(query.shape[0], -1).contiguous(),
             key.contiguous(),

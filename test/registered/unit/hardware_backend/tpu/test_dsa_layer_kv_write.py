@@ -8,18 +8,19 @@ key. Rope runs through the TPU rope tables (built on CPU tensors).
 """
 
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+import sglang.kernels.fused_op as fused_op
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import IndexerKPool
 from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.rotary_embedding import base as rope_base
-from sglang.srt.layers.rotary_embedding import rope_variant
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
@@ -42,18 +43,38 @@ from sglang_tpu.dsa_layer_kv_write import (
     mla_cache_latents,
     write_dsa_layer_kv,
 )
+from sglang_tpu.rope import ensure_tpu_rope_tables, register_deepseek_rope_oot
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 _T, _HIDDEN, _HEADS = 6, 48, 2
 
 
+@contextmanager
+def _tpu_rope_dispatch():
+    """Enable TPU OOT dispatch for DeepseekScalingRotaryEmbedding on CPU tests."""
+    saved_oot = {k: dict(v) for k, v in BaseFusedOp._oot_forward_registry.items()}
+    saved_compile = {
+        k: dict(v) for k, v in BaseFusedOp._oot_compile_forward_registry.items()
+    }
+    register_deepseek_rope_oot()
+    try:
+        with (
+            patch.object(rope_base, "_is_tpu", True),
+            patch.object(fused_op, "_oot_dispatch_key", return_value="tpu"),
+        ):
+            yield
+    finally:
+        BaseFusedOp._oot_forward_registry.clear()
+        BaseFusedOp._oot_forward_registry.update(saved_oot)
+        BaseFusedOp._oot_compile_forward_registry.clear()
+        BaseFusedOp._oot_compile_forward_registry.update(saved_compile)
+
+
 def _tpu_rope(rotary_dim: int, *, neox: bool) -> DeepseekScalingRotaryEmbedding:
     """DeepSeek YaRN rope, run through its TPU tables."""
-    with ExitStack() as stack:
-        for module in (rope_base, rope_variant):
-            stack.enter_context(patch.object(module, "_is_tpu", True))
-        return DeepseekScalingRotaryEmbedding(
+    with patch.object(rope_base, "_is_tpu", True):
+        rope = DeepseekScalingRotaryEmbedding(
             head_size=rotary_dim,
             rotary_dim=rotary_dim,
             max_position_embeddings=256,
@@ -63,13 +84,13 @@ def _tpu_rope(rotary_dim: int, *, neox: bool) -> DeepseekScalingRotaryEmbedding:
             dtype=torch.bfloat16,
             device="cpu",
         )
+    ensure_tpu_rope_tables(rope)
+    return rope
 
 
 def _plain_rope(rotary_dim: int, *, neox: bool) -> RotaryEmbedding:
     """Unscaled rope, as GLM-5.x builds it for MLA and the indexer (gptj)."""
-    with ExitStack() as stack:
-        for module in (rope_base, rope_variant):
-            stack.enter_context(patch.object(module, "_is_tpu", True))
+    with patch.object(rope_base, "_is_tpu", True):
         return RotaryEmbedding(
             head_size=rotary_dim,
             rotary_dim=rotary_dim,
@@ -132,8 +153,7 @@ class TestMlaCacheLatents(CustomTestCase):
         }
         for name, (rope_dim, make_rope) in cases.items():
             with self.subTest(name), ExitStack() as stack:
-                for module in (rope_base, rope_variant):
-                    stack.enter_context(patch.object(module, "_is_tpu", True))
+                stack.enter_context(_tpu_rope_dispatch())
                 torch.manual_seed(0)
                 attn = _mla_attention(rope_dim=rope_dim, rope=make_rope())
                 width = attn.q_lora_rank + attn.kv_lora_rank + rope_dim
@@ -191,8 +211,7 @@ class TestIndexKey(CustomTestCase):
         for bit, with rope on the leading columns and for a NoPE indexer."""
         for rope_dim, neox in ((16, True), (16, False), (0, True)):
             with self.subTest(rope_dim=rope_dim, neox=neox), ExitStack() as stack:
-                for module in (rope_base, rope_variant):
-                    stack.enter_context(patch.object(module, "_is_tpu", True))
+                stack.enter_context(_tpu_rope_dispatch())
                 torch.manual_seed(0)
                 indexer = _indexer(rope_dim=rope_dim, neox=neox)
                 x = torch.randn(_T, _HIDDEN, dtype=torch.bfloat16)
@@ -349,8 +368,7 @@ class TestWriteDsaLayerKv(CustomTestCase):
         pooled indexer gets its key, gate and ape; both get the attention's
         RadixAttention and the indexer's layer id."""
         with ExitStack() as stack:
-            for module in (rope_base, rope_variant):
-                stack.enter_context(patch.object(module, "_is_tpu", True))
+            stack.enter_context(_tpu_rope_dispatch())
             torch.manual_seed(0)
             positions = torch.arange(_T)
             hidden = torch.randn(_T, _HIDDEN, dtype=torch.bfloat16)

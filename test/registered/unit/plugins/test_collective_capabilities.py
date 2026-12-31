@@ -444,5 +444,122 @@ class TestCollectiveCapabilities(CustomTestCase):
         self.assertEqual(result.item(), int(dp_attention.DpPaddingMode.MAX_LEN))
 
 
+class TestLayerBoundaryAndQuantCapabilities(CustomTestCase):
+    def test_dp_gather_sum_read_uses_rank_uniform_scale(self):
+        from sglang.srt.layers.layer_boundary import prepare as boundary_prepare
+
+        hidden = torch.ones(2, 4)
+        residual = torch.full((2, 4), 10.0)
+        captured = {}
+
+        def fake_gather_sum(h, _fb, _cp):
+            captured["hidden"] = h.clone()
+            return h
+
+        read = SimpleNamespace(read=lambda h, _norm: (h, None))
+        parallel = SimpleNamespace(attn_tp_rank=1)
+        scale = torch.tensor(0.0)
+        with (
+            patch.object(platforms, "_current_platform", _rank_uniform_platform()),
+            patch.object(boundary_prepare, "get_parallel", return_value=parallel),
+            patch.object(
+                boundary_prepare, "attn_rank0_scale", return_value=scale
+            ) as scale_fn,
+            patch.object(
+                boundary_prepare, "dp_gather_sum", side_effect=fake_gather_sum
+            ),
+            patch.object(boundary_prepare, "dp_scatter"),
+        ):
+            boundary_prepare._dp_gather_sum_read(
+                hidden,
+                residual,
+                SimpleNamespace(),
+                None,
+                gathers_residual=False,
+                read=read,
+            )
+        scale_fn.assert_called_once()
+        torch.testing.assert_close(captured["hidden"], torch.ones(2, 4))
+
+    def test_select_dp_reduce_scatter_blocks_hybrid_on_rank_uniform(self):
+        from sglang.srt.layers.layer_boundary import exit as boundary_exit
+
+        batch = SimpleNamespace(dp_padding_mode=dp_attention.DpPaddingMode.MAX_LEN)
+        parallel = SimpleNamespace(attn_tp_size=2)
+        with (
+            patch.object(boundary_exit, "is_dp_attention_enabled", return_value=True),
+            patch.object(boundary_exit, "can_use_dp_reduce_scatter", return_value=True),
+            patch.object(boundary_exit, "get_parallel", return_value=parallel),
+        ):
+            with patch.object(platforms, "_current_platform", _rank_uniform_platform()):
+                self.assertIsNone(
+                    boundary_exit._select_dp_reduce_scatter(
+                        batch, may_reduce_scatter=True, reduce_scatterv=False
+                    )
+                )
+            with patch.object(platforms, "_current_platform", _platform()):
+                self.assertIs(
+                    boundary_exit._select_dp_reduce_scatter(
+                        batch, may_reduce_scatter=True, reduce_scatterv=False
+                    ),
+                    boundary_exit.dp_reduce_scatter,
+                )
+
+    def test_should_use_dp_reduce_scatterv_follows_uniform_dp_padding(self):
+        from sglang.srt.layers.moe import utils as moe_utils
+
+        parallel = SimpleNamespace(attn_dp_size=2, tp_size=2, moe_ep_size=2)
+        with (
+            patch.object(
+                moe_utils,
+                "should_use_flashinfer_cutlass_moe_fp4_allgather",
+                return_value=False,
+            ),
+            patch.object(
+                moe_utils,
+                "get_moe_a2a_backend",
+                return_value=moe_utils.MoeA2ABackend.NONE,
+            ),
+            patch.object(moe_utils, "is_dp_attention_enabled", return_value=True),
+            patch.object(moe_utils, "get_parallel", return_value=parallel),
+        ):
+            with patch.object(
+                platforms, "_current_platform", _platform(uniform_dp_padding=True)
+            ):
+                self.assertFalse(moe_utils.should_use_dp_reduce_scatterv())
+            with patch.object(platforms, "_current_platform", _platform()):
+                self.assertTrue(moe_utils.should_use_dp_reduce_scatterv())
+
+    def test_post_experts_output_complete_for_pallas_tpu_fused_rs(self):
+        from sglang.srt.layers.moe import utils as moe_utils
+
+        parallel = SimpleNamespace(dwdp_size=1, tp_size=2, moe_dp_size=1)
+        with (
+            patch.object(moe_utils, "get_parallel", return_value=parallel),
+            patch.object(
+                moe_utils,
+                "get_moe_runner_backend",
+                return_value=moe_utils.MoeRunnerBackend.PALLAS_TPU_FUSED_RS,
+            ),
+        ):
+            self.assertTrue(moe_utils.post_experts_output_is_complete(is_tp_path=False))
+
+    def test_platform_quantization_methods_register_mxfp4_on_tpu(self):
+        from sglang.srt.layers.quantization import (
+            _register_platform_quantization_methods,
+        )
+        from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform in (TpuOOTPlatform(), TpuSRTPlatform()):
+            methods = {}
+            _register_platform_quantization_methods(methods, platform)
+            self.assertIs(methods.get("mxfp4"), Mxfp4Config)
+        empty = {}
+        _register_platform_quantization_methods(empty, _platform())
+        self.assertEqual(empty, {})
+
+
 if __name__ == "__main__":
     unittest.main()

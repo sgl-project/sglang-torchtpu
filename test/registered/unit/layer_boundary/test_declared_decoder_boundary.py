@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.layers import layer_boundary as comm
+from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
     TokenAxis,
@@ -271,7 +272,7 @@ class TestMhcOnTheDeclarations(CustomTestCase):
             )
         )
         max_len = SimpleNamespace(
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: True),
+            dp_padding_mode=DpPaddingMode.MAX_LEN,
             forward_mode=ForwardMode.DECODE,
         )
         with (
@@ -321,7 +322,9 @@ class TestMhcOnTheDeclarations(CustomTestCase):
                     )
                 communicator.mhc.h_res = communicator.mhc.h_post = torch.zeros(2)
                 forward_batch = SimpleNamespace(
-                    dp_padding_mode=SimpleNamespace(is_max_len=lambda: is_max_len),
+                    dp_padding_mode=(
+                        DpPaddingMode.MAX_LEN if is_max_len else DpPaddingMode.SUM_LEN
+                    ),
                     forward_mode=ForwardMode.DECODE,
                 )
                 choose = MagicMock(wraps=comm_exit._select_dp_reduce_scatter)
@@ -1715,7 +1718,9 @@ class TestTwoLayers(CustomTestCase):
                 is_context_parallel_extend=lambda: False,
                 is_decode_or_idle=lambda: True,
             ),
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: max_len),
+            dp_padding_mode=(
+                DpPaddingMode.MAX_LEN if max_len else DpPaddingMode.SUM_LEN
+            ),
             global_dp_buffer_len=global_rows,
             # Without attention DP the FFN exit counts this rank's tokens.
             input_ids=torch.zeros(rows[0]),
@@ -1927,7 +1932,7 @@ class TestCompleteOutputsOnInputScatteredBatches(CustomTestCase):
                 is_decode_or_idle=lambda: False,
                 is_extend=lambda: True,
             ),
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+            dp_padding_mode=DpPaddingMode.SUM_LEN,
             global_dp_buffer_len=self.ROWS,
             input_ids=torch.zeros(self.ROWS),
         )

@@ -1561,7 +1561,8 @@ class TpuSRTPlatform(SRTPlatform):
     device_name: str = "tpu"
     device_type: str = "tpu"
 
-    supported_quantization: list[str] = []
+    # Registered into QUANTIZATION_METHODS at import time via supported_quantization.
+    supported_quantization: list[str] = ["mxfp4"]
     # The upstream fields (Triton, graph capture, HiCache kernels, PyNccl) stay False.
     capabilities = PlatformCapabilities(
         uniform_dp_padding=True,
@@ -1981,6 +1982,10 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
 
             return TpuInkling2QuantConfig
+        if quantization == "mxfp4":
+            from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+
+            return Mxfp4Config
         return None
 
     def get_mha_kv_pool_cls(self) -> type:
@@ -2437,6 +2442,12 @@ class TpuSRTPlatform(SRTPlatform):
         bind_logits_oneshot_gather(model)
         store_decode_params(model)
 
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        # Pre-build TPU RoPE lookup tables before torch.compile traces the model.
+        from sglang_tpu.rope import prepare_tpu_rope_tables
+
+        prepare_tpu_rope_tables(model)
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------
@@ -2598,6 +2609,9 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.quantization.dense_fp8 import register_dense_fp8_methods
 
             register_dense_fp8_methods()
+            from sglang_tpu.rope import register_deepseek_rope_oot
+
+            register_deepseek_rope_oot()
             from sglang_tpu.envs import envs as tpu_envs
 
             if tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get():

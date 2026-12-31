@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.layers.moe.utils import (
     post_experts_output_is_complete,
@@ -213,9 +214,7 @@ class TestModelsWithExplicitDpCompletion(CustomTestCase):
                         config=types.SimpleNamespace(model_type="deepseek_v4"),
                         mlp=compute,
                     )
-                    batch = types.SimpleNamespace(
-                        dp_padding_mode=types.SimpleNamespace(is_max_len=lambda: True)
-                    )
+                    batch = types.SimpleNamespace(dp_padding_mode=DpPaddingMode.MAX_LEN)
                     rows = TransportRows(
                         Layout(frozenset({TokenAxis.ATTN_DP})),
                         Layout(frozenset()),

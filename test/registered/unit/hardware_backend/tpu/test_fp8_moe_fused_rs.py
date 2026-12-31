@@ -267,7 +267,6 @@ class TestFp8MoeFusedRs(CustomTestCase):
             is_flashinfer_megamoe=lambda: False,
         )
         with (
-            patch.object(moe_utils, "_is_tpu", True),
             patch.object(moe_utils, "get_parallel", return_value=parallel),
             patch.object(moe_utils, "get_moe_a2a_backend", return_value=a2a),
             patch.object(

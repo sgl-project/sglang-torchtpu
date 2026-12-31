@@ -20,6 +20,7 @@ from typing import Callable, NamedTuple, Optional, Tuple
 
 import torch
 
+from sglang.srt import platforms
 from sglang.srt.distributed import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -71,9 +72,6 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
 )
-from sglang.srt.utils import is_tpu
-
-_is_tpu = is_tpu()
 
 
 def _select_dp_reduce_scatter(
@@ -91,30 +89,31 @@ def _select_dp_reduce_scatter(
         return dp_reduce_scatterv
     if (
         may_reduce_scatter
-        # TODO: drop the TPU branch once the torch pin is >= 2.14; the pinned
-        # dynamo cannot trace enum methods computed inside the graph.
-        and (
-            forward_batch.dp_padding_mode == DpPaddingMode.MAX_LEN
-            if _is_tpu
-            else forward_batch.dp_padding_mode.is_max_len()
-        )
+        # Compare against the enum directly rather than calling .is_max_len():
+        # this runs inside a compiled forward where older Dynamo cannot trace
+        # enum methods computed in-graph (matches dp_attention.py).
+        and forward_batch.dp_padding_mode == DpPaddingMode.MAX_LEN
         and can_use_dp_reduce_scatter()
-        and not _tpu_hybrid_reduce_scatter_unsupported()
+        and not _hybrid_dp_reduce_scatter_unsupported()
     ):
         return dp_reduce_scatter
     return None
 
 
-def _tpu_hybrid_reduce_scatter_unsupported() -> bool:
-    """True on hybrid DP attention on TPU (attention-TP group > 1 rank, i.e.
-    tp_size > dp_size); plain TP never reaches the gated path.
+def _hybrid_dp_reduce_scatter_unsupported() -> bool:
+    """True on hybrid DP attention on rank-uniform platforms (attention-TP
+    group > 1 rank, i.e. tp_size > dp_size); plain TP never reaches this path.
 
     dp_reduce_scatter_tensor scatters over the full TP group with output
     sized input_rows // tp_size, so it needs input_rows divisible by tp_size.
     Small/idle decode buckets (e.g. 2 rows over 8 ranks) aren't, so route
     through all-reduce + dp_scatter instead.
     """
-    return _is_tpu and is_dp_attention_enabled() and get_parallel().attn_tp_size > 1
+    return (
+        platforms.current_platform.capabilities.rank_uniform_graphs
+        and is_dp_attention_enabled()
+        and get_parallel().attn_tp_size > 1
+    )
 
 
 def exit_facts(kind, plan, variant, path) -> ExitFacts:

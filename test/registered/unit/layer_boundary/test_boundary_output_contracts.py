@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import test_declared_decoder_boundary as fixture
 import torch
 
+from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.layer_boundary import (
     PLAIN_ADD,
     declare_attn,
@@ -127,7 +128,7 @@ class TestBoundaryIntegrations(unittest.TestCase):
         fb = SimpleNamespace(
             input_ids=torch.zeros(2),
             forward_mode=ForwardMode.DECODE,
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: False),
+            dp_padding_mode=DpPaddingMode.SUM_LEN,
         )
         for accepted in (False, True):
             fusion = CuteDSLFusion()
