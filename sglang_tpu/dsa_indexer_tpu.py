@@ -614,28 +614,30 @@ def _fused_query_prep(
     forward_batch: "ForwardBatch",
     query: torch.Tensor,
 ) -> bool:
-    """SGLANG_TPU_DSA_INDEX_QUERY_PREP for this layer and batch: a roped indexer with
-    the TPU rope tables, a token count the kernel blocks, and the unsplit top-k op."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if not tpu_envs.SGLANG_TPU_DSA_INDEX_QUERY_PREP.get():
+    """Whether fused query prep applies for this layer and batch: a roped indexer
+    with TPU rope tables, a token count the kernel blocks, and the unsplit top-k op."""
+    index_takes_quantized_query = getattr(backend, "index_takes_quantized_query", None)
+    if index_takes_quantized_query is None:
         return False
 
     from sglang.srt.layers.rotary_embedding.rope_variant import (
         DeepseekScalingRotaryEmbedding,
     )
-    from sglang_tpu.attention.pallas.dsa_index_query import query_prep_block
 
     rotary_emb = indexer.rotary_emb
     num_tokens, heads, dim = query.shape
-    return (
+    if not (
         isinstance(rotary_emb, DeepseekScalingRotaryEmbedding)
         and rotary_emb.rotary_dim == rotary_emb.head_size == indexer.rope_head_dim
         and query.dtype == torch.bfloat16
         and heads <= dim
-        and query_prep_block(num_tokens) > 0
-        and backend.index_takes_quantized_query(forward_batch, num_tokens)
-    )
+        and index_takes_quantized_query(forward_batch, num_tokens)
+    ):
+        return False
+
+    from sglang_tpu.attention.pallas.dsa_index_query import query_prep_block
+
+    return query_prep_block(num_tokens) > 0
 
 
 def _shard_key_and_head_weights(

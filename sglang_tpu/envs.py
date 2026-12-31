@@ -412,28 +412,10 @@ class TpuEnvs:
     # fp8_linear's Pallas q_b) run inside the top-k op, under its last top-k's
     # SparseCore wait (hooks/dsa_tail_query.py). Same kernels. Off by default.
     SGLANG_TPU_DSA_INDEX_TAIL_QUERY = EnvBool(False)
-    # DSA indexer: rope the query and key and FP8-quantize the query in one Pallas
-    # kernel (attention/pallas/dsa_index_query.py) instead of the torch rope and the
-    # top-k op's XLA quantize. Same bits.
-    SGLANG_TPU_DSA_INDEX_QUERY_PREP = EnvBool(False)
     # DSA indexer, prefill: store the index keys as 4-token word rows on the
     # SparseCore (XLA only for a request's partial first/last row), not the XLA
     # gather / merge / whole-row scatter. Same bits.
     SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE = EnvBool(False)
-    # DSA indexer: KV pages per block of the StreamIndex mixed (extend) pass. The
-    # kernel's per-block cost (page DMAs, strided score-row writes) dominates at the
-    # default 2; 16 measured 4.20 -> 2.11 ms per layer at 2,048 tokens on 90K. Same
-    # scores. 0 = default.
-    SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES = EnvInt(0)
-    # DSA indexer: queries per block of the StreamIndex mixed (extend) pass; each
-    # (query block, KV block) step pays its page DMAs and matmul fill and drain
-    # once, so 256 halves those for 256-token chunks. Same scores. 0 = default (128).
-    SGLANG_TPU_DSA_INDEX_MIXED_QUERIES = EnvInt(0)
-    # DSA indexer, EXTEND batches with rows past one SparseCore slice (32K keys),
-    # with SGLANG_TPU_SCTOPK_FLAT_SCORES: score the rows in chunks of this many
-    # tokens and run each chunk's SparseCore top-k under the next chunk's scoring.
-    # Same rows in the same order. 0 = off.
-    SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS = EnvInt(0)
     # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
     # LSE all-gather and weighting always stay in fp32.
     SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
@@ -561,10 +543,6 @@ class TpuEnvs:
     # one Pallas kernel (attention/pallas/dsa_key_store.py, same bytes as the
     # XLA path); False keeps the XLA whole-row scatter for every batch.
     SGLANG_TPU_DSA_PALLAS_KEY_STORE = EnvBool(True)
-    # Sparse MLA per-query kernel: native FP8 QK and PV (Q quantized per query row in
-    # VMEM, P scaled to the FP8 range; softmax and accumulation stay FP32). Calls with
-    # fewer than 32 heads keep the BF16 path. Not bit-exact with it.
-    SGLANG_TPU_DSA_FP8_QK_PV = EnvBool(False)
     # Sparse MLA per-query kernel: chunk i + 1's SparseCore gather must finish before
     # chunk i's attention starts, so the gather overlaps chunk i - 1's attention.
     SGLANG_TPU_DSA_GATHER_AHEAD = EnvBool(False)
@@ -572,14 +550,6 @@ class TpuEnvs:
     # SparseCore writer, only a request's partial head/tail groups by XLA scatter.
     # Same bits. Off by default.
     SGLANG_TPU_DSA_ROPE_GROUP_STORE = EnvBool(False)
-    # TC-tiled sparse-MLA cache stores (nope tokens, ROPE_GROUP_STORE's rope groups)
-    # hand the SparseCore i32 word rows packed in XLA, not u8 rows that need a
-    # relayout copy. Same bits.
-    SGLANG_TPU_DSA_STORE_WORD_ROWS = EnvBool(False)
-    # Experimental: shard the sparse-MLA latent cache by page across groups of this
-    # many attention-TP ranks (page g on rank g % shards, at page g // shards); each
-    # rank attends its own pages and the group merges partials. 1 = replicated.
-    SGLANG_TPU_DSA_MLA_KV_SHARDS = EnvInt(1)
     # SparseCore top-k (dsv4/sparsecore_topk.py): when every row's valid prefix fits
     # one slice, run a single pass over the narrowest 4096-wide bucket instead of the
     # partitioned top-k; long-context pools pad rows to the max context. Selects the
@@ -1000,31 +970,6 @@ class TpuEnvs:
             name for name, field in vars(cls).items() if isinstance(field, EnvField)
         )
 
-    # SparseCore top-k: bound the k-th largest from below by the k-th largest of
-    # the 16-key block maxima, copy each slice's keys above it (and their columns)
-    # aside, and run the radix select and the emit on those. Same indices in the
-    # same order. Partitioned rows only. Off by default.
-    SGLANG_TPU_SCTOPK_COMPACT = EnvBool(False)
-    # DSA indexer: hand the score table to the partitioned SparseCore top-k as the
-    # flat words the scoring kernel wrote ([T, lanes / 128, 128] i32), not as a 2-D
-    # [T, lanes] view that costs three layout conversions of the table. Same kernel,
-    # same rows in the same order. Off by default.
-    SGLANG_TPU_SCTOPK_FLAT_SCORES = EnvBool(False)
-    # DSA indexer: the StreamIndex mixed pass reads the keys' scale bytes into
-    # lanes with a one-row FP8 matmul, not a transpose; the transpose's result pops
-    # share the MXU's pop slots, so it and every scale multiply and score store
-    # behind it ran after the block's last matmul. Same scores.
-    SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES = EnvBool(False)
-    # DSA indexer, long-row chunks on the compact SparseCore top-k: the scoring
-    # kernel also writes lane-wise maxima of every 16 score rows, so the top-k's
-    # candidate bound skips its own max pass over the scores. Same rows.
-    SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA = EnvBool(False)
-    # Largest token count for the streaming MoE kernel; 8 is the verify-window bound.
-    # Measured 1.8x over gmm_v2 at 16 tokens (256 experts x 6144 x 256/rank, top-8).
-    SGLANG_TPU_STREAMING_MOE_MAX_TOKENS = EnvInt(8)
-    # Load-time block -> channelwise FP8 MoE requant: per-chunk scratch is free HBM
-    # divided by this, within [256 MiB, 2 GiB]; larger = smaller chunks, slower load.
-    SGLANG_TPU_FP8_MOE_REQUANT_FREE_DIVISOR = EnvInt(4)
     # GLM LoopLM, token split on page-sharded latent caches: per-rank cap (MiB) on the
     # cycle-0 gathered Top-K rows later loop cycles reuse, which stay alive in the
     # extend program's HBM temp (rows / rank x Top-K x 640 B per slot: 640 MiB per

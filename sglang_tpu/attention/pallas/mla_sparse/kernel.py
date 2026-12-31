@@ -44,11 +44,7 @@ FP8_QKPV_MIN_HEADS = 32
 
 
 def fp8_qkpv_enabled(num_q_heads: int, fp8_qkpv: bool | None) -> bool:
-    """FP8 QK/PV for a call with ``num_q_heads`` heads; None reads SGLANG_TPU_DSA_FP8_QK_PV."""
-    if fp8_qkpv is None:
-        from sglang_tpu.envs import envs
-
-        fp8_qkpv = envs.SGLANG_TPU_DSA_FP8_QK_PV.get()
+    """FP8 QK/PV for a call with ``num_q_heads`` heads."""
     return bool(fp8_qkpv) and num_q_heads % FP8_QKPV_MIN_HEADS == 0
 
 
