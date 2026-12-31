@@ -303,6 +303,106 @@ class TestKpoolIndexerStep(CustomTestCase):
                 self.assertTrue((full[sum(new) :] == -1).all())
                 raw, pooled = raw_next, pooled_next
 
+    def test_verify_token_split_matches_unsplit(self):
+        # The token split of a speculative-verify batch (4 rows per request) on
+        # one device: every rank's window of whole 4-request blocks, at least
+        # 16 rows, put together in rank order and expanded, must be the unsplit
+        # rows bit for bit. Eight requests prefill to different lengths, then
+        # each verifies 4 tokens.
+        dqs, topk, width = 4, 256, 256 + KPOOL - 1
+        lens = np.asarray([300, 2000, 77, 1500, 900, 1024, 640, 1800])
+        num_seqs, pages_per_seq = len(lens), 16
+        rng = np.random.default_rng(3)
+
+        def f(*shape, dtype=jnp.bfloat16):
+            return jnp.asarray(rng.standard_normal(shape), jnp.float32).astype(dtype)
+
+        def run(args, **kw):
+            return jax.jit(
+                lambda *a: kp.kpool_indexer_step(
+                    *a, weight_scale=1.0, topk=topk, kpool=KPOOL, out_width=width, **kw
+                )
+            )(*args)
+
+        pages = jnp.asarray(1 + np.arange(num_seqs * pages_per_seq), jnp.int32)
+        raw = jnp.zeros((num_seqs * pages_per_seq + 1, PAGE, 2 * D), jnp.bfloat16)
+        pooled = jnp.zeros(
+            (num_seqs * pages_per_seq + 1, PAGE // 16, 4, kp.pooled_record_bytes(D)),
+            jnp.uint8,
+        )
+        # Prefill every request's prompt in one 16384-token bucket.
+        tokens = 16384
+        cu = jnp.asarray(np.concatenate([[0], np.cumsum(lens)]), jnp.int32)
+        prefill = [
+            f(tokens, HEADS, D),
+            f(tokens, D),
+            f(tokens, D),
+            f(tokens, HEADS, dtype=jnp.float32),
+            f(KPOOL, D, dtype=jnp.float32),
+            raw,
+            pooled,
+            jnp.asarray(lens, jnp.int32),
+            pages,
+            cu,
+            jnp.asarray([0, 0, num_seqs], jnp.int32),
+        ]
+        _, raw, pooled = run(prefill)
+        # Verify: 4 rows per request, every request in the decode range.
+        tokens = dqs * num_seqs
+        kv_lens = jnp.asarray(lens + dqs, jnp.int32)
+        cu = jnp.asarray(dqs * np.arange(num_seqs + 1), jnp.int32)
+        dist = jnp.asarray([num_seqs] * 3, jnp.int32)
+        args = [
+            f(tokens, HEADS, D),
+            f(tokens, D),
+            f(tokens, D),
+            f(tokens, HEADS, dtype=jnp.float32),
+            prefill[4],
+            raw,
+            pooled,
+            kv_lens,
+            pages,
+            cu,
+            dist,
+        ]
+        full, _, pooled_next = run(args, decode_query_size=dqs)
+        full = np.asarray(full)
+        rows = 16  # _verify_split_rows: 32 verify rows at TP8 and TP4
+        for tp in (8, 4):
+            with self.subTest(tp=tp):
+                slices = []
+                for rank in range(tp):
+                    picked, _, pooled_r = run(
+                        args,
+                        decode_query_size=dqs,
+                        row_start=jnp.asarray([rank * rows], jnp.int32),
+                        row_count=rows,
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(pooled_r), np.asarray(pooled_next)
+                    )
+                    slices.append(np.asarray(picked))
+                picked = np.concatenate(slices)
+                np.testing.assert_array_equal(picked[tokens:], -1)
+                split = kp.kpool_expand_rows(
+                    jnp.asarray(picked[:tokens]),
+                    kv_lens,
+                    cu,
+                    dist,
+                    topk=topk,
+                    kpool=KPOOL,
+                    out_width=width,
+                )
+                np.testing.assert_array_equal(np.asarray(split), full)
+                # Without the verify layout the split scores other rows.
+                if tp == 8:
+                    wrong, _, _ = run(
+                        args,
+                        row_start=jnp.asarray([0], jnp.int32),
+                        row_count=rows,
+                    )
+                    self.assertFalse(np.array_equal(np.asarray(wrong), slices[0]))
+
     def test_prefill_raw_cache_matches_the_row_scatter(self):
         # Three requests (mid-page, whole-page, and empty prefix) plus bucket
         # padding on a large cache so the page-wise write runs.
