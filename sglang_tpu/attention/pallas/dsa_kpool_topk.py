@@ -459,6 +459,21 @@ def store_pooled_keys(
     return raw_cache, pooled_cache
 
 
+def _window_kwargs(row_start, row_count: int, decode_query_size: int) -> dict:
+    """streamindex_topk's token-split window arguments, or none unsplit.
+
+    A window of verify or draft-extend rows (decode_query_size > 1) holds whole
+    requests, not whole 4-request blocks, so its decode pass takes one request
+    per block (attention_pallas_mla_sparse._verify_split_rows).
+    """
+    if not row_count:
+        return {}
+    window = dict(row_start=row_start.reshape(()), row_count=row_count)
+    if decode_query_size > 1:
+        window["decode_req_batch_size"] = 1
+    return window
+
+
 def kpool_score_step(
     query: jax.Array,  # bf16[num_tokens, n_heads, d]; wq_b(q_lora), not rotated
     head_weights: jax.Array,  # f32[num_tokens, n_heads]; weights_proj(x)
@@ -538,11 +553,7 @@ def kpool_score_step(
         page_table_in_hbm=page_table_in_hbm,
         chunk_tokens=_CHUNK_TOKENS if chunked else None,
         overlap_chunks=False,
-        **(
-            dict(row_start=row_start.reshape(()), row_count=row_count)
-            if row_count
-            else {}
-        ),
+        **_window_kwargs(row_start, row_count, decode_query_size),
     )  # i32[T or row_count, n_pick], chosen pools first, then -1
     if row_count:
         return picked

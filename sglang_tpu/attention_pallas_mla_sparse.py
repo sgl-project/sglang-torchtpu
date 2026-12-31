@@ -351,13 +351,10 @@ def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
 # on the row count below 32), so rows could be ordered or tie-broken
 # differently. The split is skipped there.
 _TOKEN_SPLIT_MIN_ROWS_PER_RANK = 32
-# Requests per block of the indexer's batched decode pass (streamindex_topk's
-# decode_req_batch_size, which raises on a window that cuts a block).
-_INDEXER_DECODE_REQUESTS = 4
-# Fewest rows per rank of a verify token split: _pick_partition widens the
-# SparseCore top-k's partition below 16 rows (max_p = 32 // rows > 2), so the
-# split keeps windows at 16 rows or more, like the unsplit call's partition.
-_VERIFY_SPLIT_MIN_ROWS = 16
+# Fewest rows per rank of a verify token split: below 9 rows _pick_partition can
+# widen the SparseCore top-k's partition (max_p = 32 // rows >= 4); from 9 rows
+# up it picks the unsplit call's.
+_VERIFY_SPLIT_MIN_ROWS = 9
 
 
 def _assemble_split_rows(
@@ -692,19 +689,18 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         rows per request) for the pooled indexer's token split, or 0.
 
         Unsplit, every rank scores and selects every row, and at long contexts
-        that is most of the indexer's time. A window holds whole blocks of the
-        scoring kernel's batched decode pass and at least
-        _VERIFY_SPLIT_MIN_ROWS rows: the SparseCore top-k then picks the same
-        partition as for the unsplit batch (as for 32 or more rows).
+        that is most of the indexer's time. A window holds whole requests (the
+        scoring kernel then batches one request per decode block) and at least
+        _VERIFY_SPLIT_MIN_ROWS rows.
         """
         if getattr(self, "_kpool", 1) <= 1:
             return 0
-        block = _INDEXER_DECODE_REQUESTS * decode_query_size
-        step = -(-_VERIFY_SPLIT_MIN_ROWS // block) * block
         rows = -(-num_tokens // self._idx_split_size)  # ceil
-        rows = -(-rows // step) * step
-        # One rank holding every row splits nothing and adds the all-reduce.
-        return rows if rows < num_tokens else 0
+        rows = max(rows, _VERIFY_SPLIT_MIN_ROWS)
+        rows = -(-rows // decode_query_size) * decode_query_size
+        # Fewer than two full windows would save less scoring than the
+        # all-reduce the split adds.
+        return rows if 2 * rows <= num_tokens else 0
 
     def _attention_split_rows(
         self, forward_batch: ForwardBatch, num_tokens: int

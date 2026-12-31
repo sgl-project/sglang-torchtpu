@@ -305,10 +305,10 @@ class TestKpoolIndexerStep(CustomTestCase):
 
     def test_verify_token_split_matches_unsplit(self):
         # The token split of a speculative-verify batch (4 rows per request) on
-        # one device: every rank's window of whole 4-request blocks, at least
-        # 16 rows, put together in rank order and expanded, must be the unsplit
-        # rows bit for bit. Eight requests prefill to different lengths, then
-        # each verifies 4 tokens.
+        # one device: every rank's window of whole requests, at least 9 rows,
+        # put together in rank order and expanded, must be the unsplit rows bit
+        # for bit. Eight requests prefill to different lengths, then each
+        # verifies 4 tokens.
         dqs, topk, width = 4, 256, 256 + KPOOL - 1
         lens = np.asarray([300, 2000, 77, 1500, 900, 1024, 640, 1800])
         num_seqs, pages_per_seq = len(lens), 16
@@ -367,7 +367,7 @@ class TestKpoolIndexerStep(CustomTestCase):
         ]
         full, _, pooled_next = run(args, decode_query_size=dqs)
         full = np.asarray(full)
-        rows = 16  # _verify_split_rows: 32 verify rows at TP8 and TP4
+        rows = 12  # _verify_split_rows: 32 verify rows at TP8 and TP4
         for tp in (8, 4):
             with self.subTest(tp=tp):
                 slices = []

@@ -101,16 +101,18 @@ class TestSplitRows(CustomTestCase):
         verify = self._backend(32, decode_query_size=8)
         self.assertEqual(self._rows(verify, 4096), 0)
 
-    def test_pooled_verify_splits_by_request_blocks(self):
+    def test_pooled_verify_splits_by_whole_requests(self):
         # GLM-5.3-Flash verify at TP8: 4 rows per request, windows of whole
-        # 4-request blocks (16 rows); one window holding every row stays unsplit.
+        # requests and at least 9 rows; fewer than two full windows stay unsplit.
         backend = self._backend(8, decode_query_size=4)
         backend._kpool = 4
         for num_tokens, rows in (
             (128, 16),
-            (96, 16),
-            (64, 16),
-            (32, 16),
+            (112, 16),
+            (96, 12),
+            (64, 12),
+            (32, 12),
+            (24, 12),
             (16, 0),
             (4, 0),
         ):
@@ -118,11 +120,10 @@ class TestSplitRows(CustomTestCase):
                 self.assertEqual(self._rows(backend, num_tokens, extend=False), rows)
         backend.forward_metadata.decode_query_size = 8
         self.assertEqual(self._rows(backend, 256, extend=False), 32)
-        self.assertEqual(self._rows(backend, 32, extend=False), 0)
-        # 2 rows per request: 8-row blocks, but windows stay at 16 rows or more.
+        self.assertEqual(self._rows(backend, 32, extend=False), 16)
+        self.assertEqual(self._rows(backend, 24, extend=False), 0)
         backend.forward_metadata.decode_query_size = 2
-        self.assertEqual(self._rows(backend, 64, extend=False), 16)
-        self.assertEqual(self._rows(backend, 16, extend=False), 0)
+        self.assertEqual(self._rows(backend, 64, extend=False), 10)
 
     def test_unpooled_verify_stays_unsplit(self):
         backend = self._backend(8, decode_query_size=4)
@@ -142,7 +143,7 @@ class TestVerifySplitOp(CustomTestCase):
     """A pooled verify batch reaches the split op with its rows per request."""
 
     def test_verify_rows_go_to_the_split_op(self):
-        num_tokens, rows, n_pick = 96, 16, 512
+        num_tokens, rows, n_pick = 96, 12, 512
         split_op = MagicMock(return_value=torch.zeros(rows, n_pick, dtype=torch.int32))
         backend = SimpleNamespace(
             _idx_split_group=SimpleNamespace(world_size=8, all_reduce=lambda t: t),
