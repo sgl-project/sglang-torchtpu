@@ -38,6 +38,13 @@ class TestKimiK31Server(unittest.TestCase):
         self.assertTrue(args["skip_server_warmup"])
         self.assertNotIn("speculative_algorithm", args)
 
+    def test_serves_tool_calls_and_structured_output(self):
+        """The kimi_k3 tool parser attaches a structural tag to every request with
+        tools; base.py's grammar_backend none would answer each with a 400."""
+        args = CONFIG["server_args"]
+        self.assertEqual(args["tool_call_parser"], "kimi_k3")
+        self.assertEqual(args["grammar_backend"], "xgrammar")
+
     def test_runtime_env_extends_the_k3_recipe(self):
         env = CONFIG["runtime_env"]
         for name, value in K3_CONFIG["runtime_env"].items():

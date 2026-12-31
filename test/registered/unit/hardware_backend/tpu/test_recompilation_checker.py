@@ -778,6 +778,27 @@ class TestRecompilationGateHelpers(CustomTestCase):
                 any("tpu_serving_compiles=1" in f for f in res["_failures"])
             )
 
+    def test_snapshot_reads_server_info_internal_states(self):
+        """The server publishes each scheduler's counters as /server_info's
+        internal_states; it serves no /get_internal_state route."""
+        from sglang.test import recompilation_gate
+
+        state = {"tpu_serving_compiles": 2, "tpu_heavy_serving_compiles": 1}
+        payload = {"internal_states": [state], "version": "0"}
+        with patch.object(
+            recompilation_gate, "_get_json", return_value=payload
+        ) as get_json:
+            snapshot = recompilation_gate.fetch_recompilation_snapshot(
+                "http://127.0.0.1:30000/"
+            )
+        get_json.assert_called_once_with(
+            "http://127.0.0.1:30000/server_info", timeout=30.0
+        )
+        self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["tpu_serving_compiles"], 2)
+        self.assertEqual(snapshot[0]["tpu_heavy_serving_compiles"], 1)
+        self.assertEqual(snapshot[0]["tpu_eager_serving_compiles"], 1)
+
     def test_model_config_builds_fail_on_recompile_gate(self):
         from sglang_tpu.testing.evals.model_config import build_gates
 

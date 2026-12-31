@@ -378,10 +378,12 @@ class KimiK3VisionTpuCompilePolicy(VisionTpuCompilePolicy):
 
     def _runner_ready_for_compile(self, runner: Any) -> bool:
         # PD decode, language-only and LM-only servers never forward the tower,
-        # nor does one with multimodal input off; they skip the bucket ladder.
+        # nor does one with multimodal input off, nor a text-only server (its
+        # scheduler intake answers image input with a 400); they skip the ladder.
         return (
             self.model_runner.model_config.is_multimodal
             and multimodal_encoder_runs_here()
+            and not envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.get()
             and bool(getattr(runner, "ready", False))
         )
 

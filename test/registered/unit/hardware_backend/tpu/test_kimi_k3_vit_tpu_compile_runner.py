@@ -28,6 +28,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs
 from sglang_tpu.graph_runner.kimi_k3_vit_tpu_compile_runner import (
+    KimiK3VisionTpuCompilePolicy,
     KimiK3VitTpuCompileRunner,
     merge_window_order,
     patch_buckets,
@@ -215,6 +216,28 @@ class TestKimiK3VitRunner(CustomTestCase):
             vision.QKV_BACKEND_IMPL.pop("tpu", None)
             with self.assertRaisesRegex(RuntimeError, "not registered"):
                 KimiK3VitTpuCompileRunner(tower.encoder)
+
+    def test_text_only_server_compiles_no_tower_program(self):
+        """A text-only server (SGLANG_TPU_VL_TEXT_ONLY_EXTEND) answers image input
+        with a 400 at intake, so its tower never runs: startup compiles none of
+        the bucket ladder."""
+        _, _, runner = _model()
+        model_runner = SimpleNamespace(model_config=SimpleNamespace(is_multimodal=True))
+        policy = KimiK3VisionTpuCompilePolicy(
+            owner=SimpleNamespace(graph_runners=runner), model_runner=model_runner
+        )
+        text_only = envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND
+        with patch(
+            f"{KimiK3VisionTpuCompilePolicy.__module__}.multimodal_encoder_runs_here",
+            return_value=True,
+        ):
+            with text_only.override(False):
+                self.assertTrue(policy._runner_ready_for_compile(runner))
+            with text_only.override(True):
+                self.assertFalse(policy._runner_ready_for_compile(runner))
+                self.assertFalse(policy.install())
+                self.assertIsNone(policy.precompile())
+                self.assertIsNone(policy.compiled_fn)
 
     def test_buckets_align_to_the_merger(self):
         with envs.SGLANG_TPU_VIT_MAX_PRECOMPILE_PATCHES.override(1024):
