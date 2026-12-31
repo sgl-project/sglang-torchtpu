@@ -224,8 +224,21 @@ def prepare_tpu_online_fp8_linear_weights(
     Used for online fp8 (``--quantization fp8`` on a bf16 checkpoint). Uses
     per-row scales instead of one per-tensor scale over the rank's shard, so
     TP-replicated kv heads stay byte-identical across ranks (#1767).
+    Projections with ``K % 16 != 0`` or ``N % 16 != 0`` (e.g. a GDN ``in_proj_ba``
+    shard with 4 heads per rank) stay in the checkpoint dtype, as in
+    ``prepare_tpu_per_tensor_fp8_linear_weights``: torch_tpu ``_scaled_mm``
+    cannot run them.
     """
-    _set_channelwise_fp8_weight(layer, layer.weight.data, dtype)
+    weight = layer.weight.data
+    out_size, in_size = weight.shape
+    # The merged [N, K] is what _scaled_mm runs on, and the per-output-row scales do not care where a merged
+    # projection's sub-shards meet, so (unlike the block path) sub-shard widths need no check of their own.
+    if in_size % 16 != 0 or out_size % 16 != 0:
+        copy_or_rebind_param(layer, "weight", _as_base_contiguous(weight.t()))
+        _clear_replaced_param(layer, "weight_scale")
+        _clear_replaced_param(layer, "input_scale")
+        return
+    _set_channelwise_fp8_weight(layer, weight, dtype)
 
 
 def _as_base_contiguous(tensor: torch.Tensor) -> torch.Tensor:
@@ -356,7 +369,8 @@ def apply_tpu_fp8_linear(
 
     ``weight`` follows SGLang's post-load dense-linear layout ``[K, N]``.
     ``weight_scale`` may be scalar, per-output-channel ``[N]`` / ``[N, 1]``,
-    or ``None`` when unaligned weights were dequantized at load time.
+    or ``None`` for an unaligned weight kept in the checkpoint dtype (dequantized at load
+    time on the serialized path, never quantized on the online path).
     """
     if x.shape[-1] != weight.shape[0]:
         raise ValueError(
