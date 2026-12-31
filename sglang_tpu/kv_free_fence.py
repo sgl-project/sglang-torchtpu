@@ -101,6 +101,7 @@ class KVFreeFence:
         # Latest seq a device sync has covered.
         self._device_done = 0
         self._forward_write_target = False
+        self._pending_batch_launched = False
         self._free_write_horizon: Optional[float] = None
         self._after: Deque[_AfterInFlight] = deque()
         self._allocators: List[TpuPagedTokenToKVPoolAllocator] = []
@@ -198,7 +199,11 @@ class KVFreeFence:
         # launches the later stages make from those messages (the ICI wave's
         # permute #k needs every stage's k-th launch). Keep those sends ahead.
         launched = self._formed
-        if self._in_flight and self._in_flight[-1][2] is None:
+        if (
+            self._in_flight
+            and self._in_flight[-1][2] is None
+            and not self._pending_batch_launched
+        ):
             launched -= 1
         if not self._sync_start_logged:
             self._sync_start_logged = True
@@ -207,7 +212,8 @@ class KVFreeFence:
                 sum(
                     1
                     for seq, _, result in self._in_flight
-                    if seq > self._device_done and result is not None
+                    if seq > self._device_done
+                    and (result is not None or self._pending_batch_launched)
                 ),
             )
         start = time.perf_counter()
@@ -315,6 +321,17 @@ class KVFreeFence:
             yield
         finally:
             self._forward_write_target = prev
+
+    @contextmanager
+    def launched_pending_batch(self) -> Iterator[None]:
+        """Mark the newest formed ``_in_flight`` entry (``result=None``) as
+        already launched on device while work runs between ``run_batch()`` and
+        ``on_forward_launched()`` (such as deferred decode preallocation)."""
+        prev, self._pending_batch_launched = self._pending_batch_launched, True
+        try:
+            yield
+        finally:
+            self._pending_batch_launched = prev
 
 
 class _DeferredDmaEvent:
