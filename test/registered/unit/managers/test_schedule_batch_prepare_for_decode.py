@@ -58,6 +58,20 @@ class TestPrepareForDecodeMambaInit(CustomTestCase):
         self.assertIsNone(batch.mamba_clear_indices)
 
 
+class TestPrepareForDecodeHiCacheConsumer(CustomTestCase):
+    def test_decode_waits_on_no_host_load(self):
+        """A prefill batch that loaded from host and then becomes the running
+        batch must not hand its load slot to the decode forwards."""
+        batch = ScheduleBatch(reqs=[])
+        batch.spec_algorithm = types.SimpleNamespace(is_none=lambda: False)
+        batch.hicache_consumer_index = 1
+
+        with patch("sglang.srt.speculative.spec_utils.spec_prepare_for_decode"):
+            batch.prepare_for_decode()
+
+        self.assertEqual(batch.hicache_consumer_index, -1)
+
+
 class TestPrepareForDecodeSeqLensOwnership(unittest.TestCase):
     def test_decode_seq_lens_bump_is_out_of_place(self):
         """Each prepare_for_decode call rebinds seq-lens tensors to new +1 objects without mutating the old ones."""

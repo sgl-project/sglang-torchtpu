@@ -3471,6 +3471,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
+        # A decode step loads nothing from host. A prefill batch that becomes
+        # the running batch keeps the load slot it consumed, and the forward
+        # would wait on whatever later load reuses that slot.
+        self.hicache_consumer_index = -1
         self.mamba_track_seqlens_cpu = None
         self.mamba_prefill_track_mask_cpu = None
         # Decode embeds the last output token via embed_tokens; clear the stale
