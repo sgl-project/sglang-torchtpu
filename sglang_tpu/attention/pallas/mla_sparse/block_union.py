@@ -58,10 +58,8 @@ _MEAN_PIECES = 8
 
 
 def mean_pieces() -> int:
-    """The packed-piece budget per block (SGLANG_TPU_DSA_BLOCK_UNION_MEAN_PIECES)."""
-    from sglang_tpu.envs import envs
-
-    return envs.SGLANG_TPU_DSA_BLOCK_UNION_MEAN_PIECES.get() or _MEAN_PIECES
+    """The packed-piece budget per block."""
+    return _MEAN_PIECES
 
 
 NOPE_DIM = 512
