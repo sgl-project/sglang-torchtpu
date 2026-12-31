@@ -24,6 +24,7 @@ from sglang_tpu.compilation.compiled_forward_shim import (
 from sglang_tpu.compilation.decoder_compile_policy import (
     DecoderTpuCompilePolicy,
 )
+from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
 from sglang_tpu.hooks.host_padding import extend_metadata_device
 from sglang_tpu.host_padding import _can_stage_forward_metadata
 
@@ -298,6 +299,70 @@ class TestHostPadFieldSelection(CustomTestCase):
             self.assertEqual(getattr(batch, name).device.type, "meta")
         self.assertEqual(batch.input_ids.shape, (8,))
         self.assertEqual(batch.mrope_positions.shape, (3, 8))
+
+    def test_spec_extend_pads_its_device_rows_on_host(self):
+        """An overlap spec extend keeps lengths and request rows on the device at
+        the live request count, for the FutureMap. Padding them there would add
+        pads keyed by that count to the program run ahead of the forward; their
+        host mirrors are padded and uploaded at the bucket instead. The deferred
+        scheduler work launches first, so it never joins that program either."""
+        batch = self._extend_batch()
+        batch.sampling_info = HostPaddedSamplingInfo(
+            temperatures=torch.ones((2, 1)),
+            top_ps=torch.ones((2,)),
+            top_ks=torch.ones((2,), dtype=torch.int32),
+            min_ps=torch.zeros((2,)),
+            is_all_greedy=True,
+            is_any_greedy=True,
+            need_top_p_sampling=False,
+            need_top_k_sampling=False,
+            need_min_p_sampling=False,
+            vocab_size=8,
+            device="cpu",
+            host_pad_bs=lambda bs: bs,
+            real_batch_size=2,
+        )
+        batch.seq_lens_cpu = torch.tensor([14, 52])
+        batch.req_pool_indices_cpu = torch.tensor([3, 5])
+        batch.seq_lens = batch.seq_lens_cpu.to("meta")
+        batch.orig_seq_lens = torch.tensor([14, 60], dtype=torch.int32).to("meta")
+        batch.req_pool_indices = batch.req_pool_indices_cpu.to("meta")
+        policy = self._policy()
+        policy.model_runner.device = "meta"
+        device_ops, events = [], []
+
+        class RecordDeviceOps(TorchDispatchMode):
+            def __torch_dispatch__(mode, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                if (
+                    func == torch.ops.aten._to_copy.default
+                    and out.device.type == "meta"
+                ):
+                    events.append(args[0].tolist())
+                elif any(
+                    isinstance(arg, torch.Tensor) and arg.device.type == "meta"
+                    for arg in args
+                ):
+                    device_ops.append(str(func))
+                return out
+
+        with (
+            patch(
+                "sglang_tpu.compilation.decoder_compile_policy.launch_pending",
+                side_effect=lambda device: events.append(("launch", device)),
+                create=True,
+            ),
+            RecordDeviceOps(),
+        ):
+            policy.prepare_forward_batch(batch)
+        self.assertEqual(device_ops, [])
+        self.assertEqual(events[0], ("launch", "meta"))
+        self.assertIn([14, 52, 0, 0], events)
+        self.assertIn([3, 5, 0, 0], events)
+        for name in ("seq_lens", "orig_seq_lens", "req_pool_indices"):
+            self.assertEqual(getattr(batch, name).device.type, "meta")
+            self.assertEqual(getattr(batch, name).shape, (4,))
+        self.assertEqual(batch.orig_seq_lens.dtype, torch.int32)
 
     def test_device_prefill_tokens_warn_but_device_decode_does_not(self):
         shim.print_warning_once.cache_clear()

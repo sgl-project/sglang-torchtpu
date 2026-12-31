@@ -62,3 +62,15 @@ def submit(tensors: Iterable[object]) -> None:
         from torch_tpu._internal.sync.sync import synchronize
 
         synchronize(pending, wait=False)
+
+
+def launch_pending(device: torch.device | str) -> None:
+    """Launch every deferred program on a TPU ``device``, without waiting.
+
+    The ops deferred so far then run as their own program instead of joining
+    the next one, whose ops (and cache key) would vary with them."""
+    if torch.device(device).type != "tpu" or torch.compiler.is_compiling():
+        return
+    from torch_tpu._internal.sync.sync import synchronize
+
+    synchronize(None, wait=False)
