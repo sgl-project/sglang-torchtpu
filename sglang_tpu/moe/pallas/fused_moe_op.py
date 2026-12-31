@@ -221,8 +221,7 @@ def _lookup_tile_info(
     )
     if tiles is None:
         return None
-    tm, tk, tn = tiles
-    return TileSizes(tile_m=tm, tile_k=tk, tile_n=tn)
+    return TileSizes(*tiles)
 
 
 def _quant_block_compatible(tile_k, quant_block_size):

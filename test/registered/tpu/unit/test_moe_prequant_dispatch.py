@@ -174,6 +174,34 @@ class TestPrequantGmm(unittest.TestCase):
         w_odd, s_odd = _fp8_weights(jax.random.PRNGKey(4), 4, 640, 256)
         self.assertFalse(g.prequant_supported(2048, w_odd, s_odd, 4, fuse_act="silu"))
 
+    def test_glm54_tp16_tiles_same_values(self):
+        """GLM-5.4's TP16 tiles (512 rows, a body every 64) against calculate_tiling:
+        empty and short groups, a group that ends at a step, one over 512 rows. Only
+        the sign of a zero may differ."""
+        from sglang_tpu.moe.pallas import gmm_v2 as g
+        from sglang_tpu.moe.pallas.fused_moe_op import _lookup_tile_info
+
+        sizes = [0, 1, 63, 64, 65, 512, 513, 46]
+        m, bf16 = sum(sizes), jnp.bfloat16
+        for k, n, act in ((6144, 256, "silu"), (128, 6144, None)):
+            kx, kw = jax.random.split(jax.random.PRNGKey(k))
+            x = _activations(kx, m, k)
+            w, s = _fp8_weights(kw, len(sizes), k, n)
+            experts = jax.ShapeDtypeStruct((256, k, n), w.dtype)
+            for tokens in (4096, 8192, 10240):
+                rows = jax.ShapeDtypeStruct((tokens * 8, k), bf16)
+                pinned = _lookup_tile_info(rows, experts, s, 256, gmm_v2_only=True)
+                self.assertEqual(pinned, g.TileSizes(512, k, n, 64), tokens)
+            pinned, ref = (
+                g.gmm_v2(
+                    x, w, _group_sizes(sizes), s, tile_info=tiles,
+                    preferred_element_type=bf16, fuse_act=act,
+                )
+                for tiles in (pinned, g.calculate_tiling)
+            )  # fmt: skip
+            with self.subTest(k=k, n=n):
+                self.assertTrue(bool(jnp.all(pinned == ref)))
+
 
 @unittest.skipUnless(_has_tpu_via_jax(), _SKIP_REASON)
 class TestFusedMoePrequantDispatch(unittest.TestCase):
