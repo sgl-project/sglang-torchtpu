@@ -306,6 +306,92 @@ class TestBatchedRpaKernelArguments(CustomTestCase):
                 v_scale=None,
             )
         self.assertIs(kernel.call_args.kwargs["attention_sink"], sinks)
+        self.assertEqual(kernel.call_args.kwargs["decode_query_size"], 1)
+        self.assertIsNone(kernel.call_args.kwargs["rpa_cases"])
+
+    def test_decode_query_size_gated_by_env_flag(self):
+        from sglang_tpu import attention_pallas_rpa_batched
+        from sglang_tpu.envs import envs
+
+        req_to_token = _build_req_to_token(num_reqs=4, max_context_len=64)
+        backend = _BackendUnderTest(16, req_to_token)
+
+        from sglang_tpu.attention.pallas.batched_rpa.configs import RpaCase
+
+        # Default OFF: zero blast radius on existing batched-RPA recipes, and
+        # loud failure if a caller passes decode_query_size > 1 while gated off.
+        with envs.SGLANG_TPU_RPA_BATCHED_MULTI_QUERY_DECODE.override(False):
+            self.assertFalse(backend._supports_decode_query_size)
+            kernel = Mock(return_value="out")
+            with patch.object(
+                attention_pallas_rpa_batched, "kv_layout", return_value="layout"
+            ):
+                with self.assertRaises(ValueError):
+                    attention_pallas_rpa_batched._invoke_batched_kernel(
+                        kernel,
+                        queries="q",
+                        keys="k",
+                        values="v",
+                        kv_cache_fused="cache",
+                        kv_lens="kv_lens",
+                        page_indices="pages",
+                        cu_q_lens="cu_q_lens",
+                        cu_kv_lens="cu_kv_lens",
+                        distribution="distribution",
+                        attention_sink=None,
+                        sm_scale=0.125,
+                        sliding_window=512,
+                        soft_cap=None,
+                        k_scale=1.0,
+                        v_scale=1.0,
+                        decode_query_size=9,
+                    )
+
+        # Opt-in ON: forwards decode_query_size=9.
+        with envs.SGLANG_TPU_RPA_BATCHED_MULTI_QUERY_DECODE.override(True):
+            self.assertTrue(backend._supports_decode_query_size)
+            kernel = Mock(return_value="out")
+            with patch.object(
+                attention_pallas_rpa_batched, "kv_layout", return_value="layout"
+            ):
+                attention_pallas_rpa_batched._invoke_batched_kernel(
+                    kernel,
+                    queries="q",
+                    keys="k",
+                    values="v",
+                    kv_cache_fused="cache",
+                    kv_lens="kv_lens",
+                    page_indices="pages",
+                    cu_q_lens="cu_q_lens",
+                    cu_kv_lens="cu_kv_lens",
+                    distribution="distribution",
+                    attention_sink=None,
+                    sm_scale=0.125,
+                    sliding_window=512,
+                    soft_cap=None,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    decode_query_size=9,
+                )
+            self.assertEqual(kernel.call_args.kwargs["decode_query_size"], 9)
+            self.assertEqual(kernel.call_args.kwargs["rpa_cases"], (RpaCase.DECODE,))
+
+    def test_target_verify_routes_to_decode_distribution(self):
+        req_to_token = _build_req_to_token(num_reqs=4, max_context_len=64)
+        backend = _BackendUnderTest(16, req_to_token)
+        backend.decode_query_size = 9
+        backend._extra_query_sizes = frozenset()
+        fb = _make_forward_batch(
+            seq_lens=torch.tensor([20, 35], dtype=torch.int32),
+            req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            spec_info=types.SimpleNamespace(num_tokens_per_req=9),
+        )
+        meta = _build_meta(backend, fb)
+        self.assertEqual(meta.decode_query_size, 9)
+        self.assertTrue(
+            torch.equal(meta.distribution, torch.tensor([0, 0, 2], dtype=torch.int32))
+        )
 
 
 if __name__ == "__main__":

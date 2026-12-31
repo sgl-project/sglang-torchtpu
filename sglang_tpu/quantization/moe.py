@@ -220,6 +220,12 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
             expert_group_offset=expert_group_offset,
             gemm1_alpha=moe_runner_config.gemm1_alpha,
             gemm1_clamp_limit=moe_runner_config.gemm1_clamp_limit,
+            post_expert_rms_norm_weight=getattr(
+                layer, "post_expert_rms_norm_weight", None
+            ),
+            post_expert_rms_norm_eps=float(
+                getattr(layer, "post_expert_rms_norm_eps", 1e-12)
+            ),
         )
         if no_combine:
             # The EP kernel masks by ownership only; zero-weight slots stay zero
