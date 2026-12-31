@@ -191,7 +191,7 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
                 )
             # The gateway renders one batch on one device, so the first
             # feature's device speaks for every item.
-            if features[0].device.type == "tpu":
+            if features[0].device.type != "cpu":
                 # A plain-buffer slice copy_ races its own async TPU->host
                 # transfer and loads garbage; .cpu() forces the transfer to
                 # complete before the host copy is read.

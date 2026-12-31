@@ -71,11 +71,7 @@ def test_post_sync_startup_excludes_existing_pre_load_sync(
     assert memory_checks == [(device, False), (device, True)]
     assert instance.startup_time["scheduler_e2e"] == now
     assert instance.startup_time["distributed_init"] == 30
-    if device == "tpu":
-        assert instance.startup_time["post_sync_startup"] == 20
-    else:
-        assert target.post_sync_startup_begin is None
-        assert "post_sync_startup" not in instance.startup_time
+    assert instance.startup_time["post_sync_startup"] == 20
 
 
 if __name__ == "__main__":

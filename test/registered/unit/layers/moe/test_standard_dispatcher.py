@@ -140,7 +140,11 @@ class TestLayerRunnerDispatch(CustomTestCase):
             patch.object(
                 topk_module,
                 "grouped_topk_gpu",
-                topk_module.grouped_topk_gpu._torchdynamo_orig_callable,
+                getattr(
+                    topk_module.grouped_topk_gpu,
+                    "_torchdynamo_orig_callable",
+                    topk_module.grouped_topk_gpu,
+                ),
             ),
             patch(
                 "sglang.srt.layers.quantization.compressed_tensors.schemes."
@@ -226,7 +230,8 @@ class TestLayerRunnerDispatch(CustomTestCase):
             "kimi_k2_biased_topk_impl",
             "biased_topk_impl",
         ):
-            router = getattr(topk_module, name)._torchdynamo_orig_callable
+            fn = getattr(topk_module, name)
+            router = getattr(fn, "_torchdynamo_orig_callable", fn)
             for renormalize in (True, False):
                 for fold in (True, False):
                     with self.subTest(router=name, renormalize=renormalize, fold=fold):
@@ -780,7 +785,11 @@ class TestLayerRunnerDispatch(CustomTestCase):
                 patch.object(
                     topk_module,
                     "grouped_topk_gpu",
-                    topk_module.grouped_topk_gpu._torchdynamo_orig_callable,
+                    getattr(
+                        topk_module.grouped_topk_gpu,
+                        "_torchdynamo_orig_callable",
+                        topk_module.grouped_topk_gpu,
+                    ),
                 ),
             ):
                 block = block_type(config=config, layer_id=0)

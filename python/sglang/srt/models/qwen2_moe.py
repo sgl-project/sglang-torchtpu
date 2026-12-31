@@ -112,6 +112,7 @@ from sglang.srt.models.utils import (
     can_run_silu_fp4_quant_fusion,
     silu_and_mul_fp4_quant,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -124,7 +125,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
-    is_tpu,
     use_intel_amx_backend,
 )
 
@@ -853,15 +853,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             return self._forward_deepep(hidden_states, forward_batch)
 
-        # fused_gate_sigmoid_mul_add goes through the CUDA JIT kernel helper
-        # (jit_kernel.utils.is_arch_support_pdl -> torch.cuda.current_device()),
-        # which asserts "Torch not compiled with CUDA enabled" on TPU. Fall back
-        # to the plain `final_hidden_states += shared_output` path there.
+        # fused_gate_sigmoid_mul_add is a Triton kernel that queries CUDA PDL
+        # support; fall back to the plain `final_hidden_states += shared_output`
+        # path on platforms without Triton.
         use_fused_gate = (
             self.shared_expert_gate is not None
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
-            and not is_tpu()
+            and current_platform.capabilities.supports_triton
         )
 
         if hidden_states.shape[0] == 0:

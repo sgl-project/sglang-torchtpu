@@ -603,11 +603,9 @@ class BaseRunner(ABC):
 
         # Optional buffer views.
         # Eager-reuse drops the logits buffer; only buffer sets that carry one slice it.
-        # TPU torch.compile lowers this buffer copy through a SparseCore path that can
-        # halt under high-concurrency serving, so force None on TPU.
         next_token_logits_buffer = (
             buffers.next_token_logits_buffer[:num_tokens]
-            if buffers.next_token_logits_buffer is not None and mr.device != "tpu"
+            if buffers.next_token_logits_buffer is not None
             else None
         )
         encoder_lens = (

@@ -2462,11 +2462,9 @@ class SchedulerPPMixin:
                     # stream to record, and it may not implement record_stream
                     # (TPU tensors have none; torch_tpu runs a rank's ops in order).
                     for tensor in pp_proxy_tensors.tensors.values():
-                        if isinstance(
-                            tensor, torch.Tensor
-                        ) and tensor.device.type not in (
-                            "cpu",
-                            "tpu",
+                        if (
+                            isinstance(tensor, torch.Tensor)
+                            and tensor.device.type != "cpu"
                         ):
                             tensor.record_stream(self.forward_stream)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)

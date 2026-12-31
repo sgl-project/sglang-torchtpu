@@ -1,6 +1,7 @@
 """MiniMax checkpoints use the generic DFlash2 layers with different math."""
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -79,12 +80,18 @@ def _reference_norm(x, norm, gemma):
 @pytest.mark.parametrize("gemma", [False, True])
 def test_every_backbone_norm_uses_checkpoint_convention(gemma):
     # Omit the new flag entirely for the existing Qwen-style default.
-    model = dflash.DFlash2DraftModel(
-        _config(
-            partial_rotary_factor=1.0,
-            **({"use_gemma_norm": True} if gemma else {}),
-        )
+    # Patch supports_triton=True so the CPU test runner checks the fused-table
+    # norm gate rather than platform Triton availability.
+    triton_platform = SimpleNamespace(
+        capabilities=SimpleNamespace(supports_triton=True)
     )
+    with patch.object(dflash, "current_platform", triton_platform):
+        model = dflash.DFlash2DraftModel(
+            _config(
+                partial_rotary_factor=1.0,
+                **({"use_gemma_norm": True} if gemma else {}),
+            )
+        )
     norms = [model.norm, model.hidden_norm]
     for layer in model.layers:
         norms.extend(

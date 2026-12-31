@@ -213,7 +213,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_musa,
     _is_npu,
-    _is_tpu,
     _is_xpu,
     _use_aiter,
     _use_aiter_bpreshuffle_gfx95,
@@ -497,17 +496,17 @@ class DeepseekV2MLP(nn.Module):
                     bias=0,
                     interleaved=False,
                 )
-            elif _is_tpu:
+            elif _is_cuda or _is_xpu:
+                M, N = gate_up.shape
+                x = gate_up.new_empty((M, N // 2))
+                silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
+            else:
                 _g, _u = gate_up.chunk(2, dim=-1)
                 _lim = float(self.swiglu_limit)
                 gate_up = torch.cat(
                     [_g.clamp(max=_lim), _u.clamp(min=-_lim, max=_lim)], dim=-1
                 )
                 x = self.act_fn(gate_up)
-            else:
-                M, N = gate_up.shape
-                x = gate_up.new_empty((M, N // 2))
-                silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
         else:
             x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -1035,11 +1034,9 @@ class DeepseekV2MoE(nn.Module):
         self._fuse_shared_experts_inside_sbo = SboFlags.fuse_shared_experts_inside_sbo()
         # SGLANG_OPT_MOE_QUANT_ONCE eligibility, resolved lazily on first
         # forward (weights and runner are final by then). None = undecided.
-        # The optimization is CUDA-only; settle the TPU value before graph
+        # The optimization is CUDA-only; settle non-CUDA platforms before graph
         # capture so one warmup variant cannot invalidate another's None guard.
-        self._moe_quant_once: Optional[bool] = (
-            False if get_device().device == "tpu" else None
-        )
+        self._moe_quant_once: Optional[bool] = None if _is_cuda else False
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":

@@ -755,12 +755,11 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             or current_platform.is_mps()
             or current_platform.is_npu()
             or current_platform.is_xpu()
-            or current_platform.is_tpu()
             or current_platform.is_out_of_tree()
         ):
             raise RuntimeError(
                 "MiniMax H3 full-loop denoise requires CPU, CUDA, ROCm, MPS, XPU, "
-                "TPU, Ascend NPU, or an out-of-tree platform"
+                "Ascend NPU, or an out-of-tree platform"
             )
 
         device = current_platform.get_local_torch_device()

@@ -298,18 +298,20 @@ class TestNvFp4MoeDispatch(CustomTestCase):
                     fold_scale = _fuses_routed_scaling_factor_in_topk(
                         object.__new__(method_type), MoeRunnerBackend.FLASHINFER_TRTLLM
                     )
-                    produced_weights, produced_ids = (
-                        topk_module.biased_grouped_topk_impl.__wrapped__(
-                            hidden,
-                            logits,
-                            torch.zeros(4),
-                            topk=2,
-                            renormalize=True,
-                            num_expert_group=1,
-                            topk_group=1,
-                            routed_scaling_factor=routed_scale,
-                            apply_routed_scaling_factor_on_output=fold_scale,
-                        )
+                    produced_weights, produced_ids = getattr(
+                        topk_module.biased_grouped_topk_impl,
+                        "__wrapped__",
+                        topk_module.biased_grouped_topk_impl,
+                    )(
+                        hidden,
+                        logits,
+                        torch.zeros(4),
+                        topk=2,
+                        renormalize=True,
+                        num_expert_group=1,
+                        topk_group=1,
+                        routed_scaling_factor=routed_scale,
+                        apply_routed_scaling_factor_on_output=fold_scale,
                     )
                     dispatch = StandardDispatchOutput(
                         hidden,

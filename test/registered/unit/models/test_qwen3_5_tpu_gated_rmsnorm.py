@@ -85,11 +85,30 @@ class TestTpuGatedRMSNorm(CustomTestCase):
         with self.assertRaisesRegex(NotImplementedError, "sigmoid"):
             RMSNormGated(self.H, activation="gelu")
 
+    def test_fla_compatible_default_kwargs_accepted_and_unsupported_rejected(self):
+        norm = RMSNormGated(
+            self.H,
+            eps=self.EPS,
+            group_size=None,
+            norm_before_gate=True,
+        )
+        x = torch.randn(2, self.H)
+        z = torch.randn(2, self.H)
+        torch.testing.assert_close(norm(x, z), _ref(x, norm.weight, z, self.EPS))
+        with self.assertRaisesRegex(NotImplementedError, "group_size"):
+            RMSNormGated(self.H, group_size=64)
+        with self.assertRaisesRegex(NotImplementedError, "norm_before_gate"):
+            RMSNormGated(self.H, norm_before_gate=False)
+
     def test_tpu_attention_gate_without_npu_kernel(self):
-        """TPU full attention must not call the NPU-only sigmoid kernel."""
+        """Non-Triton full attention must not call the NPU-only sigmoid kernel."""
         from sglang.srt.models import qwen3_5
+        from sglang.srt.platforms.interface import PlatformCapabilities
 
         x = torch.tensor([[2.0, -3.0, 4.0, 1.0]], dtype=torch.bfloat16)
+        non_triton_platform = SimpleNamespace(
+            capabilities=PlatformCapabilities(supports_triton=False)
+        )
         for gate_shape in ((1, 4), (1, 2, 2)):
             with self.subTest(gate_shape=gate_shape):
                 gate = torch.tensor([-2.0, 0.0, 1.0, 3.0]).to(x.dtype)
@@ -101,7 +120,8 @@ class TestTpuGatedRMSNorm(CustomTestCase):
                     o_proj=lambda value: (value, None),
                 )
                 with (
-                    patch.object(qwen3_5, "_is_tpu", True),
+                    patch.object(qwen3_5, "current_platform", non_triton_platform),
+                    patch.object(qwen3_5, "_is_cpu", False),
                     patch.object(qwen3_5, "_is_npu", False),
                 ):
                     out = qwen3_5.Qwen3_5AttentionDecoderLayer.self_attention(
