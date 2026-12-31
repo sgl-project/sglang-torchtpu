@@ -173,3 +173,15 @@ def test_bucketed_selection_equals_the_full_width_scan(monkeypatch, kind):
         full = _topk(monkeypatch, _ref_kernel, garbage, lengths, long_rows=False)
         np.testing.assert_array_equal(bucketed, full)
         assert (bucketed < np.maximum(lengths, 1)[:, None]).all()
+
+
+def test_token_split_windows_keep_the_batch_partition():
+    """A token-split window of 9 rows or more gets the whole batch's partition at
+    every width (attention_pallas_mla_sparse._VERIFY_SPLIT_MIN_ROWS); 8 rows need not."""
+    for width in LADDER + [N]:
+        for batch in (32, 64, 96, 128, 512):
+            for rows in (9, 10, 12, 16, 24, 32, 64):
+                assert sc._pick_partition(rows, width, K) == sc._pick_partition(
+                    batch, width, K
+                ), (width, batch, rows)
+    assert sc._pick_partition(8, 98304, K) != sc._pick_partition(96, 98304, K)
