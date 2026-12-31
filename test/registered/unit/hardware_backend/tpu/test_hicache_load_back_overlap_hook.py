@@ -10,34 +10,41 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs
 from sglang_tpu.hooks import HOOKS, hicache_load_back_overlap
+from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 MIN_TOKENS = 1000
+SLICE_PAGES = 8
 ANCHOR = 7
+
+
+class _FakeController(TpuDMAHybridCacheController):
+    def __init__(self):
+        self.load_queue = []
+        self.slice_pages = []
+
+    def start_loading_in_slices(self, slice_pages):
+        self.slice_pages.append(slice_pages)
+        return 0
 
 
 class _FakeCache(UnifiedRadixCache):
     """The load-back surface the hook drives; a load lands on ``land``."""
 
     def __init__(self, *, loadable: bool = True):
-        self.cache_controller = SimpleNamespace(load_queue=[])
+        self.cache_controller = _FakeController()
         self.buffer_pipeline = None
         self.linker = None
         self.ongoing_load_back = {}
         self.loadable = loadable
         self.loads = []
-        self.started = 0
 
     def load_back(self, node_id, mem_quota=None, req=None):
         self.loads.append((node_id, req))
         if self.loadable:
             self.ongoing_load_back[node_id] = object()
         return self.loadable
-
-    def ready_to_load_host_cache(self):
-        self.started += 1
-        return 0
 
     def land(self):
         self.ongoing_load_back.clear()
@@ -81,6 +88,7 @@ class TestHicacheLoadBackOverlapHook(CustomTestCase):
     def setUp(self):
         for patcher in (
             envs.SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_MIN_TOKENS.override(MIN_TOKENS),
+            envs.SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_SLICE_PAGES.override(SLICE_PAGES),
             mock.patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=SimpleNamespace(pp_size=1),
@@ -118,7 +126,7 @@ class TestHicacheLoadBackOverlapHook(CustomTestCase):
     def test_large_host_hit_starts_a_requestless_load_and_defers(self):
         self.assertTrue(self._defer(_req(MIN_TOKENS)))
         self.assertEqual(self.cache.loads, [(ANCHOR, None)])
-        self.assertEqual(self.cache.started, 1)
+        self.assertEqual(self.cache.cache_controller.slice_pages, [SLICE_PAGES])
 
     def test_admits_nobody_until_the_load_lands(self):
         self.assertTrue(self._defer(_req(MIN_TOKENS)))
@@ -176,7 +184,7 @@ class TestHicacheLoadBackOverlapHook(CustomTestCase):
     def test_unloadable_prefix_is_left_to_admission(self):
         cache = _FakeCache(loadable=False)
         self.assertFalse(self._defer(_req(MIN_TOKENS), cache=cache))
-        self.assertEqual(cache.started, 0)
+        self.assertEqual(cache.cache_controller.slice_pages, [])
         self.assertIsNone(
             getattr(cache, hicache_load_back_overlap._IN_FLIGHT_ATTR, None)
         )

@@ -591,6 +591,9 @@ class TpuEnvs:
     # run, before their prefill is admitted (hooks/hicache_load_back_overlap.py).
     # 0 or less: the prefill's forward waits for its load.
     SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_MIN_TOKENS = EnvInt(16384)
+    # Pages per engine copy of such a load; the next slice starts when the ack
+    # poll finds the previous one landed. 0 or less: one copy.
+    SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_SLICE_PAGES = EnvInt(64)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.

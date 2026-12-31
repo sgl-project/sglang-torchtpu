@@ -364,6 +364,58 @@ class TestHybridLoad(CustomTestCase):
         swa_alloc.assert_called_once_with(4)
 
 
+class TestSlicedLoad(CustomTestCase):
+    """start_loading_in_slices copies the KV a slice at a time, advancing as the
+    ack is polled; the other pools go with the first slice."""
+
+    def _start(self, slice_pages=2):
+        ctrl = _make_controller()
+        ctrl.page_size = 2
+        ctrl.kv_free_fence = None
+        ctrl.load_queue.append(_op(n_kv=10, n_swa=4))
+        producer_id = ctrl.start_loading_in_slices(slice_pages=slice_pages)
+        full_pool = ctrl.mem_pool_host.anchor_entry.host_pool
+        swa_pool = ctrl.mem_pool_host.entry_map[PoolName.SWA].host_pool
+        (ack,) = ctrl.ack_load_queue
+        self.assertIs(ctrl.layer_done_counter.events[producer_id], ack.finish_event)
+        self.assertEqual(ack.num_tokens, 10)
+        return full_pool, swa_pool, ack
+
+    def test_each_poll_issues_the_next_slice_once_the_last_landed(self):
+        full_pool, swa_pool, ack = self._start()
+        self.assertEqual(len(full_pool.loads), 1)
+        self.assertEqual(len(swa_pool.loads), 1)
+        self.assertFalse(ack.finish_event.query())
+        self.assertEqual(len(full_pool.loads), 1)
+
+        for issued in (2, 3):
+            full_pool.load_futures[-1].ready = True
+            swa_pool.load_futures[0].ready = True
+            self.assertFalse(ack.finish_event.query())
+            self.assertEqual(len(full_pool.loads), issued)
+        full_pool.load_futures[-1].ready = True
+        self.assertTrue(ack.finish_event.query())
+
+        self.assertEqual(len(swa_pool.loads), 1)
+        self.assertEqual([len(h) for _, h, _ in full_pool.loads], [4, 4, 2])
+        hosts = torch.cat([h for _, h, _ in full_pool.loads])
+        devices = torch.cat([d for _, _, d in full_pool.loads])
+        self.assertTrue(torch.equal(hosts, torch.arange(10)))
+        self.assertTrue(torch.equal(devices, torch.arange(10)))
+
+    def test_nonpositive_slice_size_copies_in_one(self):
+        full_pool, _, ack = self._start(slice_pages=0)
+        self.assertEqual([len(h) for _, h, _ in full_pool.loads], [10])
+
+    def test_blocking_wait_issues_and_lands_every_slice(self):
+        full_pool, swa_pool, ack = self._start()
+        ack.finish_event.synchronize()
+        self.assertEqual(len(full_pool.loads), 3)
+        self.assertTrue(all(f.synchronized for f in full_pool.load_futures))
+        self.assertTrue(swa_pool.load_futures[0].synchronized)
+        self.assertTrue(ack.finish_event.query())
+
+
 class _FakeReadyFuture:
     def is_ready(self) -> bool:
         return True

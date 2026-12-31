@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections import deque
 from typing import Any, Callable, List, Optional
 
 import torch
@@ -58,6 +59,33 @@ def _check_kv_page_pool(name: PoolName) -> None:
         raise NotImplementedError(
             f"The TPU hybrid HiCache path does not offload the {name.value} pool."
         )
+
+
+class _SlicedLoadEvent:
+    """Completion of a copy issued one slice at a time: a poll that finds the
+    current slice landed issues the next one, so the copy advances as acks are
+    polled, and a blocking wait issues and waits for the rest. A scheduler that
+    stops polling (idle) leaves the rest unissued until it polls again."""
+
+    def __init__(self, issuers: List[Callable[[], List[TransferEvent]]]):
+        self._issuers = deque(issuers)
+        self._current = self._issue_next()
+
+    def _issue_next(self) -> CombinedFutureEvent:
+        return CombinedFutureEvent(self._issuers.popleft()())
+
+    def query(self) -> bool:
+        while self._current.query():
+            if not self._issuers:
+                return True
+            self._current = self._issue_next()
+        return False
+
+    def synchronize(self) -> None:
+        self._current.synchronize()
+        while self._issuers:
+            self._current = self._issue_next()
+            self._current.synchronize()
 
 
 class BatchGateCounter(BatchDoneCounter):
@@ -395,6 +423,46 @@ class TpuDMAHybridCacheController(HybridCacheController):
         )
 
     def start_loading(self) -> int:
+        # All pools' H2d; each future-event comes back before its DMA lands.
+        # The consuming forward's CompiledForwardShim wait() polls the combined
+        # event through the whole-batch gate (poll-only; never Await), so the
+        # DMAs overlap whatever the scheduler runs before that forward.
+        return self._start_loading(
+            lambda op: CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
+        )
+
+    def start_loading_in_slices(self, slice_pages: int) -> int:
+        """start_loading for a load that no forward waits on: the KV moves in
+        engine copies of at most ``slice_pages`` pages, each issued when the
+        ack poll finds the previous one landed, so the forwards that run in the
+        meantime never queue behind one copy of the whole prefix. The other
+        pools' transfers go with the first slice. ``slice_pages`` <= 0 copies
+        it in one."""
+
+        def issue(op: CacheOperation) -> _SlicedLoadEvent:
+            num_tokens = len(op.host_indices)
+            step = (
+                slice_pages * self.page_size if slice_pages > 0 else max(num_tokens, 1)
+            )
+            slices = [
+                CacheOperation(
+                    op.host_indices[start : start + step],
+                    op.device_indices[start : start + step],
+                    node_id=-1,
+                    pool_transfers=op.pool_transfers if start == 0 else None,
+                )
+                for start in range(0, max(num_tokens, 1), step)
+            ]
+            return _SlicedLoadEvent(
+                [
+                    functools.partial(self._issue_pool_dmas, part, load=True)
+                    for part in slices
+                ]
+            )
+
+        return self._start_loading(issue)
+
+    def _start_loading(self, issue: Callable[[CacheOperation], TransferEvent]) -> int:
         if not self.load_queue:
             return -1
         producer_id = self.layer_done_counter.update_producer()
@@ -407,11 +475,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
         ):
             self.kv_free_fence.wait_for_in_flight()
 
-        # All pools' H2d; each future-event comes back before its DMA lands.
-        # The consuming forward's CompiledForwardShim wait() polls the combined
-        # event through the whole-batch gate (poll-only; never Await), so the
-        # DMAs overlap whatever the scheduler runs before that forward.
-        finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
+        finish_event = issue(op)
         self.layer_done_counter.set_event(producer_id, finish_event)
         self.ack_load_queue.append(
             HiCacheAck(

@@ -8,14 +8,18 @@ Why: a prefill whose prefix hits host memory is admitted with its load-back
      a GLM-5.3-Flash AgentX run at 32 concurrent requests.
 How: AROUND PrefillAdder.should_defer. When a candidate's host hit is at least
      SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_MIN_TOKENS, requests are decoding and
-     the adder's check_prefill pricing would admit it, start its load-back into the radix
-     tree without a request (UnifiedRadixCache.load_back(req=None) and
-     ready_to_load_host_cache) and admit nothing more until loading_check has
-     retired it on every rank. Requests admitted earlier in the pass still run;
-     after that only decode batches run, and the candidate is admitted as a
-     device hit once its load has landed. Nothing is admitted while the copy is
-     in flight: the loaded nodes already carry device pages, so any match on
-     them would read pages the DMA has not written yet.
+     the adder's check_prefill pricing would admit it, start its load-back
+     into the radix tree without a request (UnifiedRadixCache.load_back with
+     req=None) and copy it in slices of
+     SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_SLICE_PAGES pages
+     (TpuDMAHybridCacheController.start_loading_in_slices): one copy of the
+     whole prefix held up every decode step until it landed. Admit nothing
+     more until loading_check has retired the load on every rank. Requests
+     admitted earlier in the pass still run; after that only decode batches
+     run, and the candidate is admitted as a device hit once its load has
+     landed. Nothing is admitted while the copy is in flight: the loaded nodes
+     already carry device pages, so any match on them would read pages the
+     DMA has not written yet.
 Upstream PR or issue: none.
 Remove when: core admission overlaps a host load-back with decode steps.
 """
@@ -46,10 +50,13 @@ _IN_FLIGHT_ATTR = "_tpu_overlapped_load_back"
 
 def _overlappable_cache(tree_cache) -> bool:
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+        TpuDMAHybridCacheController,
+    )
 
     return (
         isinstance(tree_cache, UnifiedRadixCache)
-        and tree_cache.cache_controller is not None
+        and isinstance(tree_cache.cache_controller, TpuDMAHybridCacheController)
         and tree_cache.buffer_pipeline is None
         and tree_cache.linker is None
     )
@@ -133,7 +140,9 @@ def defer_admission_behind_load_back(original, adder, req) -> bool:
         # Not loadable now (no device room, or a node pinned by another
         # load-back): admission takes it on its own path.
         return False
-    tree_cache.ready_to_load_host_cache()
+    tree_cache.cache_controller.start_loading_in_slices(
+        envs.SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_SLICE_PAGES.get()
+    )
     setattr(
         tree_cache,
         _IN_FLIGHT_ATTR,
