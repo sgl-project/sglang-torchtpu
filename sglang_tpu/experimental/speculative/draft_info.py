@@ -8,6 +8,11 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.allocation import (
+    alloc_paged_token_slots_extend,
+    alloc_token_slots,
+    get_last_loc,
+)
 from sglang.srt.mem_cache.allocation_sizing import page_aligned_decode_alloc_lens
 from sglang.srt.runtime_context import (
     get_server_args,
@@ -15,11 +20,87 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
-from sglang.srt.speculative.spec_utils import allocate_and_assign_decode_cache
 from sglang_tpu.dflash_utils_tpu import gather_dflash_candidate_window
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
+
+
+def _assign_host_req_to_token_pool(
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    batch_size: int,
+) -> None:
+    """Update host-resident request-to-token rows on CPU."""
+    if batch_size == 0:
+        return
+    rows = req_pool_indices[:batch_size].to(device="cpu", dtype=torch.int64)
+    starts = start_offset[:batch_size].to(device="cpu", dtype=torch.int64)
+    ends = end_offset[:batch_size].to(device="cpu", dtype=torch.int64)
+    slots = out_cache_loc.to(device="cpu", dtype=req_to_token.dtype)
+    lengths = ends - starts
+    max_len = min(int(req_to_token.shape[1]), int(slots.numel()))
+    if max_len == 0:
+        return
+    offsets = torch.arange(max_len, dtype=torch.int64)
+    mask = offsets[None, :] < lengths[:, None]
+    src_starts = torch.cumsum(lengths, dim=0) - lengths
+    src_index = (src_starts[:, None] + offsets[None, :]).clamp(max=slots.numel() - 1)
+    dst_index = starts[:, None] + offsets[None, :]
+    row_index = rows[:, None].expand(batch_size, max_len)
+    dst_index = torch.where(mask, dst_index, torch.zeros_like(dst_index))
+    row_index = torch.where(mask, row_index, torch.zeros_like(row_index))
+    values = torch.where(mask, slots[src_index], req_to_token[row_index, dst_index])
+    req_to_token[row_index, dst_index] = values
+
+
+def allocate_and_assign_decode_cache(
+    *,
+    tree_cache,
+    req_to_token_pool,
+    req_pool_indices: torch.Tensor,
+    cur_kv_lens_cpu: torch.Tensor,
+    nxt_kv_lens_cpu: torch.Tensor,
+    num_needed_tokens: int,
+    batch_size: int,
+    device,
+    host_req_pool_indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Allocate decode KV slots and update TpuSpecWorker's host-resident page table."""
+    del device
+    req_to_token = req_to_token_pool.req_to_token
+    rows = (
+        host_req_pool_indices if host_req_pool_indices is not None else req_pool_indices
+    )
+    allocator = tree_cache.token_to_kv_pool_allocator
+    if allocator.page_size == 1:
+        out_cache_loc = alloc_token_slots(tree_cache, num_needed_tokens)
+        assign_locs = out_cache_loc.cpu()
+    else:
+        assign_locs = torch.empty(num_needed_tokens, dtype=torch.int32, device="cpu")
+        last_loc = get_last_loc(req_to_token, rows, cur_kv_lens_cpu)
+        out_cache_loc = alloc_paged_token_slots_extend(
+            tree_cache,
+            cur_kv_lens_cpu,
+            cur_kv_lens_cpu,
+            nxt_kv_lens_cpu,
+            nxt_kv_lens_cpu,
+            last_loc,
+            num_needed_tokens,
+            out_cache_loc_host=assign_locs,
+        )
+    _assign_host_req_to_token_pool(
+        rows,
+        req_to_token,
+        cur_kv_lens_cpu,
+        nxt_kv_lens_cpu,
+        assign_locs,
+        batch_size,
+    )
+    return out_cache_loc
 
 
 @dataclass

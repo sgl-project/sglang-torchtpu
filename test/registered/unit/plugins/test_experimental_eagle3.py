@@ -820,7 +820,6 @@ class TestExperimentalEagle3(CustomTestCase):
         )
         with (
             get_context().override_server_args(speculative_algorithm="DFLASH"),
-            patch("sglang.srt.speculative.spec_utils._use_torch_native", True),
             patch.object(
                 base_spec_worker,
                 "flush_direct_handoff_tpu",
