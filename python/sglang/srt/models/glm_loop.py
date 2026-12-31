@@ -576,12 +576,12 @@ class GlmLoopModel(Glm5NextModel):
                     layer.token_local_moe = self.token_local_moe
 
     def _build_layers(self, config, quant_config, prefix: str):
-        def build_layer(idx: int, layer_prefix: str) -> nn.Module:
+        def build_layer(idx: int, prefix: str) -> nn.Module:
             layer = GlmLoopDecoderLayer(
                 config=self.config,
                 layer_id=idx,
                 quant_config=quant_config,
-                prefix=layer_prefix,
+                prefix=prefix,
                 alt_stream=self.alt_stream,
             )
             source_slot = self._loop_alias_of.get(idx)
