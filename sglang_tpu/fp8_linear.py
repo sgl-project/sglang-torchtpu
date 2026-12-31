@@ -192,7 +192,7 @@ def _set_channelwise_fp8_weight(
         max=dtype_max,
     ).to(dtype)
 
-    if True and qweight.shape[1] % 128 == 0 and qweight.shape[0] % 128 != 0:
+    if qweight.shape[1] % 128 == 0 and qweight.shape[0] % 128 != 0:
         n_orig = qweight.shape[0]
         n_pad = ((n_orig + 127) // 128) * 128
         pad_n = n_pad - n_orig
