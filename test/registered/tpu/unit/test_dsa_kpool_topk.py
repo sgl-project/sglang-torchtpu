@@ -268,6 +268,24 @@ class TestKpoolIndexerStep(CustomTestCase):
                             np.testing.assert_array_equal(
                                 np.asarray(pooled_r), np.asarray(pooled_next)
                             )
+                            # The attention token split expands its own slice.
+                            window = kp.kpool_expand_rows(
+                                picked,
+                                kv_lens,
+                                cu,
+                                dist,
+                                topk=topk,
+                                kpool=KPOOL,
+                                out_width=width,
+                                row_start=jnp.asarray([rank * rows], jnp.int32),
+                            )
+                            want = full[rank * rows : (rank + 1) * rows]
+                            np.testing.assert_array_equal(
+                                np.asarray(window)[: len(want)], want
+                            )
+                            np.testing.assert_array_equal(
+                                np.asarray(window)[len(want) :], -1
+                            )
                             slices.append(np.asarray(picked))
                         picked = np.concatenate(slices)
                         np.testing.assert_array_equal(picked[tokens:], -1)

@@ -54,6 +54,7 @@ def _backend(tp, *, pages_per_seq=1089, qblock_op=True, split=True, dqs=1):
     backend._idx_split_min_tokens = max(1024, 32 * tp)
     backend._attn_split_world = tp if split else 0
     backend._prefill_op = object() if qblock_op else None
+    backend._kpool = 1
     backend._dcp = 1
     backend.page_size = 128
     backend.forward_metadata = SimpleNamespace(
@@ -114,25 +115,81 @@ class TestAttentionSplitRowsQblockGate(CustomTestCase):
         self.assertEqual(_rows(backend, 4096), 128)
 
 
+@unittest.skipUnless(_HAS_JAX, "requires JAX")
+class TestPooledAttentionSplitRowsQblockGate(CustomTestCase):
+    def test_gate(self):
+        # GLM-5.3-Flash (kpool 4, rows 2176 wide) at TP8.
+        def pooled(pages_per_seq, qblock_op=True):
+            backend = _backend(8, pages_per_seq=pages_per_seq, qblock_op=qblock_op)
+            backend._kpool, backend._kpool_width = 4, 2176
+            return backend
+
+        # 1M context (8192 pages): the q-block kernel never takes these.
+        self.assertEqual(_rows(pooled(8192), 4096), 512)
+        # 64 pages (8K context): it attends them, unless the flag is off.
+        self.assertEqual(_rows(pooled(64), 4096), 0)
+        self.assertEqual(_rows(pooled(64, qblock_op=False), 4096), 512)
+
+
 class TestAttentionSplitNeedsTheIndexerSplit(CustomTestCase):
-    def test_flag_without_a_plain_indexer_split_raises(self):
+    def _init(self, backend, **patches):
         from sglang_tpu.envs import envs as tpu_envs
 
-        # Attention TP 1 (no indexer split), and the pooled indexer's split.
-        for kpool, group, size in ((1, None, 1), (4, SimpleNamespace(), 4)):
-            backend = _backend(size)
-            backend._kpool, backend._idx_split_group = kpool, group
-            with (
-                tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.override(True),
-                mock.patch("torch.distributed.get_world_size", return_value=4),
-                mock.patch("torch.distributed.get_rank", return_value=0),
-                mock.patch(
-                    "sglang.srt.runtime_context.get_parallel",
-                    return_value=SimpleNamespace(attn_tp_rank=0),
-                ),
-            ):
-                with self.assertRaisesRegex(RuntimeError, "plain DSA"):
-                    backend._init_attention_token_split()
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.override(True),
+            mock.patch("torch.distributed.get_world_size", return_value=4),
+            mock.patch("torch.distributed.get_rank", return_value=0),
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_tp_rank=0),
+            ),
+            mock.patch(
+                "sglang_tpu.oneshot_collectives.get_oneshot_all_to_all_op",
+                lambda world_size: None,
+            ),
+            mock.patch(
+                "sglang_tpu.attention_pallas_mla_sparse."
+                "_build_pallas_sparse_mla_kernel_op",
+                patches.get("build_window", mock.MagicMock()),
+            ),
+            mock.patch(
+                "sglang_tpu.attention_pallas_mla_sparse."
+                "build_dsa_kpool_expand_window_op",
+                patches.get("build_expand", mock.MagicMock()),
+            ),
+        ):
+            backend._init_attention_token_split()
+
+    def test_flag_without_the_indexer_split_raises(self):
+        # Attention TP 1: no indexer split to take rows from.
+        for kpool in (1, 4):
+            backend = _backend(1)
+            backend._kpool, backend._idx_split_group = kpool, None
+            with self.assertRaisesRegex(RuntimeError, "indexer token split"):
+                self._init(backend)
+
+    def test_pooled_indexer_builds_its_window_ops(self):
+        # GLM-5.3-Flash: pooled indexer (kpool 4), no rope.
+        backend = _backend(4)
+        backend._kpool, backend._zero_rope = 4, True
+        build_window, build_expand = mock.MagicMock(), mock.MagicMock()
+        self._init(backend, build_window=build_window, build_expand=build_expand)
+        self.assertEqual(backend._attn_split_world, 4)
+        build_window.assert_called_once_with(
+            gather_chunk_tokens=256, zero_rope=True, window=True
+        )
+        build_expand.assert_called_once_with()
+        self.assertIs(backend._kpool_expand_window_op, build_expand.return_value)
+
+    def test_plain_indexer_keeps_its_window_op(self):
+        backend = _backend(4)
+        backend._kpool, backend._zero_rope = 1, False
+        build_window, build_expand = mock.MagicMock(), mock.MagicMock()
+        self._init(backend, build_window=build_window, build_expand=build_expand)
+        build_window.assert_called_once_with(
+            gather_chunk_tokens=None, zero_rope=False, window=True
+        )
+        build_expand.assert_not_called()
 
 
 class TestIndexTopkKeepsLocalRows(CustomTestCase):
@@ -169,6 +226,58 @@ class TestIndexTopkKeepsLocalRows(CustomTestCase):
         all_reduce.assert_called_once()
         self.assertEqual(tuple(out.shape), (2048, 16))
         self.assertTrue(torch.equal(out[512:1024], local))  # rank 1's slot
+
+
+class TestPooledIndexTopkKeepsLocalRows(CustomTestCase):
+    def _index_topk_kpool(self, attention_split):
+        # GLM-5.3-Flash at T=4096, TP8: 512 rows per rank, 512 picked pools.
+        backend = _backend(8, split=attention_split, qblock_op=False)
+        backend._kpool, backend._topk, backend._kpool_width = 4, 2048, 2176
+        backend.raw_ring_pages_cnt = 0
+        backend.forward_metadata.kv_lens = torch.zeros(8, dtype=torch.int32)
+        local = torch.arange(512 * 512, dtype=torch.int32).view(512, 512)
+        backend._index_topk_split_op = mock.MagicMock(return_value=local)
+        backend._idx_split_group.all_reduce = mock.MagicMock(side_effect=lambda t: t)
+        backend._kpool_expand_op = mock.MagicMock(name="expand")
+        backend._kpool_expand_window_op = mock.MagicMock(name="expand_window")
+        backend.token_to_kv_pool = mock.MagicMock()
+        backend._kv_lens = lambda forward_batch: torch.zeros(8, dtype=torch.int32)
+        with mock.patch(
+            "sglang.srt.layers.dp_attention._rank_tensor",
+            lambda axis, device: torch.tensor(3),
+        ):
+            out = backend.index_topk_kpool(
+                forward_batch=SimpleNamespace(forward_mode=_Mode()),
+                layer_id=0,
+                query=torch.zeros(4096, 32, 128),
+                key=torch.zeros(4096, 128),
+                gate=torch.zeros(4096, 128),
+                head_weights=torch.zeros(4096, 32),
+                ape=torch.zeros(4, 128),
+                weight_scale=1.0,
+                kpool=4,
+            )
+        return out, local, backend
+
+    def test_split_expands_this_ranks_rows(self):
+        out, local, backend = self._index_topk_kpool(attention_split=True)
+        window_op = backend._kpool_expand_window_op
+        self.assertIs(out, window_op.return_value)
+        args = window_op.call_args.args
+        self.assertIs(args[0], local)
+        self.assertEqual(args[4].tolist(), [3 * 512])  # row_start of rank 3
+        self.assertEqual(args[5:], (2048, 4, 2176))
+        backend._idx_split_group.all_reduce.assert_not_called()
+        backend._kpool_expand_op.assert_not_called()
+
+    def test_without_it_the_pools_are_assembled(self):
+        out, local, backend = self._index_topk_kpool(attention_split=False)
+        self.assertIs(out, backend._kpool_expand_op.return_value)
+        backend._idx_split_group.all_reduce.assert_called_once()
+        picked = backend._kpool_expand_op.call_args.args[0]
+        self.assertEqual(tuple(picked.shape), (4096, 512))
+        self.assertTrue(torch.equal(picked[1536:2048], local))  # rank 3's slot
+        backend._kpool_expand_window_op.assert_not_called()
 
 
 class _Ranks:
@@ -220,7 +329,7 @@ class TestForwardMlaTokenSplit(CustomTestCase):
     # ranks light; the layout code reads the widths from the tensors.
     NOPE, ROPE, TOPK = 16, 8, 16
 
-    def _run(self, world, num_tokens, cu_q_lens, heads=3):
+    def _run(self, world, num_tokens, cu_q_lens, heads=3, zero_rope=False):
         rows = _split_rows(num_tokens, world)
         g = torch.Generator().manual_seed(world * 10_000 + num_tokens)
         ql = [
@@ -247,6 +356,7 @@ class TestForwardMlaTokenSplit(CustomTestCase):
             )
             backend._attn_split_world = world
             backend._window_op = window_op
+            backend._zero_rope = zero_rope
             args = (ql[rank], qpe[rank]) + (None,) * 6 + (cu_q_lens, None, None)
             args += (0.1, 1.0, 1.0)
             local_topk = topk[rank * rows : (rank + 1) * rows]
@@ -275,7 +385,10 @@ class TestForwardMlaTokenSplit(CustomTestCase):
             with self.subTest(world=world, T=num_tokens, rank=rank):
                 # Its window, every rank's heads in rank order.
                 self.assertTrue(torch.equal(ql_w, all_ql[win].flatten(1, 2)))
-                self.assertTrue(torch.equal(qpe_w, all_qpe[win].flatten(1, 2)))
+                want_qpe = all_qpe[win].flatten(1, 2)
+                if zero_rope:  # the rope lane is not sent: zeros of the window
+                    want_qpe = torch.zeros_like(want_qpe)
+                self.assertTrue(torch.equal(qpe_w, want_qpe))
                 self.assertTrue(torch.equal(topk_w, topk[win]))
                 want_cu = (cu_q_lens - rank * rows).clamp(0, rows)
                 self.assertTrue(torch.equal(window_cu, want_cu.int()))
@@ -292,6 +405,16 @@ class TestForwardMlaTokenSplit(CustomTestCase):
         self._run(32, 4096, [0, 37, 1000, 4083, 4083, 4083, 4083, 4083, 4083])
         self._run(8, 4096, [0, 3000, 4096, 4096, 4096, 4096, 4096, 4096, 4096])
         self._run(4, 200, [0, 10, 170, 170, 170])
+
+    def test_zero_rope_layout(self):
+        # GLM-5.3-Flash: TP8, 8 heads per rank, no rope.
+        self._run(
+            8,
+            4096,
+            [0, 3000, 4096, 4096, 4096, 4096, 4096, 4096, 4096],
+            heads=8,
+            zero_rope=True,
+        )
 
 
 if __name__ == "__main__":

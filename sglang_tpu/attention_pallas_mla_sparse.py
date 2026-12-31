@@ -59,6 +59,7 @@ from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
     build_dsa_index_topk_split_op,
     build_dsa_kpool_expand_op,
+    build_dsa_kpool_expand_window_op,
     build_dsa_kpool_topk_op,
     build_dsa_kpool_topk_split_op,
     indexer_forward,
@@ -189,6 +190,7 @@ def _build_pallas_sparse_mla_kernel_op(
                 topk_indices,
                 sm_scale=sm_scale,
                 k_scale=k_scale,
+                **chunk_kwargs,
             )
         if qblock_kpool == 1:
             return sparse_mla_prefill_fused_tokens(
@@ -343,6 +345,10 @@ def _kpool_query_bound(metadata, *, num_tokens: int) -> int:
         return min(metadata.decode_query_size, num_tokens)
     return num_tokens
 
+
+# Query tokens per SparseCore gather chunk of the pooled-DSA window op
+# (attention token split), as its unsplit prefill op takes them.
+_WINDOW_GATHER_CHUNK_TOKENS = 256
 
 # Token split: fewer rows per rank than this would make the SparseCore top-k
 # pick a different partition than the unsplit call (_pick_partition depends
@@ -535,18 +541,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
         # The all-to-all addresses peers by mesh position, which is the global
         # rank (get_pallas_mesh is rank-aligned): the attention-TP group must be
-        # the whole world, in order. The pooled indexer has no local rows.
+        # the whole world, in order.
         world = dist.get_world_size()
         if (
-            self._kpool > 1
-            or self._idx_split_group is None
+            self._idx_split_group is None
             or self._idx_split_size != world
             or get_parallel().attn_tp_rank != dist.get_rank()
         ):
             raise RuntimeError(
-                "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT needs plain DSA "
-                "(index kpool 1) and an attention-TP group that spans the "
-                "world in rank order."
+                "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT needs the DSA indexer "
+                "token split over an attention-TP group that spans the world "
+                "in rank order."
             )
         if self._dcp > 1:
             raise RuntimeError(
@@ -557,7 +562,15 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
 
         get_oneshot_all_to_all_op(world)  # build before torch.compile traces
-        self._window_op = _build_pallas_sparse_mla_kernel_op(window=True)
+        gather_chunk_tokens = None  # plain DSA: the kernel's default chunk
+        if self._kpool > 1:
+            gather_chunk_tokens = _WINDOW_GATHER_CHUNK_TOKENS
+            self._kpool_expand_window_op = build_dsa_kpool_expand_window_op()
+        self._window_op = _build_pallas_sparse_mla_kernel_op(
+            gather_chunk_tokens=gather_chunk_tokens,
+            zero_rope=self._zero_rope,
+            window=True,
+        )
         self._attn_split_world = world
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -698,6 +711,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if self._prefill_op is None:
             return False
         from sglang_tpu.attention.pallas.mla_sparse_fused import (
+            qblock_kpool_supported,
             qblock_tokens_supported,
         )
 
@@ -705,6 +719,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         pages_per_seq = metadata.page_indices.shape[0] // (
             metadata.cu_q_lens.shape[0] - 1
         )
+        if self._kpool > 1:
+            # Shapes only: a batch whose query block does not fit VMEM also
+            # stays unsplit, on the per-query kernel.
+            return qblock_kpool_supported(
+                num_tokens,
+                pages_per_seq,
+                self.page_size,
+                kpool=self._kpool,
+                topk_width=self._kpool_width,
+            )
         return qblock_tokens_supported(num_tokens, pages_per_seq, self.page_size)
 
     def _build_kernel_op(self):
@@ -1127,6 +1151,19 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             split_rows,
             raw_ring_pages_cnt,
         )  # i32[split_rows, topk // kpool]
+        if self._attention_split_rows(forward_batch, num_tokens):
+            # The attention token split attends this rank's window with these
+            # rows; no other rank needs them.
+            return self._kpool_expand_window_op(
+                local_picked,
+                kv_lens,
+                metadata.cu_q_lens,
+                metadata.distribution,
+                row_start,
+                self._topk,
+                kpool,
+                self._kpool_width,
+            )
         picked = _assemble_split_rows(
             local_picked, rank, self._idx_split_size, self._idx_split_group.all_reduce
         )
@@ -1463,19 +1500,24 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         num_tokens, heads, nope = ql_nope.shape
         world = self._attn_split_world
         # Send block j = window j's tokens: [world, rows * heads * (512 + 64)].
-        q = torch.cat([ql_nope, q_pe], dim=-1)
+        # A zero rope lane stays home: the window op gets zeros of its own.
+        q = ql_nope if self._zero_rope else torch.cat([ql_nope, q_pe], dim=-1)
         if world * rows != num_tokens:
             q = torch.nn.functional.pad(q, (0, 0, 0, 0, 0, world * rows - num_tokens))
         q = oneshot_all_to_all(q.reshape(world, -1), world_size=world)
-        # Received block i = rank i's heads: [rows, world * heads, 512 + 64].
+        # Received block i = rank i's heads: [rows, world * heads, 512 (+ 64)].
         q = q.view(world, rows, heads, -1).transpose(0, 1)
         q = q.reshape(rows, world * heads, -1)
+        if self._zero_rope:
+            window_q_pe = q.new_zeros(rows, world * heads, q_pe.shape[-1])
+        else:
+            window_q_pe = q[..., nope:].contiguous()
         # The window's own cu_q_lens: each request's tokens inside the window.
         rank = _rank_tensor("attn_tp", q.device)
         window_cu_q_lens = (cu_q_lens - rank * rows).clamp(0, rows).to(torch.int32)
         out = self._window_op(
             q[..., :nope].contiguous(),
-            q[..., nope:].contiguous(),
+            window_q_pe,
             *args[2:9],
             window_cu_q_lens,  # in the cu_kv_lens slot
             *args[10:],

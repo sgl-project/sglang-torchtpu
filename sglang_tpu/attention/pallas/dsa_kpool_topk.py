@@ -103,10 +103,15 @@ def quantize_ue8m0(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     return q, scale, scale_byte
 
 
-def _token_rows(kv_lens, cu_q_lens, distribution, num_tokens):
-    """Per token: request index, position in its sequence, and whether it is real."""
+def _token_rows(kv_lens, cu_q_lens, distribution, num_tokens, row_start=None):
+    """Per token: request index, position in its sequence, and whether it is real.
+
+    ``row_start`` (i32[1]) offsets the rows: batch tokens ``[row_start,
+    row_start + num_tokens)``; rows past the batch are not real."""
     num_reqs = distribution[2]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    if row_start is not None:
+        tok = tok + row_start.reshape(())
     req = jnp.searchsorted(cu_q_lens[1:], tok, side="right").astype(jnp.int32)
     req = jnp.minimum(req, kv_lens.shape[0] - 1)
     q_len = cu_q_lens[req + 1] - cu_q_lens[req]
@@ -661,10 +666,17 @@ def kpool_expand_rows(
     topk: int,
     kpool: int,
     out_width: int = 0,
+    row_start: jax.Array | None = None,  # i32[1]; batch row of picked's row 0
 ) -> jax.Array:
     """The token rows of ``kpool_indexer_step`` from the pools its token split
-    picked, put together over the ranks (``row_count``)."""
-    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, picked.shape[0])
+    picked, put together over the ranks (``row_count``).
+
+    With ``row_start``, ``picked`` is one rank's slice (rows ``[row_start,
+    row_start + len(picked))`` of the batch, as the split op returned them),
+    and so are the rows returned (DSA attention token split)."""
+    _, pos, valid = _token_rows(
+        kv_lens, cu_q_lens, distribution, picked.shape[0], row_start=row_start
+    )
     return expand_picked(
         picked, pos, valid, topk=topk, kpool=kpool, out_width=out_width
     )

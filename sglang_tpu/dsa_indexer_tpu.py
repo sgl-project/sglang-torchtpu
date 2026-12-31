@@ -35,6 +35,7 @@ _PALLAS_DSA_INDEX_TOPK_OP = None
 _PALLAS_DSA_KPOOL_TOPK_OP = None
 _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_OP = None
+_PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP = None
 
 
 def build_dsa_index_topk_op():
@@ -789,6 +790,93 @@ def build_dsa_kpool_expand_op():
     custom_op.register_fake(_fake_impl)
 
     _PALLAS_DSA_KPOOL_EXPAND_OP = custom_op
+    return custom_op
+
+
+def build_dsa_kpool_expand_window_op():
+    """Register ``kpool_expand_rows`` of one rank's slice as a torch custom op,
+    once: the pooled indexer's last step under the DSA attention token split,
+    where each rank expands only the rows it scored and attends them."""
+    global _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP
+    if _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP is not None:
+        return _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP
+
+    import jax  # noqa: F401  (force loud failure if JAX is missing)
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.dsa_kpool_topk import kpool_expand_rows
+
+    op_name = "sglang_tpu_pallas::dsa_kpool_expand_window"
+
+    def _wrapped(
+        picked: jax.Array,
+        kv_lens: jax.Array,
+        cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        row_start: jax.Array,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ) -> jax.Array:
+        return kpool_expand_rows(
+            picked,
+            kv_lens,
+            cu_q_lens,
+            distribution,
+            topk=topk,
+            kpool=kpool,
+            out_width=out_width,
+            row_start=row_start,
+        )
+
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped,
+        name=f"jax_{op_name}",
+        static_argnums=argnums(_wrapped, "topk", "kpool", "out_width"),
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
+    def custom_op(
+        picked: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        row_start: torch.Tensor,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            return jax_kernel(
+                picked,
+                kv_lens,
+                cu_q_lens,
+                distribution,
+                row_start,
+                topk,
+                kpool,
+                out_width,
+            )
+
+    def _fake_impl(
+        picked: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        row_start: torch.Tensor,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ):
+        width = max(out_width, topk + kpool - 1)
+        return torch.empty(
+            (picked.shape[0], width), dtype=torch.int32, device=picked.device
+        )
+
+    custom_op.register_fake(_fake_impl)
+
+    _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP = custom_op
     return custom_op
 
 
