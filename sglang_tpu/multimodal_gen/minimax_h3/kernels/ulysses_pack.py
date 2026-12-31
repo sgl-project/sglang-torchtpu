@@ -9,7 +9,8 @@ group: group ``g``'s buffer is ``[ranks, lead + 3 * heads_g, rows, 128]``,
 rank ``w``'s heads of the group as q, k, v parts after ``lead`` empty parts
 (where the caller writes another group's attention output before the
 exchange). Every part is a contiguous ``[rows, 128]`` run, which the
-attention kernel streams from as fast as from its own arrays. Replaces the
+attention kernel streams from as fast as from its own arrays. For tiles crossing ranks, row-major packs put parts in adjacent column
+blocks instead: [ranks, rows, parts * 128]. Replaces the
 strided head gathers and relayout copies XLA emits for the same pack.
 """
 
@@ -33,7 +34,7 @@ def _rotation_matrix(head_dim: int, rot_dim: int):
     return p
 
 
-def _kernel(*refs, eps, groups, lead):
+def _kernel(*refs, eps, groups, lead, row_major=False):
     import jax
     import jax.numpy as jnp
 
@@ -74,9 +75,19 @@ def _kernel(*refs, eps, groups, lead):
         out_ref = out_refs[g]
         for j in range(size):
             at = lead[g] + 3 * j
-            out_ref[at] = norm_rope(q_refs[head][...], qw)
-            out_ref[at + 1] = norm_rope(k_refs[head][...], kw)
-            out_ref[at + 2] = v_refs[head][...]
+            q = norm_rope(q_refs[head][...], qw)
+            k = norm_rope(k_refs[head][...], kw)
+            v = v_refs[head][...]
+            if row_major:
+                d = HEAD_DIM
+                col = at * d
+                out_ref[:, col : col + d] = q
+                out_ref[:, col + d : col + 2 * d] = k
+                out_ref[:, col + 2 * d : col + 3 * d] = v
+            else:
+                out_ref[at] = q
+                out_ref[at + 1] = k
+                out_ref[at + 2] = v
             head += 1
 
 
@@ -93,6 +104,7 @@ def qknorm_rope_pack_jax(
     block_rows=256,
     heads_per_rank=None,
     first_head=0,
+    row_major=False,
 ):
     """``qkv [rows, 3 * ranks * hl * 128]`` bf16 -> one buffer per group.
 
@@ -139,12 +151,30 @@ def qknorm_rope_pack_jax(
     w_spec = pl.BlockSpec((8, d), lambda i, w: (0, 0))
     rot_spec = pl.BlockSpec((d, d), lambda i, w: (0, 0))
     parts = [lead[g] + 3 * size for g, size in enumerate(groups)]
-    out_specs = [
-        pl.BlockSpec((None, n, block_rows, d), lambda i, w: (w, 0, i, 0)) for n in parts
-    ]
-    out_shape = [jax.ShapeDtypeStruct((ranks, n, rows, d), qkv.dtype) for n in parts]
+    if row_major:
+        out_specs = [
+            pl.BlockSpec((None, block_rows, n * d), lambda i, w: (w, i, 0))
+            for n in parts
+        ]
+        out_shape = [
+            jax.ShapeDtypeStruct((ranks, rows, n * d), qkv.dtype) for n in parts
+        ]
+    else:
+        out_specs = [
+            pl.BlockSpec((None, n, block_rows, d), lambda i, w: (w, 0, i, 0))
+            for n in parts
+        ]
+        out_shape = [
+            jax.ShapeDtypeStruct((ranks, n, rows, d), qkv.dtype) for n in parts
+        ]
     return pl.pallas_call(
-        functools.partial(_kernel, eps=eps, groups=tuple(groups), lead=tuple(lead)),
+        functools.partial(
+            _kernel,
+            eps=eps,
+            groups=tuple(groups),
+            lead=tuple(lead),
+            row_major=row_major,
+        ),
         grid=(pl.cdiv(rows, block_rows), ranks),
         in_specs=in_specs + [w_spec, w_spec, row_spec, row_spec, rot_spec],
         out_specs=out_specs,
@@ -244,6 +274,7 @@ def ensure_op(groups: int):
             heads_per_group: int,
             lead: int,
             first_group: int,
+            row_major: int,
         ):
             heads = qkv.shape[1] // (3 * ranks * HEAD_DIM)
             sizes, blocks = group_layout(heads, heads_per_group, lead)
@@ -266,6 +297,7 @@ def ensure_op(groups: int):
                     ),
                     heads_per_rank=heads,
                     first_head=sum(sizes[:first_group]),
+                    row_major=bool(row_major),
                 )
             )
 
@@ -281,12 +313,15 @@ def ensure_op(groups: int):
             heads_per_group,
             lead,
             first_group,
+            row_major,
         ):
             heads = qkv.shape[1] // (3 * ranks * HEAD_DIM)
             sizes, blocks = group_layout(heads, heads_per_group, lead)
             sel = slice(first_group, first_group + groups)
             return tuple(
-                qkv.new_empty((ranks, b + 3 * n, qkv.shape[0], HEAD_DIM))
+                qkv.new_empty((ranks, qkv.shape[0], (b + 3 * n) * HEAD_DIM))
+                if row_major
+                else qkv.new_empty((ranks, b + 3 * n, qkv.shape[0], HEAD_DIM))
                 for n, b in zip(sizes[sel], blocks[sel])
             )
 

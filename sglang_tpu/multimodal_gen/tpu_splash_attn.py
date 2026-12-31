@@ -339,6 +339,7 @@ def _flash_call(
     block_sizes: tuple[int, int, int] | None = None,
     cost_estimate=None,
     parts_in: tuple[int, int] | None = None,
+    row_parts_col: int | None = None,
 ):
     """``pallas_call`` of the flash kernel over ``[rows, S, D]`` arrays.
 
@@ -363,6 +364,8 @@ def _flash_call(
     - ``cost_estimate``: a ``pl.CostEstimate`` for XLA's scheduler, which
       otherwise sees the kernel as free and keeps no collective in flight
       across it.
+    - ``row_parts_col``: read Q/K/V column blocks of one flat row-major
+      exchange buffer. Output rows remain dense.
     - ``parts_in = (col, shard_rows)`` (``rows_in`` only): q, k and v are one
       ``[W, P, shard_rows, D]`` array, passed three times, whose sequence row
       ``w * shard_rows + r`` of head ``h`` is ``[w, col + 3h + (0, 1, 2), r]``
@@ -811,6 +814,8 @@ def _flash_call(
         q_per_shard, kv_per_shard = shard_rows // block_q, shard_rows // block_kv
 
     def q_index(h, i, j, *_):
+        if row_parts_col is not None:
+            return i, row_parts_col + 3 * h
         if parts_in is not None:
             return (i // q_per_shard, parts_col + 3 * h, i % q_per_shard, 0)
         return (i, h) if rows_in else (h, i, 0)
@@ -830,6 +835,8 @@ def _flash_call(
             row, j = row + scalars[0][0], jnp.minimum(j, last)
         if parts_in is not None:
             return (j // kv_per_shard, parts_col + 3 * row + part, j % kv_per_shard, 0)
+        if row_parts_col is not None:
+            return j, row_parts_col + 3 * row + part
         return (j, row) if rows_in else (row, j, 0)
 
     def lse_index(h, i, j, *_):
@@ -1035,6 +1042,17 @@ def _live_length_cost(q_seq: int, kv_seq: int, head_dim: int, num_heads: int):
     )
 
 
+def _copy_path_pad(seq: int) -> int:
+    """Extra rows for a whole KV block only when padding preserves the tiles."""
+    blocks, lazy, rows = _live_length_kernel(seq, seq)
+    if not lazy or rows != seq or seq <= _LIVE_LENGTH_PAD_MIN_SEQ:
+        return 0
+    padded = _round_up(seq, blocks[1])
+    if padded == seq or _live_length_kernel(padded, padded)[0] != blocks:
+        return 0
+    return padded - seq
+
+
 def _live_length_parts_fit(shards: int, shard_rows: int) -> bool:
     """Whether :func:`_flash_attention_live_length_parts` takes ``shards``
     runs of ``shard_rows`` rows: the live-length kernel runs over exactly
@@ -1055,9 +1073,49 @@ def _flash_attention_live_length_parts(qkv, live, scale, num_heads, col):
     ``qkv`` is ``[W, P, R, 128]`` with sequence row ``w * R + r``; head ``h``'s
     q, k and v are parts ``col + 3h``, ``col + 3h + 1`` and ``col + 3h + 2``
     (e.g. a Ulysses exchange buffer, read in place). Returns ``[W, num_heads,
-    R, 128]``. Needs :func:`_live_length_parts_fit` of ``(W, R)``.
+    R, 128]``. This layout requires :func:`_live_length_parts_fit`.
+    Single-head calls also accept ``[W, R, P * 128]`` across rank boundaries.
     """
     import jax.numpy as jnp
+
+    if qkv.ndim == 3:
+        # [W, R, P * 128]: adjacent ranks form one sequence, even when
+        # a BlockSpec window crosses a rank boundary.
+        shards, shard_rows, width = qkv.shape
+        seq = shards * shard_rows
+        blocks, lazy, logical = _live_length_kernel(seq, seq)
+        if (
+            num_heads != 1
+            or shard_rows % 16
+            or blocks is None
+            or width != (col + 3) * 128
+        ):
+            raise ValueError(
+                f"Invalid row-major exchange: {qkv.shape}, {num_heads=}, {col=}"
+            )
+        # Match the copy path's whole-block KV walk. Mosaic clips the
+        # physical edge; live masks missing keys and q_seq bounds redo flags.
+        logical += _copy_path_pad(seq)
+        call = _flash_call(
+            seq,
+            logical,
+            128,
+            scale,
+            num_rows=1,
+            heads=1,
+            kv_heads=1,
+            out_dtype=qkv.dtype,
+            runtime_kv=True,
+            rows_in=True,
+            lazy_offset=lazy,
+            block_sizes=blocks,
+            row_parts_col=col,
+            cost_estimate=_live_length_cost(logical, logical, 128, 1),
+        )
+        rows = qkv.reshape(seq, width)
+        live = jnp.minimum(live.astype(jnp.int32).reshape(1), seq)
+        info = jnp.concatenate([jnp.zeros_like(live), live])
+        return call(info, rows, rows, rows).reshape(shards, 1, shard_rows, 128)
 
     shards, _, shard_rows, head_dim = qkv.shape
     seq = shards * shard_rows
@@ -1268,6 +1326,8 @@ def _register_ops() -> None:
                 return q.new_empty(q.shape)
 
             def flash_live_length_parts_fake(qkv, live, scale, num_heads, col):
+                if qkv.dim() == 3:
+                    return qkv.new_empty((qkv.shape[0], 1, qkv.shape[1], 128))
                 shards, _, shard_rows, head_dim = qkv.shape
                 return qkv.new_empty((shards, num_heads, shard_rows, head_dim))
 
