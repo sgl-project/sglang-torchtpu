@@ -132,7 +132,7 @@ from sglang_tpu.hooks.raiden_trace_request_ids import (
 )
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
-    skip_readback_without_host_cache,
+    read_routed_experts_on_forward_end,
 )
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
@@ -182,7 +182,7 @@ HOOKS: list[tuple] = [
     ),
     (
         "sglang.srt.state_capturer.routed_experts.RoutedExpertsCapturer.on_forward_end",
-        skip_readback_without_host_cache,
+        read_routed_experts_on_forward_end,
         HookType.AROUND,
     ),
     (
