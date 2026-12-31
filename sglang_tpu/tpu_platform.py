@@ -1671,6 +1671,7 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
         from sglang_tpu.qsa_dense import apply_dense_qsa_policy
+        from sglang_tpu.rl.online_fp4_moe import validate_online_fp4_experts_args
 
         register_tpu_dsv4_resolution_hooks()
 
@@ -1698,6 +1699,12 @@ class TpuSRTPlatform(SRTPlatform):
             max_queued_requests=cfg.max_queued_requests,
         )
         _validate_kv_checksum(cfg.disaggregation_enable_kv_checksum)
+        # The field defaults, so a partial record (a unit-test fixture) resolves
+        # like an unset flag instead of failing on the missing attribute.
+        validate_online_fp4_experts_args(
+            quantization=getattr(cfg, "quantization", None),
+            tpu_fp8_runtime=getattr(cfg, "tpu_fp8_runtime", "channelwise"),
+        )
 
         # Under Ray the slicebuilder/topology env is built per-rank after the
         # cluster's real node IPs are discovered (multihost: per-actor from Ray

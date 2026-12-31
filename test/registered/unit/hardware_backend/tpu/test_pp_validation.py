@@ -75,6 +75,8 @@ def _args(**overrides):
         tpu_compile_tracer="dynamo",
         nnodes=1,
         enable_page_major_kv_layout=False,
+        quantization=None,
+        tpu_fp8_runtime="channelwise",
         enable_unified_memory=False,
     )
     defaults.update(overrides)
