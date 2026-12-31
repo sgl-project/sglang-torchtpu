@@ -9,10 +9,10 @@ import pytest
 import torch
 import torch_tpu  # noqa: F401
 
-from sglang.srt.compilation import compiled_op as compiled_op_module
-from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang_tpu.compilation import compiled_op as compiled_op_module
+from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.experimental.speculative.spec_ops import (
     accept_real_draft_step,
     accept_real_draft_top_k_step,

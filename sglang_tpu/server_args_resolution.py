@@ -31,7 +31,6 @@ def _handle_tpu_kimi_kda_spec_defaults(
     """
     from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.runtime_context import get_platform
-    from sglang_tpu.experimental import experimental_spec_enabled
 
     cfg = resolving_view(server_args)
     if not get_platform().is_tpu or cfg.speculative_algorithm is None:
@@ -40,10 +39,7 @@ def _handle_tpu_kimi_kda_spec_defaults(
     # TpuBlockSpecWorker verifies DSPARK/DFLASH on the TPU KDA checkpoint path;
     # skipping `previous` in this same handler keeps the exemption and the GPU
     # verify-backend pin skip atomic.
-    if (
-        cfg.speculative_algorithm in ("DSPARK", "DFLASH")
-        and experimental_spec_enabled()
-    ):
+    if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
         return
     # No KDA target-verify path on TPU to populate intermediate_ssm.
     raise ValueError(

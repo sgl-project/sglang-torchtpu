@@ -25,7 +25,6 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.compiled_forward_shim import in_model_forward_active
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
-from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.compilation.chain_compile_policy import (
     TpuChainSpecDecodeCompilePolicyMixin,
@@ -260,22 +259,20 @@ class TestExperimentalEagle3(CustomTestCase):
             patch(f"{selection}.model_parallel_is_initialized", return_value=True),
             patch(f"{selection}.get_parallel", return_value=last_stage),
         ):
-            with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-                self.assertIs(
-                    platform.get_speculative_worker_cls("EAGLE3"), TpuChainSpecWorker
-                )
-                # EAGLE is MTP (core resolves NEXTN to it), served by the chain worker.
-                self.assertIs(
-                    platform.get_speculative_worker_cls("EAGLE"), TpuChainSpecWorker
-                )
+            self.assertIs(
+                platform.get_speculative_worker_cls("EAGLE3"), TpuChainSpecWorker
+            )
+            # EAGLE is MTP (core resolves NEXTN to it), served by the chain worker.
+            self.assertIs(
+                platform.get_speculative_worker_cls("EAGLE"), TpuChainSpecWorker
+            )
             with (
                 envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+                self.assertRaisesRegex(
+                    ValueError, "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0"
+                ),
             ):
-                # Off the flag, core's EAGLE driver with TPU draft execution.
-                self.assertIs(
-                    platform.get_speculative_worker_cls("EAGLE3"), TpuEagleWorker
-                )
+                platform.get_speculative_worker_cls("EAGLE3")
 
     def test_dp_ranks_agree_on_a_bucket_the_draft_padding_keeps(self):
         """Every DP rank derives the same decode bucket from the synced sizes, equal

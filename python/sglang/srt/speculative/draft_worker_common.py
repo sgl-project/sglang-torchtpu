@@ -14,6 +14,7 @@ from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attention_backends, get_platform, get_spec
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -23,8 +24,6 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-from sglang.srt.utils import is_tpu
-
 logger = logging.getLogger(__name__)
 
 
@@ -33,6 +32,22 @@ class DraftWorkerBundle(msgspec.Struct, frozen=True):
     draft_model_runner: ModelRunner
     draft_model: torch.nn.Module
     resolved_attention_backend: str
+
+
+def _draft_algorithm_name(algo_label: Optional[str]) -> str:
+    return algo_label or getattr(get_spec(), "speculative_algorithm", None) or "DFLASH"
+
+
+def _platform_fallback_draft_attention_backend(algo_label: Optional[str]) -> str:
+    if current_platform.is_out_of_tree():
+        try:
+            return current_platform.get_default_speculative_draft_attention_backend(
+                _draft_algorithm_name(algo_label)
+            )
+        except NotImplementedError:
+            pass
+    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
+    return "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
 
 
 def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) -> str:
@@ -45,23 +60,20 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     back to the platform default, with a warning when ``algo_label`` names the
     caller.
     """
-    # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-    platform_fallback = (
-        "pallas_tpu_rpa_v3"
-        if is_tpu()
-        else (
-            "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
-        )
-    )
     draft_backend = get_spec().speculative_draft_attention_backend
     if draft_backend is None:
         draft_backend, _ = attention_backends()
     if draft_backend is None:
-        return platform_fallback
+        return _platform_fallback_draft_attention_backend(algo_label)
     if algo_label == "DFLASH" and draft_backend in DFLASH_MLA_ONLY_DRAFT_BACKENDS:
         return draft_backend
-    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES:
-        fallback = platform_fallback
+    if draft_backend not in DRAFT_ATTENTION_BACKEND_CHOICES and not (
+        current_platform.is_out_of_tree()
+        and current_platform.supports_speculative_draft_attention_backend(
+            _draft_algorithm_name(algo_label), draft_backend
+        )
+    ):
+        fallback = _platform_fallback_draft_attention_backend(algo_label)
         if algo_label is not None:
             logger.warning(
                 "%s draft worker only supports attention_backend in %s for now, "

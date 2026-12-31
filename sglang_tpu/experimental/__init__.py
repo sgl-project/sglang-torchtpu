@@ -59,27 +59,31 @@ def get_host_batch_padder() -> Callable[[int], int] | None:
 
 
 def experimental_spec_enabled() -> bool:
-    """Either flag opts in: host-staged metadata without a D2H copy is what this worker serves."""
-    return (
-        tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.get()
-        or tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.get()
-    )
+    """The TPU spec worker (TpuSpecWorker) is unconditional on TPU."""
+    if not tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.get():
+        raise ValueError(
+            "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0 is no longer supported: "
+            "the legacy EAGLEWorkerV2 and DFlashWorkerV2 TPU rollback paths have "
+            "been retired. Remove SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0 to "
+            "use TpuSpecWorker."
+        )
+    return True
 
 
 def is_experimental_spec_worker(spec_algorithm: SpeculativeAlgorithm) -> bool:
     """Whether DFLASH/DSPARK is served by sglang_tpu.experimental.TpuBlockSpecWorker."""
-    return spec_algorithm.is_dflash_family() and experimental_spec_enabled()
+    return spec_algorithm.is_dflash_family()
 
 
 def is_experimental_mtp(spec_algorithm: SpeculativeAlgorithm) -> bool:
     """Whether MTP is served by sglang_tpu.experimental.TpuChainSpecWorker."""
     # Core resolves NEXTN (MTP) to EAGLE; exact, since is_eagle() also matches EAGLE3.
-    return spec_algorithm == SpeculativeAlgorithm.EAGLE and experimental_spec_enabled()
+    return spec_algorithm == SpeculativeAlgorithm.EAGLE
 
 
 def is_experimental_eagle3(spec_algorithm: SpeculativeAlgorithm) -> bool:
     """Whether EAGLE3 is served by sglang_tpu.experimental.TpuChainSpecWorker."""
-    return spec_algorithm.is_eagle3() and experimental_spec_enabled()
+    return spec_algorithm.is_eagle3()
 
 
 def is_experimental_chain(spec_algorithm: SpeculativeAlgorithm) -> bool:

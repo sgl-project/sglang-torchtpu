@@ -47,12 +47,6 @@ from sglang_tpu.compilation.recompilation_checker import (
 from sglang_tpu.compilation.spec_decode_compile_policy import (
     BaseSpecDecodeCompilePolicyMixin,
 )
-from sglang_tpu.compilation.spec_decode_compile_policy_dflash import (
-    DFlashSpecDecodeCompilePolicyMixin,
-)
-from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
-    Eagle3SpecDecodeCompilePolicyMixin,
-)
 from sglang_tpu.compile_cache import (
     add_tpu_rank_assignment_to_compile_cache_key,
 )
@@ -77,25 +71,20 @@ if TYPE_CHECKING:
 def _spec_enabled(model_runner: ModelRunner) -> bool:
     """Whether this runner uses speculative decoding on TPU."""
     algo = model_runner.spec_algorithm
-    return (
-        (algo.is_eagle() and not algo.is_frozen_kv_mtp())
-        or algo.is_dflash()
-        or is_experimental_spec_worker(algo)
-    )
+    return is_experimental_chain(algo) or is_experimental_spec_worker(algo)
 
 
 def _resolve_spec_compile_policy_mixin(
     spec_algorithm: SpeculativeAlgorithm,
 ) -> type[BaseSpecDecodeCompilePolicyMixin]:
     """Resolve speculative compile policy mixin class based on algorithm."""
-    # Checked first: the experimental workers also serve DFLASH, MTP and EAGLE3.
     if is_experimental_chain(spec_algorithm):
         return TpuChainSpecDecodeCompilePolicyMixin
     if is_experimental_spec_worker(spec_algorithm):
         return TpuBlockSpecDecodeCompilePolicyMixin
-    if spec_algorithm.is_dflash():
-        return DFlashSpecDecodeCompilePolicyMixin
-    return Eagle3SpecDecodeCompilePolicyMixin
+    raise NotImplementedError(
+        f"Unsupported TPU speculative algorithm for compile policy: {spec_algorithm!r}."
+    )
 
 
 def _augment_spec_policy(policy_cls: type, model_runner: ModelRunner) -> type:

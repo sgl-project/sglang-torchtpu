@@ -13,7 +13,6 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.overlap_utils import FutureMap
 from sglang_tpu.future_map import TpuFutureMap
-from sglang_tpu.overlap_utils_tpu import _select_device_accept_cache_locs
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -104,24 +103,6 @@ class TestNonEagleRelay(CustomTestCase):
                         device_module.return_value.current_stream.return_value = None
                         future_map._resolve_spec_extras(batch)
                     self.assertEqual(draft_input.bonus_tokens.tolist(), [29])
-
-
-class TestDeviceAcceptCacheSelection(CustomTestCase):
-    def test_selects_window_from_accepted_length(self):
-        # Exercise every acceptance length, including both reservation edges,
-        # for short proposals as well as the original four-token window.
-        for width in (2, 3, 4):
-            with self.subTest(width=width):
-                candidates = torch.arange(2 * width - 1).repeat(width, 1)
-                actual = _select_device_accept_cache_locs(
-                    candidates,
-                    torch.arange(1, width + 1, dtype=torch.int32),
-                    width=width,
-                )
-                expected = torch.tensor(
-                    [list(range(start, start + width)) for start in range(width)]
-                )
-                self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":

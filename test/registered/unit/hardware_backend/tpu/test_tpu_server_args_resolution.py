@@ -195,25 +195,22 @@ class TestKimiHybridSpeculativeDecoding(_TpuResolveCase):
                             speculative_algorithm=algorithm,
                         )
 
-    def test_rejected_dflash_without_the_experimental_worker(self):
+    def test_retired_disable_experimental_flag_raises(self):
         with (
             tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            self.assertRaisesRegex(
+                ValueError, "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0"
+            ),
         ):
-            with self.assertRaisesRegex(ValueError, _KDA_REJECTION):
-                self.resolve(_KIMI_LINEAR, speculative_algorithm="DFLASH")
+            self.resolve(_KIMI_LINEAR, speculative_algorithm="DFLASH")
 
     def test_passthrough_wrapper_without_tpu_around_hook_never_pins_gpu_backends(self):
         """A tracing/BEFORE decorator on apply_kimi_k3_spec_backend_defaults
         must never trick the TPU handler into falling through to GPU pins."""
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-            self.assertRaisesRegex(ValueError, _KDA_REJECTION),
-        ):
+        with self.assertRaisesRegex(ValueError, _KDA_REJECTION):
             self.resolve(
                 _KIMI_LINEAR,
-                speculative_algorithm="DFLASH",
+                speculative_algorithm="EAGLE",
                 wrap_kimi_defaults=_passthrough_decorator,
             )
 
