@@ -70,6 +70,29 @@ class ResponsesRequestTestCase(CustomTestCase):
         self.assertEqual(request.tools[0].name, "lookup")
         self.assertTrue(request.tools[0].strict)
 
+    def test_function_tool_strict_null_accepted(self):
+        tool = {
+            "type": "function",
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"],
+            },
+        }
+        strict = {}
+        for value in (None, True, False):
+            request = ResponsesRequest(
+                model="x", input="hi", tools=[{**tool, "strict": value}]
+            )
+            strict[value] = request.tools[0].strict
+        omitted = ResponsesRequest(model="x", input="hi", tools=[tool])
+
+        self.assertEqual(strict, {None: None, True: True, False: False})
+        self.assertFalse(omitted.tools[0].strict)
+        echoed = _in_progress_response(omitted).model_dump()["tools"][0]
+        self.assertIsNone(echoed["strict"])
+
     def test_function_tool_requires_name(self):
         with self.assertRaises(ValueError):
             ResponsesRequest(
