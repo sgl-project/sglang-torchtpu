@@ -7,7 +7,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
-from sglang.srt.models import kimi_k3
+from sglang.srt.models import kimi_k3, kimi_k25_eagle3, kimi_linear
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     mla_absorbed_weight_layout,
@@ -19,6 +19,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.hooks.mla_weight_layout import tpu_mla_absorbed_weight_layout
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -62,16 +63,14 @@ class TestMlaAbsorbedWeightLayout(CustomTestCase):
         for heads in (1, 4):
             with self.subTest(heads=heads):
                 weight = _kv_b_weight(heads)
-                with patch.object(deepseek_weight_loader, "_is_tpu", True):
-                    w_kc, w_vc = mla_absorbed_weight_layout(*_split(weight))
+                w_kc, w_vc = tpu_mla_absorbed_weight_layout(*_split(weight))
                 self.assertEqual(w_kc.shape, (heads, NOPE, LORA))
                 self.assertEqual(w_vc.shape, (heads, LORA, V))
                 assert_owned_layout(self, w_kc, w_vc, weight)
 
     def test_other_platforms_keep_transposed_layout(self):
         weight = _kv_b_weight(4)
-        with patch.object(deepseek_weight_loader, "_is_tpu", False):
-            w_kc, w_vc = mla_absorbed_weight_layout(*_split(weight))
+        w_kc, w_vc = mla_absorbed_weight_layout(*_split(weight))
         self.assertEqual(w_kc.stride(), (NOPE * LORA, 1, NOPE))
         self.assertEqual(w_vc.stride(), (V * LORA, 1, LORA))
         ref_kc, ref_vc = _split(weight)
@@ -80,7 +79,7 @@ class TestMlaAbsorbedWeightLayout(CustomTestCase):
 
     def test_kimi_linear_and_eagle3_post_load(self):
         attn = _attn(4, seed=1)
-        kimi_linear = SimpleNamespace(
+        kimi_linear_model = SimpleNamespace(
             config=SimpleNamespace(full_attention_layer_ids=[0]),
             model=SimpleNamespace(
                 start_layer=0, end_layer=1, layers=[SimpleNamespace(self_attn=attn)]
@@ -90,8 +89,24 @@ class TestMlaAbsorbedWeightLayout(CustomTestCase):
         eagle3 = SimpleNamespace(
             model=SimpleNamespace(midlayer=SimpleNamespace(self_attn=draft_attn))
         )
-        with patch.object(deepseek_weight_loader, "_is_tpu", True):
-            KimiLinearForCausalLM.post_load_weights(kimi_linear)
+        with (
+            patch.object(
+                deepseek_weight_loader,
+                "mla_absorbed_weight_layout",
+                tpu_mla_absorbed_weight_layout,
+            ),
+            patch.object(
+                kimi_linear,
+                "mla_absorbed_weight_layout",
+                tpu_mla_absorbed_weight_layout,
+            ),
+            patch.object(
+                kimi_k25_eagle3,
+                "mla_absorbed_weight_layout",
+                tpu_mla_absorbed_weight_layout,
+            ),
+        ):
+            KimiLinearForCausalLM.post_load_weights(kimi_linear_model)
             Eagle3DeepseekV2ForCausalLM.post_load_weights(eagle3)
         for a in (attn, draft_attn):
             assert_owned_layout(self, a.w_kc, a.w_vc, a.kv_b_proj.weight)
@@ -145,10 +160,14 @@ class TestKimiK3MlaAbsorbedWeights(CustomTestCase):
         override = get_context().override_server_args(tp_size=1, device="cpu")
         override.install()
         cls.addClassCleanup(override.restore)
-        for module in (kimi_k3, deepseek_weight_loader):
-            tpu_flag = patch.object(module, "_is_tpu", True)
-            tpu_flag.start()
-            cls.addClassCleanup(tpu_flag.stop)
+        tpu_flag = patch.object(kimi_k3, "_is_tpu", True)
+        tpu_flag.start()
+        cls.addClassCleanup(tpu_flag.stop)
+        layout_hook = patch.object(
+            kimi_k3, "mla_absorbed_weight_layout", tpu_mla_absorbed_weight_layout
+        )
+        layout_hook.start()
+        cls.addClassCleanup(layout_hook.stop)
 
     def test_k3_post_load(self):
         config = _k3_tiny_config()

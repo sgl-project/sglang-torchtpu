@@ -12,6 +12,7 @@ from types import SimpleNamespace as NS
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.hooks.mla_weight_layout import tpu_mla_absorbed_weight_layout
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -48,14 +49,15 @@ class TestMlaBf16Weights(unittest.TestCase):
         g = dict(
             torch=torch,
             _is_cuda=False,
-            _is_tpu=True,
             _is_cpu=False,
             _is_musa=False,
             _is_xpu=False,
             _is_npu=False,
             _is_hip=False,
+            _is_sail=False,
             _is_fp8_fnuz=False,
             _use_aiter_gfx95=False,
+            current_platform=NS(supports_torch_compile=lambda: True),
             deep_gemm_wrapper=NS(ENABLE_JIT_DEEPGEMM=False, DEEPGEMM_BLACKWELL=False),
             should_deepgemm_weight_requant_ue8m0=lambda **kw: False,
             bind_or_assign=lambda old, new: new,
@@ -71,6 +73,7 @@ class TestMlaBf16Weights(unittest.TestCase):
             "post_load_weights",
         ]:
             exec(extract(loader, name), g)
+        core_mla_layout = g["mla_absorbed_weight_layout"]
         torch.manual_seed(91011)
         w = (torch.randn(1024, 512) * 25).to(torch.float8_e4m3fn)
         scales = torch.logspace(-4, -1, 32).reshape(8, 4)
@@ -79,7 +82,11 @@ class TestMlaBf16Weights(unittest.TestCase):
             ("mla_bf16", False),
             ("cuda_reference", True),
         ]:
-            g["_is_cuda"], g["_is_tpu"] = cuda, not cuda
+            g["_is_cuda"] = cuda
+            g["current_platform"] = NS(supports_torch_compile=lambda c=cuda: not c)
+            g["mla_absorbed_weight_layout"] = (
+                core_mla_layout if cuda else tpu_mla_absorbed_weight_layout
+            )
             attention = NS(
                 kv_b_proj=NS(
                     weight=w.clone(),

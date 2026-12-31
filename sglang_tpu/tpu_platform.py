@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type
@@ -38,6 +39,35 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = get_logger(__name__)
+
+
+def _isinstance_loaded(obj: object, module_name: str, class_name: str) -> bool:
+    """Check ``isinstance(obj, cls)`` without cold-importing unrelated model modules."""
+    mod = sys.modules.get(module_name)
+    if mod is None:
+        return False
+    cls = getattr(mod, class_name, None)
+    return isinstance(cls, type) and isinstance(obj, cls)
+
+
+def _bind_bailing_moe_v3_kda_weights(model: torch.nn.Module) -> None:
+    """Rebind Bailing-MoE-V3 KDA parameters after TPU weight materialization.
+
+    Post-load, never inside the compiled forward: TPU weight materialization
+    re-creates these parameters after ``__init__`` bound them onto
+    ``RadixLinearAttention``, so Dynamo/AOT would otherwise lift stale storages.
+    """
+    from sglang.srt.models.kimi_linear import KimiDeltaAttention
+
+    for layer in model.model.layers:
+        attention = getattr(layer, "attention", None)
+        if not isinstance(attention, KimiDeltaAttention):
+            continue
+        # Kernel contract is the squeezed [dim, K] view kimi_linear.__init__ binds.
+        attention.attn.conv_weights = attention.qkv_conv1d.weight.squeeze(1)
+        attention.attn.bias = attention.qkv_conv1d.bias
+        attention.attn.A_log = attention.A_log
+        attention.attn.dt_bias = attention.dt_bias
 
 
 def get_shared_slice_bootstrap() -> Any | None:
@@ -2413,9 +2443,15 @@ class TpuSRTPlatform(SRTPlatform):
         return False
 
     def process_model_after_loading(self, model: torch.nn.Module) -> None:
-        from sglang.srt.models.kimi_k3 import KimiK3LinearForCausalLM
+        if _isinstance_loaded(
+            model, "sglang.srt.models.bailing_moe_v3", "BailingMoeV3ForCausalLM"
+        ):
+            _bind_bailing_moe_v3_kda_weights(model)
+            return
 
-        if not isinstance(model, KimiK3LinearForCausalLM):
+        if not _isinstance_loaded(
+            model, "sglang.srt.models.kimi_k3", "KimiK3LinearForCausalLM"
+        ):
             return
         from sglang_tpu.hooks.attn_residual import prepare_attn_residual_kernel
         from sglang_tpu.kimi_k3.kda_weights import bind_packed_kda_weights
@@ -2436,6 +2472,64 @@ class TpuSRTPlatform(SRTPlatform):
         bind_logits_allreduce_gather(model)
         bind_logits_oneshot_gather(model)
         store_decode_params(model)
+
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        # VL wrappers whose compiled TPU boundary is the language model opt in
+        # to embedding decode/verify input_ids in-graph here rather than at
+        # class definition time.
+        qwen3_vl_mod = sys.modules.get("sglang.srt.models.qwen3_vl")
+        qwen3_vl_cls = (
+            getattr(qwen3_vl_mod, "Qwen3VLForConditionalGeneration", None)
+            if qwen3_vl_mod is not None
+            else None
+        )
+        if isinstance(qwen3_vl_cls, type) and isinstance(model, qwen3_vl_cls):
+            # Respect subclasses that explicitly opt out (e.g.
+            # Qwen4ExpForConditionalGeneration keeps decode on the embed
+            # routine for PLE prefetch / pinned-host n-gram embedding).
+            explicit_opt_out = any(
+                "decode_embeds_in_language_model" in base.__dict__
+                and not base.__dict__["decode_embeds_in_language_model"]
+                for base in type(model).__mro__
+                if base is not qwen3_vl_cls
+            )
+            if not explicit_opt_out:
+                model.decode_embeds_in_language_model = True
+        elif _isinstance_loaded(
+            model,
+            "sglang.srt.models.bailing_mm_v3",
+            "BailingMoeV3VLForConditionalGeneration",
+        ):
+            model.decode_embeds_in_language_model = True
+        elif _isinstance_loaded(
+            model, "sglang.srt.models.kimi_k25", "KimiK25ForConditionalGeneration"
+        ):
+            model.decode_embeds_in_language_model = True
+            model.text_prefill_in_language_model = True
+            model.serves_dp_attention = True
+
+        # TPU MoE runners do not apply routed_scaling_factor internally; enable
+        # model-layer scaling on BailingMoE standard paths.
+        bailing_mod = sys.modules.get("sglang.srt.models.bailing_moe_v3")
+        bailing_moe_cls = (
+            getattr(bailing_mod, "BailingMoE", None)
+            if bailing_mod is not None
+            else None
+        )
+        # Guard _modules because unit tests may pass bare object.__new__(cls)
+        # stand-ins that skipped nn.Module.__init__.
+        if (
+            isinstance(bailing_moe_cls, type)
+            and hasattr(model, "modules")
+            and "_modules" in getattr(model, "__dict__", ())
+        ):
+            for module in model.modules():
+                if isinstance(module, bailing_moe_cls):
+                    module._scale_routed_output_on_standard_path = (
+                        not module._enable_a2a_moe
+                        and module.routed_scaling_factor is not None
+                        and module.routed_scaling_factor != 1.0
+                    )
 
     # ------------------------------------------------------------------
     # Initialization

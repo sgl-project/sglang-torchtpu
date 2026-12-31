@@ -23,7 +23,6 @@ import torch.nn.functional as F
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
-from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
@@ -69,12 +68,11 @@ class BailingMoeV3VLModel(BailingMoeV3ForCausalLM):
 class BailingMoeV3VLForConditionalGeneration(nn.Module):
     """Bailing MoE V3 language model with Qwen3 vision encoding."""
 
-    # Decode / verify embed inside the compiled language model instead of
-    # an eager general_mm_embed_routine in front of it; prefill keeps the
+    # Decode / verify embed inside the compiled language model when enabled by
+    # the platform's post_load_model() (off by default); prefill keeps the
     # routine, routing both image and text extends onto the policy-warmed
-    # input_embeds face (the Qwen3-VL boundary -- the text_ids warmup bakes
-    # 1D positions, so a direct mrope-shaped call cannot reuse it).
-    decode_embeds_in_language_model: bool = _is_tpu
+    # input_embeds face.
+    decode_embeds_in_language_model: bool = False
 
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
@@ -229,10 +227,6 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
         vision_embeds = self.linear_proj(vision_embeds)
         if self.norm_query_embeds:
             vision_embeds = F.normalize(vision_embeds, dim=-1)
-        # The TPU embed merge (mm_embed_tpu._place_mm_rows) index_puts these
-        # rows into a host matrix unless SGLANG_TPU_MM_EMBED_ON_DEVICE is set.
-        if _is_tpu and not envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
-            return vision_embeds.to("cpu")
         return vision_embeds
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:

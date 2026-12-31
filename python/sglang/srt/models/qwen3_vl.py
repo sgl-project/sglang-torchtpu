@@ -1371,11 +1371,10 @@ def check_not_image_generation_head(name: str) -> None:
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
     # Whether decode / verify hands the language model raw ``input_ids`` rather than the
-    # ``input_embeds`` that ``general_mm_embed_routine`` precomputes. Enabled
-    # on TPU, where the language model is the compiled boundary.
-    # The TPU decoder compile policy reads it so warmup traces the same call
-    # shape serving uses; getting the two out of step is a serve-time recompile.
-    decode_embeds_in_language_model: bool = _is_tpu
+    # ``input_embeds`` that ``general_mm_embed_routine`` precomputes. Off by
+    # default; platforms where the language model is the compiled boundary enable
+    # it in ``post_load_model()``.
+    decode_embeds_in_language_model: bool = False
 
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
