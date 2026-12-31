@@ -11,12 +11,12 @@ rerun and stacked expert groups are bit-identical.
 
 import os
 import shlex
-import subprocess
 import unittest
 from pathlib import Path
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.testing.utils.streamed_run import run_streamed
 
 register_tpu_ci(
     est_time=600,
@@ -46,25 +46,15 @@ class TestMuseMkPrefillNumerics(CustomTestCase):
         env.pop("SGLANG_CACHE_DIR", None)
         env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
         env["SGLANG_TPU_MUSE_MK_QBLOCK"] = "256"
-        try:
-            result = subprocess.run(
-                ["bash", "-lc", command],
-                cwd=repo_root,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=2400,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            self.fail(f"Muse prefill numerics timed out:\n{error.stdout or ''}")
+        # Streamed: a CI deadline that kills the pod still leaves the progress in the log.
+        returncode, output = run_streamed(
+            ["bash", "-lc", command], cwd=repo_root, env=env, timeout=2400
+        )
         report = "\n".join(
-            line for line in result.stdout.splitlines() if "MK_PREFILL_NUMERICS" in line
+            line for line in output.splitlines() if "MK_PREFILL_NUMERICS" in line
         )
-        self.assertEqual(
-            result.returncode, 0, f"worker failed:\n{report}\n{result.stdout[-5000:]}"
-        )
+        self.assertIsNotNone(returncode, f"Muse prefill numerics timed out:\n{report}")
+        self.assertEqual(returncode, 0, f"worker failed:\n{report}")
         self.assertIn("MK_PREFILL_NUMERICS_PASS", report, report)
         self.assertEqual(report.count("MK_PREFILL_NUMERICS_DONE"), 8, report)
 

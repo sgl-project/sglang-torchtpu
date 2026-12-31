@@ -11,12 +11,12 @@ exact-by-construction MKConfig flags leave the outputs bit-identical.
 
 import os
 import shlex
-import subprocess
 import unittest
 from pathlib import Path
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.testing.utils.streamed_run import run_streamed
 
 register_tpu_ci(est_time=420, suite="nightly-tpu-4-v7", nightly=True, chips=4)
 
@@ -39,25 +39,17 @@ class TestMuseMegakernelNumerics(CustomTestCase):
         # older kernel would be replayed.
         env.pop("SGLANG_CACHE_DIR", None)
         env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
-        try:
-            result = subprocess.run(
-                ["bash", "-lc", command],
-                cwd=repo_root,
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=1500,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as error:
-            self.fail(f"Muse megakernel numerics timed out:\n{error.stdout or ''}")
+        # Streamed: a CI deadline that kills the pod still leaves the progress in the log.
+        returncode, output = run_streamed(
+            ["bash", "-lc", command], cwd=repo_root, env=env, timeout=1500
+        )
         report = "\n".join(
-            line for line in result.stdout.splitlines() if "MK_NUMERICS" in line
+            line for line in output.splitlines() if "MK_NUMERICS" in line
         )
-        self.assertEqual(
-            result.returncode, 0, f"worker failed:\n{report}\n{result.stdout[-5000:]}"
+        self.assertIsNotNone(
+            returncode, f"Muse megakernel numerics timed out:\n{report}"
         )
+        self.assertEqual(returncode, 0, f"worker failed:\n{report}")
         self.assertIn("MK_NUMERICS_PASS", report, report)
         self.assertEqual(report.count("MK_NUMERICS_DONE"), 8, report)
 
