@@ -174,3 +174,27 @@ def stitch_new_kv_lane(
             v_len,
             cfgs=cfgs,
         )
+
+
+def stitch_store_new_kv_lane_unless_aligned(
+    vmem_ref: jax.Ref,
+    b_idx: int,
+    bkv_sz_frm_cache: jax.Array,
+    new_kv_len_start: jax.Array,
+    *,
+    cfgs: configs.RpaConfigs,
+):
+    """Multi-row q block stitch and store, skipped when the roll is 0 (skip_zero_roll_stitch)."""
+    page = cfgs.serve.page_size
+    cache = bkv_sz_frm_cache.astype(jnp.int32)
+    # stitch_new_kv_lane's roll before its mod v_len, nonzero iff the roll is
+    shift = cache - (
+        pl.cdiv(cache, page) * page + new_kv_len_start.astype(jnp.int32) % page
+    )
+
+    @pl.when(shift != 0)
+    def _():
+        res = stitch_new_kv_lane(
+            vmem_ref, b_idx, bkv_sz_frm_cache, new_kv_len_start, cfgs=cfgs
+        )
+        store_new_kv_lane(vmem_ref, b_idx, res, cfgs=cfgs)

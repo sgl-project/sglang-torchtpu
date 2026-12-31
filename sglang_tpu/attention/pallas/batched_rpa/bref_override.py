@@ -84,16 +84,36 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
             },
         )
 
+    @property
+    def hbm_rows(self) -> slice | pl.Slice:
+        """The kv cache rows (axis 1) this call reads and writes."""
+        row0 = self.cfgs.serve.kv_cache_row0
+        if row0 is None:
+            return slice(None)
+        return pl.ds(row0, self.cfgs.model.num_kv_heads * 2)
+
+    def _hbm_rows(self, row0_ref: jax.Ref | None) -> slice | pl.Slice:
+        """The kv cache rows (axis 1) this call reads and writes."""
+        if self.cfgs.serve.dynamic_kv_cache_row0:
+            assert row0_ref is not None
+            return pl.ds(row0_ref[0], self.cfgs.model.num_kv_heads * 2)
+        return self.hbm_rows
+
     def copy_in(
         self,
-        src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        src_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        # src_ref: (kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref)
-        kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref = src_ref
+        # src_ref: (kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref[, row0_ref])
+        if self.cfgs.serve.dynamic_kv_cache_row0:
+            kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref, row0_ref = src_ref
+        else:
+            kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref = src_ref
+            row0_ref = None
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = jnp.maximum(grid_indices[0], 0)
+        rows = self._hbm_rows(row0_ref)
 
         vmem_dst_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -109,7 +129,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
                 # kv_cache_hbm: (num_pages, num_kv_heads * 2, kv_head_dim // packing, packing, page_size)
                 # vmem_dst_lane: (batch_size, num_kv_heads * 2, kv_head_dim // packing, packing, page_size)
                 pltpu.make_async_copy(
-                    kv_cache_hbm.at[hbm_p_idx, :, :, :, pl.ds(0, sz)],
+                    kv_cache_hbm.at[hbm_p_idx, rows, :, :, pl.ds(0, sz)],
                     vmem_dst_lane.at[b, :, :, :, pl.ds(dst_off, sz)],
                     sem,
                 ).start()
@@ -148,13 +168,18 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
 
     def copy_out(
         self,
-        dst_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        dst_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        kv_out_ref, _, schedule_ref, page_indices_ref = dst_ref
+        if self.cfgs.serve.dynamic_kv_cache_row0:
+            kv_out_ref, _, schedule_ref, page_indices_ref, row0_ref = dst_ref
+        else:
+            kv_out_ref, _, schedule_ref, page_indices_ref = dst_ref
+            row0_ref = None
         slot = self.current_copy_out_slot
         sem = self.sem_sends.at[slot]
         block_idx = grid_indices[0]
+        rows = self._hbm_rows(row0_ref)
 
         vmem_src_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -175,7 +200,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
                     sz = pl.multiple_of(sz, 128)
                     pltpu.make_async_copy(
                         vmem_src_lane.at[b, :, :, :, pl.ds(src_vmem_off, sz)],
-                        kv_out_ref.at[hbm_p_idx, :, :, :, pl.ds(0, sz)],
+                        kv_out_ref.at[hbm_p_idx, rows, :, :, pl.ds(0, sz)],
                         sem,
                     ).start()
 
@@ -188,10 +213,10 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
 
     def wait_in(
         self,
-        src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        src_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        _, _, schedule_ref, _ = src_ref
+        schedule_ref = src_ref[2]
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = grid_indices[0]
@@ -330,10 +355,10 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
 
     def wait_in(
         self,
-        src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        src_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        _, _, schedule_ref, _ = src_ref
+        schedule_ref = src_ref[2]
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = grid_indices[0]

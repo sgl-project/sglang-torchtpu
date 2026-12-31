@@ -63,8 +63,11 @@ def rpa_configs(
     sm_scale: float,
     sliding_window: int | None,
     vmem_limit_bytes: int,
+    blocks: tuple[int, int] | None = None,
 ) -> configs.RpaConfigs:
-    """The MIXED-pass configs of one sptp attention call (SEQ_ALONG_LANE, causal)."""
+    """The MIXED-pass configs of one sptp attention call (SEQ_ALONG_LANE, causal).
+
+    blocks: prefill (bq, bkv); None takes _GLOBAL_BLOCKS / _SWA_BLOCKS by sliding_window."""
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
@@ -100,7 +103,9 @@ def rpa_configs(
         guard_new_kv=True,
     )
     _, default_prefill = calculate_block_sizes(model_cfgs, serve_cfgs, vmem_limit_bytes)
-    bq_sz, bkv_sz = _GLOBAL_BLOCKS if sliding_window is None else _SWA_BLOCKS
+    if blocks is None:
+        blocks = _GLOBAL_BLOCKS if sliding_window is None else _SWA_BLOCKS
+    bq_sz, bkv_sz = blocks
     prefill_blocks = dataclasses.replace(
         default_prefill,
         bq_sz=bq_sz,
