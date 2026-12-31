@@ -2016,6 +2016,7 @@ def get_vmem_limit():
         "xai_temperature_len",
         "chunk_prefill_size",
         "decode_query_size",
+        "uniform_decode_only",
         "d_block_sizes",
         "p_block_sizes",
         "m_block_sizes",
@@ -2056,6 +2057,7 @@ def ragged_paged_attention(
     xai_temperature_len: float | None = None,
     chunk_prefill_size: int | None = None,
     decode_query_size: int = 1,
+    uniform_decode_only: bool = False,
     d_block_sizes: tuple[int, int, int, int] | None = None,
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
@@ -2502,7 +2504,7 @@ def ragged_paged_attention(
             "bkv_csz": block_sizes[3],
         }
 
-    if decode_query_size > 1:
+    if decode_query_size > 1 and not uniform_decode_only:
         # Static DECODE loop bounds are valid only when every active DECODE row
         # has exactly decode_query_size queries. Otherwise the whole batch goes
         # to MIXED, the only dynamic-q range, without a host sync or recompile.
@@ -2513,15 +2515,21 @@ def ragged_paged_attention(
             uniform, distribution, jnp.array([0, 0, 1], jnp.int32) * distribution[2]
         )
 
-    # When chunk_prefill_size is None, PREFILL pallas_call is skipped.
-    # Remap prefill sequences to MIXED so they are still processed.
-    if chunk_prefill_size is None:
-        distribution = distribution.at[1].set(distribution[0])
+    if uniform_decode_only:
+        # Caller guarantees a uniform decode/verify batch (distribution == [n, n, n]
+        # with every active row having length decode_query_size); skip dead
+        # PREFILL/MIXED Pallas launches where [d0, d2) is empty.
+        cases = [(RpaCase.DECODE, d_block_sizes, decode_query_size)]
+    else:
+        # When chunk_prefill_size is None, PREFILL pallas_call is skipped.
+        # Remap prefill sequences to MIXED so they are still processed.
+        if chunk_prefill_size is None:
+            distribution = distribution.at[1].set(distribution[0])
 
-    cases = [(RpaCase.DECODE, d_block_sizes, decode_query_size)]
-    if chunk_prefill_size is not None:
-        cases.append((RpaCase.PREFILL, p_block_sizes, chunk_prefill_size))
-    cases.append((RpaCase.MIXED, m_block_sizes, None))
+        cases = [(RpaCase.DECODE, d_block_sizes, decode_query_size)]
+        if chunk_prefill_size is not None:
+            cases.append((RpaCase.PREFILL, p_block_sizes, chunk_prefill_size))
+        cases.append((RpaCase.MIXED, m_block_sizes, None))
 
     # Each case writes only its own sequences' rows; the output buffer is
     # threaded through the calls. Without rel lanes, q itself is that buffer.
