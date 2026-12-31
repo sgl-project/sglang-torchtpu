@@ -888,6 +888,39 @@ def test_deprecated_alias_keeps_legacy_platform_defaults(monkeypatch):
         _NativeOnlyLegacy()(torch.zeros(1))  # old CUDA behavior preserved
 
 
+def test_platform_key_falls_back_to_platform_dispatch_key(monkeypatch):
+    """When no in-tree device predicate matches (e.g. legacy SGLANG_PLATFORM=tpu),
+    _platform_key delegates to current_platform.get_dispatch_key_name()."""
+    from sglang.srt import platforms, utils
+    from sglang.srt.platforms.interface import SRTPlatform
+
+    for pred in (
+        "is_cuda",
+        "is_hip",
+        "is_cpu",
+        "is_npu",
+        "is_xpu",
+        "is_musa",
+        "is_mlu",
+    ):
+        monkeypatch.setattr(utils, pred, lambda: False)
+
+    class _CustomKeyPlatform(SRTPlatform):
+        def get_dispatch_key_name(self) -> str:
+            return "tpu"
+
+    fo._platform_key.cache_clear()
+    try:
+        monkeypatch.setattr(platforms, "_current_platform", _CustomKeyPlatform())
+        assert fo._platform_key() == "tpu"
+
+        fo._platform_key.cache_clear()
+        monkeypatch.setattr(platforms, "_current_platform", SRTPlatform())
+        assert fo._platform_key() == ""
+    finally:
+        fo._platform_key.cache_clear()
+
+
 if __name__ == "__main__":
     import sys
 

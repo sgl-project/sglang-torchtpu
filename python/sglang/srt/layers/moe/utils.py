@@ -9,6 +9,7 @@ from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.srt import platforms
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
@@ -24,10 +25,9 @@ from sglang.srt.runtime_context import (
     get_server_args,
     get_spec,
 )
-from sglang.srt.utils import is_cuda, is_npu, is_tpu
+from sglang.srt.utils import is_cuda, is_npu
 
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
@@ -855,8 +855,8 @@ def should_use_dp_reduce_scatterv():
     valid only when each attention-DP shard has a single rank (attention TP=1).
     Configurations with partial attention TP fall back to all-reduce + dp_scatter.
     """
-    if _is_tpu:
-        # TPU requires equal-sized per-rank distribution and does not support
+    if platforms.current_platform.capabilities.uniform_dp_padding:
+        # Platforms with equal-sized per-rank DP padding do not use
         # variable-length reduce_scatter.
         return False
     return (
@@ -893,7 +893,7 @@ def post_experts_output_is_complete(*, is_tp_path: bool) -> bool:
     # full output.
     if is_tp_path and parallel.tp_size > 1 and parallel.moe_dp_size == parallel.tp_size:
         return True
-    if not is_tp_path and _is_tpu and get_moe_runner_backend().is_pallas_tpu_fused_rs():
+    if not is_tp_path and get_moe_runner_backend().is_pallas_tpu_fused_rs():
         # The TPU fused-RS experts kernel runs the EP reduction itself (the
         # explicit backend refuses to load when it cannot); the MoE-TP sum,
         # when present, is still owed to the layer boundary.

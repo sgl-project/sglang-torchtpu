@@ -52,9 +52,7 @@ _is_cuda = current_platform.is_cuda()
 _is_rocm = current_platform.is_rocm()
 _is_npu = current_platform.is_npu()
 _is_musa = current_platform.is_musa()
-_is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
-_is_tpu = current_platform.is_tpu()
 _use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
 _has_attentions = False
 
@@ -96,8 +94,9 @@ if _is_xpu:
         fused_scale_residual_norm_scale_shift_sycl,
     )
 
-# TPU has no triton runtime, so it joins CPU here.
-if not _is_cpu and not _is_tpu:
+# Only CUDA and ROCm reach forward_triton; importing norm_triton on other
+# platforms triggers @triton.autotune at import time.
+if _is_cuda or _is_rocm:
     from sglang.kernels.ops.diffusion import norm_infer, rms_norm_fn
 
 _QK_NORM_ROPE_DICT: dict[tuple[int, bool], RotaryEmbedding] = {}

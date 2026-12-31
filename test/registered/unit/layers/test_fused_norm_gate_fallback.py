@@ -1,10 +1,11 @@
-"""FusedRMSNormGated torch fallback on TPU."""
+"""FusedRMSNormGated BaseFusedOp dispatch and pure-PyTorch fallback."""
 
 import unittest
 from unittest.mock import patch
 
 import torch
 
+import sglang.kernels.fused_op as fused_op
 from sglang.kernels.ops.attention.fla import fused_norm_gate
 from sglang.kernels.ops.attention.fla.fused_norm_gate import FusedRMSNormGated
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -32,22 +33,56 @@ def _norm(activation, dtype=torch.float32):
 
 
 class TestFusedRMSNormGatedFallback(CustomTestCase):
-    def test_tpu_uses_torch_path(self):
-        """TPU has no Triton; it must not reach the Triton launcher."""
+    def test_tpu_oot_and_in_tree_dispatch_use_torch_path(self):
+        """TPU (both OOT Mode B and in-tree Mode A) has no Triton; it must
+        resolve to forward_native without reaching the Triton launcher."""
         x, g = torch.randn(3, 64), torch.randn(3, 64)
-        for activation in ("swish", "silu", "sigmoid"):
-            norm = _norm(activation)
-            with patch.object(fused_norm_gate, "_is_tpu", True):
-                out = norm(x, g)
-            torch.testing.assert_close(
-                out, _reference(x, g, norm.weight, norm.eps, activation)
-            )
+        for mode, oot_key, platform_key in (
+            ("oot", "tpu", ""),
+            ("mode_a", None, "tpu"),
+            ("cpu_no_amx", None, ""),
+        ):
+            for activation in ("swish", "silu", "sigmoid"):
+                with self.subTest(mode=mode, activation=activation):
+                    norm = _norm(activation)
+                    with (
+                        patch.object(
+                            fused_op, "_oot_dispatch_key", return_value=oot_key
+                        ),
+                        patch.object(
+                            fused_op, "_platform_key", return_value=platform_key
+                        ),
+                        patch.object(
+                            fused_norm_gate,
+                            "rms_norm_gated",
+                            side_effect=AssertionError("unexpected Triton call"),
+                        ),
+                    ):
+                        out = norm(x, g)
+                    torch.testing.assert_close(
+                        out, _reference(x, g, norm.weight, norm.eps, activation)
+                    )
+
+    def test_cuda_dispatches_to_triton(self):
+        x, g = torch.randn(3, 64), torch.randn(3, 64)
+        norm = _norm("silu")
+        sentinel = torch.zeros_like(x)
+        with (
+            patch.object(fused_op, "_oot_dispatch_key", return_value=None),
+            patch.object(fused_op, "_platform_key", return_value="cuda"),
+            patch.object(
+                fused_norm_gate, "rms_norm_gated", return_value=sentinel
+            ) as triton_fn,
+        ):
+            out = norm(x, g)
+        triton_fn.assert_called_once()
+        self.assertIs(out, sentinel)
 
     def test_prenorm_residual_out_follows_triton(self):
         """residual_out is the pre-norm stream, in layer_norm_gated_fwd's dtype."""
         x, g, residual = (torch.randn(3, 64, dtype=torch.bfloat16) for _ in range(3))
         norm = _norm("silu", torch.bfloat16)
-        with patch.object(fused_norm_gate, "_is_tpu", True):
+        with patch.object(fused_op, "_oot_dispatch_key", return_value="tpu"):
             _, with_residual = norm(
                 x, g, residual=residual, prenorm=True, residual_in_fp32=True
             )

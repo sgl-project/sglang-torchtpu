@@ -56,7 +56,6 @@ from sglang.srt.utils import (
     is_hip,
     is_mps,
     is_npu,
-    is_tpu,
     is_xpu,
 )
 
@@ -100,7 +99,7 @@ BASE_QUANTIZATION_METHODS: Dict[str, Type[QuantizationConfig]] = {
 
 # On XPU the OCP-MoE `Mxfp4Config` path is served by the sgl-kernel-xpu grouped
 # GEMM, which consumes the packed e2m1 + ue8m0 g32 checkpoint layout directly.
-if is_cpu() or is_cuda() or _is_gfx95_supported or is_xpu() or is_tpu():
+if is_cpu() or is_cuda() or _is_gfx95_supported or is_xpu():
     BASE_QUANTIZATION_METHODS.update(
         {
             "mxfp4": Mxfp4Config,
@@ -168,7 +167,22 @@ CPU_QUANTIZATION_METHODS = {
     "auto-round": AutoRoundConfig,
 }
 
+
+def _register_platform_quantization_methods(
+    methods: Dict[str, Type[QuantizationConfig]], platform
+) -> None:
+    """Populate ``methods`` with schemes declared in ``platform.supported_quantization``."""
+    for quant_name in platform.supported_quantization:
+        if quant_name not in methods:
+            config = platform.get_quantization_config(quant_name)
+            if config is not None:
+                methods[quant_name] = config
+
+
 QUANTIZATION_METHODS = {**BASE_QUANTIZATION_METHODS}
+# Register platform-declared schemes (e.g. TPU "mxfp4") at import time so
+# ModelConfig validation and get_quantization_config see them before worker init.
+_register_platform_quantization_methods(QUANTIZATION_METHODS, current_platform)
 
 
 def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:

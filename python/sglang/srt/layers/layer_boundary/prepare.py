@@ -18,6 +18,7 @@ from typing import Callable, Optional, Tuple, Union
 
 import torch
 
+from sglang.srt import platforms
 from sglang.srt.distributed import (
     attention_tensor_model_parallel_all_reduce,
     tensor_model_parallel_all_reduce,
@@ -64,13 +65,9 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import NORM_READOUT, PLA
 from sglang.srt.layers.layer_boundary.residual.stream import DeclaredSum
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import (
-    is_npu,
-    is_tpu,
-)
+from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 
 
 if _is_npu:
@@ -252,12 +249,10 @@ def _dp_gather_sum_read(
     _no_quantized_read(quant_format, "_dp_gather_sum_read")
     if gathers_residual:
         residual = attn_tp_gather(residual)
-    if _is_tpu:
+    if platforms.current_platform.capabilities.rank_uniform_graphs:
         # Rank-uniform form of the `attn_tp_rank == 0` add below: a rank conditional
         # traces divergent graphs and drops the collective on ranks whose graph lacks
         # the consumer. The 0/1 scale keeps every graph identical.
-        # TODO: revert to `elif get_parallel().attn_tp_rank == 0` once torch_tpu
-        # keeps rank-divergent in-graph collectives.
         hidden_states = hidden_states + residual * attn_rank0_scale(hidden_states)
     elif get_parallel().attn_tp_rank == 0:
         hidden_states += residual

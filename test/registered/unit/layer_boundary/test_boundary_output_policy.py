@@ -7,6 +7,7 @@ from unittest.mock import patch
 import test_declared_decoder_boundary as fixture
 import torch
 
+from sglang.srt.layers.dp_attention import DpPaddingMode
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.output import OutputTransform
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
@@ -22,7 +23,9 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 class TestBoundaryOutputPolicy(unittest.TestCase):
     def batch(self, max_len=True):
         return SimpleNamespace(
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: max_len),
+            dp_padding_mode=(
+                DpPaddingMode.MAX_LEN if max_len else DpPaddingMode.SUM_LEN
+            ),
             forward_mode=SimpleNamespace(
                 is_context_parallel_extend=lambda: False, is_decode_or_idle=lambda: True
             ),

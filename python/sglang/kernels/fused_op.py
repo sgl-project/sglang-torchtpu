@@ -161,7 +161,6 @@ _PLATFORM_METHODS: Dict[str, Tuple[str, ...]] = {
     "musa": ("forward_musa",),
     "npu": ("forward_npu",),
     "xpu": ("forward_xpu",),
-    "tpu": ("forward_tpu",),
     "mlu": ("forward_mlu",),
     "cpu": ("forward_cpu",),
 }
@@ -183,7 +182,6 @@ def _platform_key() -> str:
         is_mlu,
         is_musa,
         is_npu,
-        is_tpu,
         is_xpu,
     )
 
@@ -191,8 +189,6 @@ def _platform_key() -> str:
         return "cuda"
     if is_hip():
         return "hip"
-    if is_tpu():
-        return "tpu"
     if is_cpu() and cpu_has_amx_support():
         return "cpu"
     if is_npu():
@@ -203,7 +199,12 @@ def _platform_key() -> str:
         return "musa"
     if is_mlu():
         return "mlu"
-    return ""
+    # Fall back to the active platform's dispatch key (preserves legacy in-tree
+    # SGLANG_PLATFORM=tpu; OOT platforms short-circuit via _oot_dispatch_key()).
+    from sglang.srt.platforms import current_platform
+
+    key = current_platform.get_dispatch_key_name()
+    return "" if key == "native" else key
 
 
 @functools.lru_cache(maxsize=1)
