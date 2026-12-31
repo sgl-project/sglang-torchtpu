@@ -102,10 +102,10 @@ class MetadataRef:
     s_idx_to_track_indices: Any = None
     s_idx_to_track_end: Any = None
 
-    # Paged recurrent state (GDNConfig.paged_recurrent): `[max_seqs, n_v]`
-    # page row of each value head's state, and of its radix snapshot.
-    s_idx_to_rec_pages: Any = None
-    s_idx_to_track_rec_pages: Any = None
+    # Paged states (GDNConfig.paged_states): `[max_seqs, n_v]` page row of
+    # each value head's states, and of its radix snapshot.
+    s_idx_to_state_pages: Any = None
+    s_idx_to_track_state_pages: Any = None
 
     @classmethod
     def create(
@@ -485,12 +485,12 @@ class StateOutBufferedRef(BaseBufferedRef):
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class PagedRecurrentInBufferedRef(StateInBufferedRef):
-    """Initial recurrent state gathered from per-head page rows.
+class PagedStateInBufferedRef(StateInBufferedRef):
+    """Initial state gathered from per-head page rows.
 
     Same window and gating as ``StateInBufferedRef``, but the source is a
-    float32 view of page rows, [num_pages, d_k, d_v], and head ``h`` of
-    sequence ``s`` is read from row ``s_idx_to_rec_pages[s, h]``. The
+    float32 view of page rows, [num_pages, R, C], and head ``h`` of
+    sequence ``s`` is read from row ``s_idx_to_state_pages[s, h]``. The
     per-head copies add up to the dense path's bytes, so its wait applies.
     """
 
@@ -500,7 +500,7 @@ class PagedRecurrentInBufferedRef(StateInBufferedRef):
         sem = self.sem_recvs.at[self.current_copy_in_slot]
         vmem_ref = self.window_ref.at[self.current_copy_in_slot]
         p_id = grid_indices[0]
-        pages = self.metadata_ref.s_idx_to_rec_pages
+        pages = self.metadata_ref.s_idx_to_state_pages
 
         for idx in range(self.cfg.seq_tile_size):
             is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
@@ -518,9 +518,9 @@ class PagedRecurrentInBufferedRef(StateInBufferedRef):
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class PagedRecurrentOutBufferedRef(StateOutBufferedRef):
-    """Final recurrent state (and radix snapshot) scattered to per-head page
-    rows; the inverse of ``PagedRecurrentInBufferedRef``. Without
+class PagedStateOutBufferedRef(StateOutBufferedRef):
+    """Final state (and radix snapshot) scattered to per-head page rows;
+    the inverse of ``PagedStateInBufferedRef``. Without
     speculative decoding the window holds one checkpoint per sequence."""
 
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
@@ -529,8 +529,8 @@ class PagedRecurrentOutBufferedRef(StateOutBufferedRef):
         sem = self.sem_sends.at[self.current_copy_out_slot]
         vmem_ref = self.window_ref.at[self.current_copy_out_slot]
         p_id = grid_indices[0]
-        pages = self.metadata_ref.s_idx_to_rec_pages
-        track_pages = self.metadata_ref.s_idx_to_track_rec_pages
+        pages = self.metadata_ref.s_idx_to_state_pages
+        track_pages = self.metadata_ref.s_idx_to_track_state_pages
 
         for idx in range(self.cfg.seq_tile_size):
             is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
@@ -1027,8 +1027,21 @@ def create_allocs(
             cfg.kq_head_dim,
             cfg.v_head_dim,
         )
+        in_cls, out_cls = StateInBufferedRef, StateOutBufferedRef
+        if cfg.paged_states:
+            in_cls, out_cls = PagedStateInBufferedRef, PagedStateOutBufferedRef
+            # One float32 conv page row [R, C] per value head (see
+            # GDNConfig.paged_states); vmem_ldst maps it to the dense state.
+            conv_row = conv_state_ref.shape[1:]
+            conv_in_shape = (cfg.seq_tile_size, 1, cfg.num_v_heads, *conv_row)
+            conv_out_shape = (
+                cfg.seq_tile_size,
+                cfg.window_size,
+                cfg.num_v_heads,
+                *conv_row,
+            )
         state_in_partial = functools.partial(
-            StateInBufferedRef.input,
+            in_cls.input,
             buffer_count=pipeline_mode.buffer_count,
             use_lookahead=pipeline_mode.use_lookahead,
             cfg=cfg,
@@ -1038,20 +1051,12 @@ def create_allocs(
             spec=block_spec_partial(block_shape=conv_in_shape),
             dtype_or_type=conv_state_ref,
         )
-        recurrent_in_cls, recurrent_out_cls = StateInBufferedRef, StateOutBufferedRef
-        if cfg.paged_recurrent:
-            recurrent_in_cls = PagedRecurrentInBufferedRef
-            recurrent_out_cls = PagedRecurrentOutBufferedRef
-        recurrent_in_alloc = recurrent_in_cls.input(
+        recurrent_in_alloc = state_in_partial(
             spec=block_spec_partial(block_shape=recurrent_in_shape),
             dtype_or_type=recurrent_state_ref,
-            buffer_count=pipeline_mode.buffer_count,
-            use_lookahead=pipeline_mode.use_lookahead,
-            cfg=cfg,
-            metadata_ref=metadata_ref,
         )
         state_out_partial = functools.partial(
-            StateOutBufferedRef.output,
+            out_cls.output,
             buffer_count=cfg.state_out_buffers,
             use_lookahead=pipeline_mode.use_lookahead,
             cfg=cfg,
@@ -1066,7 +1071,7 @@ def create_allocs(
             ),
             dtype_or_type=conv_state_ref,
         )
-        recurrent_out_alloc = recurrent_out_cls.output(
+        recurrent_out_alloc = out_cls.output(
             spec=block_spec_partial(
                 block_shape=recurrent_out_shape, pipeline_mode=state_out_mode
             ),

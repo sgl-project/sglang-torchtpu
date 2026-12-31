@@ -177,9 +177,46 @@ def store_state_region(
         )
 
 
+def _paged_conv_pieces(cfg: config.GDNConfig, row_lanes: int):
+    """Static 128-lane pieces of a paged conv state (see GDNConfig.paged_states):
+    (tap, lane, head, row, col) maps dense [tap, 0, lane:+128] to page row
+    ``head``'s words [row, col:+128]."""
+    num_lanes = 128
+    total = cfg.prev_kernel_size * cfg.dim_size
+    chunk = total // cfg.num_v_heads
+    assert chunk * cfg.num_v_heads == total
+    assert chunk % num_lanes == cfg.dim_size % num_lanes == row_lanes % num_lanes == 0
+    pieces = []
+    for word in range(0, total, num_lanes):
+        head, offset = divmod(word, chunk)
+        tap, lane = divmod(word, cfg.dim_size)
+        row, col = divmod(offset, row_lanes)
+        pieces.append((tap, lane, head, row, col))
+    return pieces
+
+
+def _load_paged_conv(slot_ref: jax.Ref, cfg: config.GDNConfig) -> jax.Array:
+    """[prev_kernel_size, 1, dim_size] from one slot's head rows [n_v, R, C]."""
+    taps = [[] for _ in range(cfg.prev_kernel_size)]
+    for tap, _, head, row, col in _paged_conv_pieces(cfg, slot_ref.shape[-1]):
+        taps[tap].append(slot_ref[head, row : row + 1, col : col + 128])
+    return jnp.stack([jnp.concat(t, axis=-1) for t in taps], axis=0)
+
+
+def store_paged_conv(slot_ref: jax.Ref, cfg: config.GDNConfig, values: jax.Array):
+    """Inverse of ``_load_paged_conv`` for one checkpoint; words of the rows
+    past the state are left as they are."""
+    for tap, lane, head, row, col in _paged_conv_pieces(cfg, slot_ref.shape[-1]):
+        slot_ref[head, row : row + 1, col : col + 128] = values[
+            tap, :, lane : lane + 128
+        ]
+
+
 def _load_conv_state(slot_ref: jax.Ref, cfg: config.GDNConfig, idx: int) -> jax.Array:
     """One slot's conv state, decoded through the plan when there is one."""
     # NOTE: Conv1D mandates fp32 due to its usage of compact layout.
+    if cfg.paged_states:
+        return _load_paged_conv(slot_ref.at[idx, 0], cfg)
     if cfg.state_plan is None:
         return slot_ref[idx, 0].astype(jnp.float32)
     return load_state_region(

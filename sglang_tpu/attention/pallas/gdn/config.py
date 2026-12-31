@@ -120,10 +120,11 @@ class GDNConfig:
     # tiling.calculate_decode_state_out_buffers); dense states only.
     state_out_buffers: int = 2
     state_plan: StateSourcePlan | None = None
-    # Dense states only: the recurrent state lives in uint8 page rows, one
-    # [d_k, 4, d_v] row per value head, named per sequence by
-    # MetadataRef.s_idx_to_rec_pages; each row is that head's float32 state.
-    paged_recurrent: bool = False
+    # Dense states only: both states live in uint8 page rows named per value
+    # head by MetadataRef.s_idx_to_state_pages. Head h's float32 recurrent
+    # state is its [d_k, 4, d_v] recurrent row; its conv row [A, 4, C] holds
+    # words [h * w, (h + 1) * w) of the flattened conv state, w = its size / n_v.
+    paged_states: bool = False
     # Max tokens per speculative verify window (= num_speculative_tokens + 1),
     # which is also the number of state checkpoints kept per sequence. The
     # kernel reads a sequence's initial state from

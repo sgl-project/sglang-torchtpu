@@ -80,23 +80,20 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
             )
             state_pool.scatter_layer_state(layer_idx, units, conv, rec)
             return out
-        nope, col = paged
+        nope, index, col = paged
         head_pages = units[:, col : col + layer.num_v_heads]
-        conv = state_pool.gather_layer_conv(layer_idx, units)
-        out = self._run_on(
+        return self._run_on(
             layer,
             mixed_qkv,
             a,
             b,
-            conv_state=conv,
+            conv_state=index,
             recurrent_state=nope,
             state_rows_and_offsets=state_rows,
             track_indices=track_rows,
-            recurrent_pages=head_pages[1 : batch + 1],
-            track_rec_pages=None if track_rows is None else head_pages[batch + 1 :],
+            state_pages=head_pages[1 : batch + 1],
+            track_state_pages=None if track_rows is None else head_pages[batch + 1 :],
         )
-        state_pool.scatter_layer_conv(layer_idx, units, conv)
-        return out
 
     def _run_on(
         self,
@@ -109,8 +106,8 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
         recurrent_state: torch.Tensor,
         state_rows_and_offsets,
         track_indices: Optional[torch.Tensor],
-        recurrent_pages: Optional[torch.Tensor] = None,
-        track_rec_pages: Optional[torch.Tensor] = None,
+        state_pages: Optional[torch.Tensor] = None,
+        track_state_pages: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         num_tokens = mixed_qkv.shape[0]
         n_v, d_k, d_v = layer.num_v_heads, layer.head_k_dim, layer.head_v_dim
@@ -157,8 +154,8 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
             track_end=self._track_end,
             read_offsets=read_offsets,
             num_spec_tokens=self._num_spec_tokens,
-            recurrent_pages=recurrent_pages,
-            track_rec_pages=track_rec_pages,
+            state_pages=state_pages,
+            track_state_pages=track_state_pages,
         )
         # Keep the batch axis: the model squeezes dim 0 after o_norm, which would
         # eat the token axis of a one-token decode.

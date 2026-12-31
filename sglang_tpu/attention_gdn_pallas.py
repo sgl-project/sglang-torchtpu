@@ -87,7 +87,7 @@ def build_gdn_pallas_op():
             gate_lower_bound=None, batched_only=False, prefill_only=False,
             fused_qkvg=False, packed_weights=None, track_indices=None,
             track_end=None, read_offsets=None, num_spec_tokens=0,
-            recurrent_pages=None, track_rec_pages=None) -> output
+            state_pages=None, track_state_pages=None) -> output
 
     ``state_indices`` and ``track_indices`` are state rows. A verify window
     (``num_spec_tokens > 0``) reads row ``state_indices + read_offsets`` and
@@ -107,9 +107,11 @@ def build_gdn_pallas_op():
     of -1 disables the snapshot for that row; enabled ends must match kernel
     tile boundaries. Active state slots continue to update independently.
 
-    ``recurrent_pages`` ([num_seqs, n_v] int32) makes ``recurrent_state`` a
-    uint8 page buffer [num_pages, d_k, 4, d_v] holding each value head's
-    float32 state in its own row; ``track_rec_pages`` names the snapshot rows.
+    ``state_pages`` ([num_seqs, n_v] int32) makes both states uint8 page
+    buffers: row ``state_pages[s, h]`` holds value head h's float32 recurrent
+    state in ``recurrent_state`` [num_pages, d_k, 4, d_v] and the h-th chunk
+    of its flattened conv state in ``conv_state`` [num_pages, A, 4, C];
+    ``track_state_pages`` names the snapshot rows.
     """
     global _PALLAS_GDN_OP
     if _PALLAS_GDN_OP is not None:
@@ -158,8 +160,8 @@ def build_gdn_pallas_op():
         read_offsets: Optional[jax.Array] = None,
         num_spec_tokens: int = 0,
         max_mixed_tile_size: Optional[int] = None,
-        recurrent_pages: Optional[jax.Array] = None,
-        track_rec_pages: Optional[jax.Array] = None,
+        state_pages: Optional[jax.Array] = None,
+        track_state_pages: Optional[jax.Array] = None,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         conv_dim = n_kq * d_k * 2 + n_v * d_v
         if fused_qkvg:
@@ -175,11 +177,11 @@ def build_gdn_pallas_op():
         # The DP-attention pad sentinel -1 is not a skip for this kernel; slot 0
         # is the reserved null block. Clamped here, not as a per-forward launch.
         state_indices = jax.numpy.maximum(state_indices, 0)
-        if recurrent_pages is not None:
+        if state_pages is not None:
             # Hole rows (-1) of padding or idle tracks move no bytes.
-            recurrent_pages = jax.numpy.maximum(recurrent_pages, 0)
-            if track_rec_pages is not None:
-                track_rec_pages = jax.numpy.maximum(track_rec_pages, 0)
+            state_pages = jax.numpy.maximum(state_pages, 0)
+            if track_state_pages is not None:
+                track_state_pages = jax.numpy.maximum(track_state_pages, 0)
         # The GDN kernel sizes its tiling from `pltpu.get_tpu_info().num_lanes`
         # (gdn/wrapper.py), but distributed Pallas programs are exported through
         # a logical CPU mesh, so at trace time JAX reports device_kind="cpu" and
@@ -217,8 +219,8 @@ def build_gdn_pallas_op():
                 track_end=track_end,
                 num_spec_tokens=num_spec_tokens,
                 max_mixed_tile_size=max_mixed_tile_size,
-                recurrent_pages=recurrent_pages,
-                track_rec_pages=track_rec_pages,
+                state_pages=state_pages,
+                track_state_pages=track_state_pages,
             )
         # Flatten the ((conv, rec), out) return so the bridge can alias the two
         # state buffers (outputs 0, 1) back onto the donated inputs (args 3, 4).
@@ -278,8 +280,8 @@ def build_gdn_pallas_op():
         track_end: Optional[torch.Tensor] = None,
         read_offsets: Optional[torch.Tensor] = None,
         num_spec_tokens: int = 0,
-        recurrent_pages: Optional[torch.Tensor] = None,
-        track_rec_pages: Optional[torch.Tensor] = None,
+        state_pages: Optional[torch.Tensor] = None,
+        track_state_pages: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Second half of the CPU-mesh export guard (see `_wrapped`). Mosaic
         # lowering queries TPU metadata again (`_check_block_mappings` ->
@@ -311,8 +313,8 @@ def build_gdn_pallas_op():
             track_indices,
             track_end,
             read_offsets,
-            recurrent_pages,
-            track_rec_pages,
+            state_pages,
+            track_state_pages,
         )
         chunk_cap = _mamba_chunk_cap()
         key = (
@@ -361,8 +363,8 @@ def build_gdn_pallas_op():
                 read_offsets,
                 num_spec_tokens,
                 chunk_cap,
-                recurrent_pages,
-                track_rec_pages,
+                state_pages,
+                track_state_pages,
             )
         else:
             with (
@@ -399,8 +401,8 @@ def build_gdn_pallas_op():
                     read_offsets,
                     num_spec_tokens,
                     chunk_cap,
-                    recurrent_pages,
-                    track_rec_pages,
+                    state_pages,
+                    track_state_pages,
                 )
             _exported_shapes.add(key)
         return output
@@ -434,8 +436,8 @@ def build_gdn_pallas_op():
         track_end: Optional[torch.Tensor] = None,
         read_offsets: Optional[torch.Tensor] = None,
         num_spec_tokens: int = 0,
-        recurrent_pages: Optional[torch.Tensor] = None,
-        track_rec_pages: Optional[torch.Tensor] = None,
+        state_pages: Optional[torch.Tensor] = None,
+        track_state_pages: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         num_tokens = qkv.shape[0]
         return qkv.new_empty((num_tokens, n_v, d_v))

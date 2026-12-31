@@ -761,13 +761,15 @@ def _from_page_rows(rows: np.ndarray) -> np.ndarray:
 
 
 @unittest.skipUnless(_has_torch_tpu(), _SKIP_REASON)
-class TestKDAPagedRecurrent(CustomTestCase):
-    """KDA with its recurrent state in uint8 page rows (the unified DSA + KDA
-    pool) must match the dense state tensor: same output and final states,
-    same radix snapshot, and other page rows untouched."""
+class TestKDAPagedStates(CustomTestCase):
+    """KDA with both states in uint8 page rows (the unified DSA + KDA pool)
+    must match the dense state tensors: same output and final states, same
+    radix snapshot, and other page rows untouched."""
 
     N_V, D_K, D_V, K = 4, 128, 128, 4
     NUM_PAGES = 48
+    # One index-buffer page row [A, 4, C] holds a head's conv chunk.
+    CONV_ROW = (8, 4, 256)
 
     def _run(self, *, track: bool):
         from sglang_tpu.attention_gdn_pallas import build_gdn_pallas_op
@@ -804,6 +806,14 @@ class TestKDAPagedRecurrent(CustomTestCase):
         slot_pages = pages.reshape(num_slots, n_v).astype(np.int32)
         page_buf = rng.integers(0, 256, (self.NUM_PAGES, d_k, 4, d_v), np.uint8)
         page_buf[slot_pages] = _to_page_rows(rec0)
+        # Head h's conv row starts with words [h * w, (h + 1) * w) of the flat
+        # conv state.
+        a_rows, _, c_lanes = self.CONV_ROW
+        chunk = (K - 1) * conv_dim // n_v
+        conv_buf = rng.integers(0, 256, (self.NUM_PAGES, *self.CONV_ROW), np.uint8)
+        conv_words = _from_page_rows(conv_buf).reshape(self.NUM_PAGES, -1)
+        conv_words[slot_pages, :chunk] = conv0.reshape(num_slots, n_v, chunk)
+        conv_buf = _to_page_rows(conv_words.reshape(-1, a_rows, c_lanes))
 
         dev = torch.device("tpu")
 
@@ -826,10 +836,10 @@ class TestKDAPagedRecurrent(CustomTestCase):
             *dims,
             **extra,
         )
-        conv_p, buf_p = tt(conv0), tt(page_buf)
-        paged = dict(recurrent_pages=tt(slot_pages[slots]))
+        conv_p, buf_p = tt(conv_buf), tt(page_buf)
+        paged = dict(state_pages=tt(slot_pages[slots]))
         if track:
-            paged["track_rec_pages"] = tt(slot_pages[track_slots])
+            paged["track_state_pages"] = tt(slot_pages[track_slots])
         out_p = op(
             *map(tt, inputs),
             conv_p,
@@ -842,16 +852,21 @@ class TestKDAPagedRecurrent(CustomTestCase):
         )
 
         np.testing.assert_array_equal(out_p.cpu().numpy(), out_d.cpu().numpy())
-        np.testing.assert_array_equal(conv_p.cpu().numpy(), conv_d.cpu().numpy())
-        buf = buf_p.cpu().numpy()
-        rec_d = rec_d.cpu().numpy()
+        buf, cbuf = buf_p.cpu().numpy(), conv_p.cpu().numpy()
+        rec_d, conv_d = rec_d.cpu().numpy(), conv_d.cpu().numpy()
+        cwords = _from_page_rows(cbuf).reshape(self.NUM_PAGES, -1)
         written = list(slots) + ([4] if track else [])
         for slot in written:
             np.testing.assert_array_equal(
                 _from_page_rows(buf[slot_pages[slot]]), rec_d[slot]
             )
+            np.testing.assert_array_equal(
+                cwords[slot_pages[slot], :chunk].reshape(conv_d[slot].shape),
+                conv_d[slot],
+            )
         untouched = np.setdiff1d(np.arange(self.NUM_PAGES), slot_pages[written])
         np.testing.assert_array_equal(buf[untouched], page_buf[untouched])
+        np.testing.assert_array_equal(cbuf[untouched], conv_buf[untouched])
 
     def test_matches_dense(self):
         self._run(track=False)
