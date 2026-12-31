@@ -16,7 +16,13 @@ from sglang.srt.distributed import parallel_state
 from sglang.srt.plugins import oot_classes
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
-from sglang_tpu import dp_replicas, embedded_engine, replica_group, shared_slice
+from sglang_tpu import (
+    dp_replicas,
+    embedded_engine,
+    patches,
+    replica_group,
+    shared_slice,
+)
 from sglang_tpu.compilation import recompilation_checker
 from sglang_tpu.embedded_engine import EmbeddedEngine
 from sglang_tpu.env_override import apply_tpu_env_overrides, missing_tpu_env_overrides
@@ -38,6 +44,10 @@ _CALLER_ENV = {
 
 # One of the libtpu flags apply_tpu_env_overrides() appends.
 _SGLANG_FLAG = "--xla_tpu_use_associative_scan_emitter=false"
+
+# What a worker's TPU setup reads or writes. Third-party imports can set unrelated variables
+# (in CI, a first import sets CUTE_DSL_CACHE_DIR); the caller's runtime never reads them.
+_LAUNCH_ENV = frozenset(_CALLER_ENV) | frozenset(patches._IMPORTANT_TPU_ENV_VARS)
 
 
 @pytest.fixture(autouse=True)
@@ -185,7 +195,7 @@ def test_embedded_backend_keeps_the_callers_launch_environment(
         monkeypatch.setenv(name, value)
     # The flags prepare_process_env() sets before the caller's runtime starts.
     apply_tpu_env_overrides()
-    environment = dict(os.environ)
+    environment = {name: os.environ.get(name) for name in _LAUNCH_ENV}
 
     platform = platform_cls()
     platform.init_embedded_backend()
@@ -194,7 +204,7 @@ def test_embedded_backend_keeps_the_callers_launch_environment(
     # The OOT identity defers init_backend outside a scheduler worker; not here.
     backend_steps.tpu_patches.assert_called_once_with()
     backend_steps.models.assert_called_once_with()
-    assert dict(os.environ) == environment
+    assert {name: os.environ.get(name) for name in _LAUNCH_ENV} == environment
     # model_runner's import-time call must not initialize a second time.
     platform.init_backend()
     backend_steps.models.assert_called_once_with()
