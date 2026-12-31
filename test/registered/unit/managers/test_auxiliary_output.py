@@ -550,6 +550,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
         consume_auxiliary_output=Mock(),
         snapshot_auxiliary_output_starts=snapshot_auxiliary_output_starts,
         _maybe_collect_customized_info=Mock(),
+        wait_copy_done=Mock(side_effect=lambda result: result.copy_done.synchronize()),
     )
     scheduler = SimpleNamespace(
         batch_result_processor=processor,
@@ -572,6 +573,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit():
 
     assert req.output_ids == [7]
     scheduler.checkpoint_disagg_prefill.assert_called_once_with(req)
+    processor.wait_copy_done.assert_called_once_with(result)
     copy_done.synchronize.assert_called_once_with()
     snapshot_auxiliary_output_starts.assert_called_once_with(batch, result)
     processor.consume_auxiliary_output.assert_called_once_with(

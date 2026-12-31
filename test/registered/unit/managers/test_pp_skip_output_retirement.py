@@ -209,6 +209,9 @@ class TestPrebuiltInnerForward(CustomTestCase):
             lambda batch: order.append("prebuilt")
         )
         scheduler._on_step_processed.side_effect = lambda *a: order.append("processed")
+        scheduler.batch_result_processor.wait_copy_done.side_effect = lambda result: (
+            result.copy_done.synchronize()
+        )
         copy_done = mock.Mock()
         copy_done.synchronize.side_effect = lambda: order.append("synchronized")
         result = GenerationBatchResult(

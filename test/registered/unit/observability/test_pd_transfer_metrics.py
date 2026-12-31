@@ -160,6 +160,8 @@ class TestPDTransferMetrics(CustomTestCase):
         reporter.current_scheduler_metrics_enabled = True
         reporter.is_stats_logging_rank = False
         reporter.enable_mfu_metrics = False
+        # the decode log appends scheduler stage times only with metrics on
+        reporter.enable_metrics = False
         reporter.last_prefill_stats_tic = 0
         reporter.last_decode_stats_tic = 0
         reporter.forward_ct_decode = 0

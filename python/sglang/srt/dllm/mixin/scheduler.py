@@ -92,7 +92,7 @@ class SchedulerDllmMixin:
         result: GenerationBatchResult,
     ):
         if result.copy_done is not None:
-            result.copy_done.synchronize()
+            self.batch_result_processor.wait_copy_done(result)
 
         if (
             self.dllm_config.requires_separate_context_encoding
