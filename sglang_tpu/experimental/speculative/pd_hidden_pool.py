@@ -9,6 +9,10 @@ The buffer is laid out as one extra fused KV layer, [num_pages, page_size,
 heads, 2, lanes], so Raiden's PP -> TP reshard moves it unchanged: a token's row
 is cut into total_kv_heads equal slices, and each decode attention-TP rank gets
 the slices of its own kv heads, which an all-gather over attention TP joins back.
+
+A prefill's host KV tier backs the rows up and loads them back with the target's
+pages (pd_hidden_host_pools), so a prefix restored from host ships its own rows,
+not those of the page's previous occupant.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ import numpy as np
 import torch
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.runtime_context import get_disagg
 from sglang_tpu.kv_row_write import kv_write_segments
 
 _LANES = 128
@@ -36,6 +41,17 @@ def register_pd_hidden_pool(pool: PdHiddenPool) -> None:
 def get_pd_hidden_pool() -> PdHiddenPool | None:
     """The process's hidden pool; None unless a PD spec worker built one."""
     return _pd_hidden_pool
+
+
+def pd_hidden_host_pools() -> tuple[PdHiddenPool, ...]:
+    """The hidden pool a PD prefill's host KV tier copies with the target's pages.
+
+    Empty elsewhere: the decode reads its rows once, before the request's first
+    step, so only the prefill reuses rows of cached pages.
+    """
+    if _pd_hidden_pool is None or get_disagg().disaggregation_mode != "prefill":
+        return ()
+    return (_pd_hidden_pool,)
 
 
 def hidden_lanes(*, feature_size: int, total_kv_heads: int) -> int:
@@ -86,6 +102,10 @@ class PdHiddenPool:
         )
         self._row_width = total_kv_heads * _PACKING * self.lanes
         self._span_write: Callable[..., None] | None = None
+
+    def page_buffers(self) -> list[torch.Tensor]:
+        """The page-major tensors a host KV tier copies (page_major_tensors)."""
+        return [self.buffer]
 
     @staticmethod
     def bytes_per_token(

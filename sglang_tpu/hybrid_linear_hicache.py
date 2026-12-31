@@ -64,6 +64,9 @@ class TpuDmaMambaStrategy(hybrid_pool_assembler.MambaStrategy):
         build CUDA host pools and sidecars; a DMA host page holds every buffer
         of a TPU page as it is, so the TPU pools build from the device pools."""
         from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
+        from sglang_tpu.experimental.speculative.pd_hidden_pool import (
+            pd_hidden_host_pools,
+        )
 
         if getattr(params, "mtp_draft_mamba_pools", ()):
             raise NotImplementedError(
@@ -98,7 +101,11 @@ class TpuDmaMambaStrategy(hybrid_pool_assembler.MambaStrategy):
             kv_pool=kv_pool,
             page_size=params.page_size,
             host_size=kv_host_size,
-            mtp_draft_device_pools=drafts,
+            # A PD prefill's hidden rows page like the target's KV, so the engine
+            # copies them in each page's backup and load; the forward's
+            # whole-batch gate waits for that load before Raiden can send the
+            # page. No forward layer reads them, so they are no packed draft.
+            mtp_draft_device_pools=drafts + pd_hidden_host_pools(),
         )
         mamba_host_pool = self.mamba_host_pool_fn(
             mamba_pool=mamba_pool, host_size=mamba_host_size
