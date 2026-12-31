@@ -797,6 +797,8 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             ("u8_bad_word_bytes", (16, 33, 2, 128), torch.uint8, None),
             ("i32_stride_too_small", (16, 72, 128), torch.int32, 32),
             ("i32_indivisible_rows", (16, 72, 128), torch.int32, 40),
+            ("i32_3d_unaligned_stride36", (16, 36, 128), torch.int32, 36),
+            ("i32_3d_unaligned_default", (16, 33, 128), torch.int32, None),
             ("bad_dtype", (16, 72, 128), torch.float32, 36),
             ("bad_last_dim", (16, 72, 64), torch.int32, 36),
         )
