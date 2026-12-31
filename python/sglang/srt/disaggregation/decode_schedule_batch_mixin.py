@@ -12,12 +12,9 @@ from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.utils import is_tpu
 from sglang.srt.utils.device import async_h2d
 
 logger = logging.getLogger(__name__)
-
-_is_tpu = is_tpu()
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -43,7 +40,9 @@ class ScheduleBatchDisaggregationDecodeMixin:
         # Pre-calculate total size
         total_size = sum(req.extend_len for req in reqs)
         extend_num_tokens = total_size
-        out_cache_loc_device = "cpu" if _is_tpu else self.device
+        # Match req_to_token's placement (CPU for host-resident pools such as
+        # TPU, device otherwise) so the copy loop below incurs no cross-device copy.
+        out_cache_loc_device = self.req_to_token_pool.req_to_token.device
         out_cache_loc = torch.empty(
             total_size, dtype=torch.int64, device=out_cache_loc_device
         )

@@ -444,5 +444,178 @@ class TestCollectiveCapabilities(CustomTestCase):
         self.assertEqual(result.item(), int(dp_attention.DpPaddingMode.MAX_LEN))
 
 
+class TestForwardBatchPlatformSeams(CustomTestCase):
+    """ForwardBatch selects req_pool_indices_cpu from req_to_token placement
+    and refreshes global_num_tokens_for_logprob_gpu only when compile_policy
+    rewrites the counts."""
+
+    def test_init_new_keeps_req_pool_indices_cpu_on_decode_iff_r2t_on_host(self):
+        from sglang.srt.model_executor import forward_batch_info
+
+        rows_cpu = torch.tensor([2, 5], dtype=torch.int64)
+        for r2t_device, expect_cpu_rows in (("cpu", True), ("meta", False)):
+            with self.subTest(r2t_device=r2t_device):
+                batch = _Batch(
+                    forward_mode=ForwardMode.IDLE,
+                    seq_lens=torch.tensor([4, 7], dtype=torch.int64),
+                    seq_lens_cpu=torch.tensor([4, 7], dtype=torch.int64),
+                    seq_lens_sum=11,
+                    input_ids=torch.tensor([1, 2], dtype=torch.int64),
+                    req_pool_indices=rows_cpu,
+                    req_pool_indices_cpu=rows_cpu,
+                    out_cache_loc=torch.tensor([10, 11], dtype=torch.int64),
+                    orig_seq_lens=torch.tensor([4, 7], dtype=torch.int32),
+                    req_to_token_pool=SimpleNamespace(
+                        req_to_token=torch.empty(
+                            (8, 16), dtype=torch.int32, device=r2t_device
+                        )
+                    ),
+                    reqs=[],
+                    return_logprob=False,
+                    is_extend_in_batch=False,
+                    spec_algorithm=SimpleNamespace(is_none=lambda: True),
+                    return_hidden_states_mode=forward_batch_info.CaptureHiddenMode.NULL,
+                )
+                model_runner = _Batch(
+                    is_draft_worker=False,
+                    req_to_token_pool=batch.req_to_token_pool,
+                    token_to_kv_pool=SimpleNamespace(),
+                    model_config=SimpleNamespace(
+                        is_multimodal_gen=False,
+                        model_is_mrope=False,
+                        hf_config=SimpleNamespace(),
+                    ),
+                    runner_ids=SimpleNamespace(
+                        own_plan=lambda ret: SimpleNamespace(
+                            bind=lambda r, ids, cols=None: None
+                        )
+                    ),
+                    device="cpu",
+                    lora_manager=None,
+                )
+                with (
+                    patch.object(
+                        forward_batch_info,
+                        "_maybe_build_forward_token_modalities",
+                        return_value=None,
+                    ),
+                    patch.object(
+                        forward_batch_info.ForwardBatch,
+                        "_init_num_token_non_padded",
+                        lambda self, **kw: None,
+                    ),
+                    patch.object(
+                        forward_batch_info.ForwardBatch,
+                        "init_mlp_sync_metadata",
+                        lambda self, *a, **kw: None,
+                    ),
+                ):
+                    fb = forward_batch_info.ForwardBatch.init_new(
+                        batch,
+                        model_runner,
+                        capture_hidden_mode=forward_batch_info.CaptureHiddenMode.NULL,
+                        return_hidden_states_before_norm=False,
+                    )
+                if expect_cpu_rows:
+                    self.assertIs(fb.req_pool_indices_cpu, rows_cpu)
+                else:
+                    self.assertIsNone(fb.req_pool_indices_cpu)
+
+    def test_prepare_mlp_sync_batch_copies_logprob_counts_only_when_rewritten(self):
+        from sglang.srt.model_executor import forward_batch_info
+
+        for rewritten_counts, expect_copy in (([2, 2], False), ([4, 4], True)):
+            with self.subTest(rewritten_counts=rewritten_counts):
+                fb = forward_batch_info.ForwardBatch.__new__(
+                    forward_batch_info.ForwardBatch
+                )
+                fb.forward_mode = ForwardMode.DECODE
+                fb.batch_size = 2
+                fb.is_extend_in_batch = False
+                fb.global_num_tokens_cpu = [2, 2]
+                fb.global_num_tokens_for_logprob_cpu = [2, 2]
+                fb.global_num_tokens_gpu = torch.tensor([2, 2], dtype=torch.int64)
+                copied_values = []
+                fb.global_num_tokens_for_logprob_gpu = SimpleNamespace(
+                    dtype=torch.int64,
+                    copy_=Mock(
+                        side_effect=lambda src, non_blocking=False: (
+                            copied_values.append(src.tolist())
+                        )
+                    ),
+                )
+                fb.can_run_dp_prefill_cuda_graph = False
+                fb.dp_spec_prefill_coordination_applied = False
+                fb.spec_info = None
+                fb.seq_lens = torch.tensor([4, 5], dtype=torch.int64)
+                fb._pad_inputs_to_size = Mock()
+
+                compile_policy = SimpleNamespace(
+                    get_dp_padded_token_counts=lambda self_fb, mr, gnt, gnt_lp, **kw: (
+                        list(rewritten_counts),
+                        list(rewritten_counts),
+                    )
+                )
+                model_runner = SimpleNamespace(
+                    compile_policy=compile_policy,
+                    attn_tp_sequence_sharded=lambda n: False,
+                    model_config=SimpleNamespace(),
+                    is_draft_worker=False,
+                    attn_backend=SimpleNamespace(late_layer_num_tokens=lambda b: None),
+                )
+                with (
+                    patch.object(forward_batch_info, "_is_cpu", True),
+                    patch.object(
+                        forward_batch_info,
+                        "_mega_moe_materializes_idle_rank",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        forward_batch_info,
+                        "_elastic_should_preserve_local_token_counts",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        forward_batch_info, "mambaish_config", return_value=None
+                    ),
+                    patch.object(
+                        forward_batch_info,
+                        "get_parallel",
+                        return_value=SimpleNamespace(attn_tp_size=1),
+                    ),
+                    patch.object(
+                        forward_batch_info,
+                        "get_exec",
+                        return_value=SimpleNamespace(
+                            graph=SimpleNamespace(
+                                cuda_graph_config=SimpleNamespace(
+                                    prefill=SimpleNamespace(bs=None)
+                                )
+                            )
+                        ),
+                    ),
+                    patch.object(forward_batch_info, "dp_slot_in", return_value=0),
+                    patch.object(forward_batch_info, "set_dp_buffer_len_from_batch"),
+                    patch.object(forward_batch_info, "set_is_extend_in_batch"),
+                    patch.object(
+                        forward_batch_info,
+                        "_kernel_writes_metadata",
+                        return_value=False,
+                    ),
+                    patch.object(
+                        forward_batch_info.DpPaddingMode,
+                        "get_dp_padding_mode",
+                        return_value=dp_attention.DpPaddingMode.MAX_LEN,
+                    ),
+                ):
+                    fb.prepare_mlp_sync_batch(model_runner)
+
+                if expect_copy:
+                    fb.global_num_tokens_for_logprob_gpu.copy_.assert_called_once()
+                    self.assertEqual(copied_values, [[4, 4]])
+                else:
+                    fb.global_num_tokens_for_logprob_gpu.copy_.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

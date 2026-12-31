@@ -123,6 +123,52 @@ class TestMultimodalEmbedPolicy(CustomTestCase):
         embeds, expected, _ = self._embed(_PlacesOnes())
         self.assertTrue(torch.equal(embeds, torch.ones_like(expected)))
 
+    def test_tpu_policy_on_device_flag_places_embeddings_via_masked_scatter(self):
+        from sglang.srt.environ import envs
+        from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
+
+        policy = TpuMultimodalEmbedPolicy()
+        with (
+            envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(True),
+            patch.object(
+                mm_utils,
+                "_scatter_mm_embedding",
+                side_effect=AssertionError("core scatter must not run"),
+            ),
+        ):
+            # Test place_embeddings directly (encode_items needs TPU compile policy).
+            mm_inputs, input_ids = _request()
+            embedding = nn.Embedding(VOCAB, HIDDEN)
+            base_embeds = embedding(input_ids.clamp(0, VOCAB - 1)).detach().clone()
+            mask = torch.zeros((SEQ_LEN, 1), dtype=torch.bool)
+            src_rows = []
+            for item in mm_inputs.mm_items:
+                start, end = item.offsets[0]
+                mask[start : end + 1] = True
+                src_rows.append(_feature(item))
+            src = torch.cat(src_rows, dim=0)
+            deepstack_src = torch.full((src.shape[0], HIDDEN * 2), 7.0)
+
+            placed = policy.place_embeddings(
+                base_embeds.clone(),
+                deepstack_shape=torch.Size((SEQ_LEN, HIDDEN * 2)),
+                modalities=[Modality.IMAGE],
+                embeddings=[src],
+                masks=[mask],
+                deepstack_embeddings=[deepstack_src],
+                use_deepstack={Modality.IMAGE: True},
+            )
+            self.assertIsNotNone(placed)
+            out_embeds, out_deepstack = placed
+            expected = base_embeds.clone()
+            expected.masked_scatter_(mask.expand_as(expected), src.to(expected.dtype))
+            self.assertTrue(torch.equal(out_embeds, expected))
+            expected_ds = torch.zeros((SEQ_LEN, HIDDEN * 2), dtype=expected.dtype)
+            expected_ds.masked_scatter_(
+                mask.expand_as(expected_ds), deepstack_src.to(expected.dtype)
+            )
+            self.assertTrue(torch.equal(out_deepstack, expected_ds))
+
 
 if __name__ == "__main__":
     unittest.main()

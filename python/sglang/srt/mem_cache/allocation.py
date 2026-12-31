@@ -43,7 +43,6 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
-    is_tpu,
     is_xpu,
     support_triton,
 )
@@ -54,7 +53,6 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
-_is_tpu = is_tpu()
 
 if _is_cpu:
     from sgl_kernel import assign_req_to_token_pool_cpu
@@ -836,7 +834,11 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
 
     batch.maybe_evict_swa()
 
-    seq_lens = batch.seq_lens_cpu if _is_tpu else batch.seq_lens
+    _r2t = batch.req_to_token_pool.req_to_token
+    # Host-resident req_to_token pools (e.g. TPU) keep decode index math and
+    # writes on CPU so they never trigger D2H syncs.
+    r2t_on_host = _r2t.device.type == "cpu"
+    seq_lens = batch.seq_lens_cpu if r2t_on_host else batch.seq_lens
     bs = seq_lens.shape[0]
     out_cache_loc_host = None
 
@@ -845,8 +847,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
     else:
         # Paged allocation
-        _r2t = batch.req_to_token_pool.req_to_token
-        if _r2t.device.type == "cpu":
+        if r2t_on_host:
             # Host-resident pool: gather last_loc on host (alloc_decode runs
             # its formula on host).
             last_loc = _r2t[batch.req_pool_indices_cpu, seq_lens - 1]
@@ -878,7 +879,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         batch.req_to_token_pool.write(
             (batch.req_pool_indices_cpu, locs), out_cache_loc_host
         )
-    elif _is_tpu:
+    elif r2t_on_host:
         batch.req_to_token_pool.write(
             (batch.req_pool_indices_cpu, locs), out_cache_loc.to(torch.int32)
         )

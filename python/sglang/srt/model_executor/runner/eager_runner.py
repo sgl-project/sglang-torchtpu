@@ -59,14 +59,13 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
     max_speculative_num_draft_tokens,
 )
-from sglang.srt.utils import is_hip, is_npu, is_tpu
+from sglang.srt.utils import is_hip, is_npu
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device_timer import device_timer_ctx
 
 logger = logging.getLogger(__name__)
 
 _is_hip = is_hip()
-_is_tpu = is_tpu()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -127,7 +126,12 @@ class EagerRunner(BaseRunner):
         self._eager_max_bs = max_bs
         is_encoder_decoder = mr.model_config.is_encoder_decoder
         self._eager_registry = None
-        if not (envs.SGLANG_EAGER_INPUT_NO_COPY.get() or _is_tpu):
+        # Only platforms with graph capture coalesce graph runners onto the
+        # eager input registry; non-capturing platforms (e.g. TPU) skip it.
+        if (
+            current_platform.capabilities.graph_capture
+            and not envs.SGLANG_EAGER_INPUT_NO_COPY.get()
+        ):
             self._eager_registry = build_eager_registry(
                 device=mr.device,
                 max_bs=max_bs,

@@ -3973,25 +3973,6 @@ class TestAdaptiveSpecArgs(CustomTestCase):
                     if cfg_file is not None:
                         os.unlink(cfg_file.name)
 
-    def test_disabled_adaptive_preserves_explicit_non_unit_topk_rejection_on_tpu(self):
-        args = ServerArgs(
-            model_path="dummy",
-            device="tpu",
-            speculative_algorithm="EAGLE3",
-            speculative_adaptive=True,
-            speculative_eagle_topk=4,
-            speculative_num_steps=3,
-            speculative_num_draft_tokens=8,
-        )
-        args._model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                architectures=["LlamaForCausalLM"],
-                get_text_config=lambda: SimpleNamespace(),
-            )
-        )
-        with self.assertRaisesRegex(ValueError, "speculative-eagle-topk=1"):
-            handle_speculative_decoding(args)
-
 
 class TestAscendOpsArgs(CustomTestCase):
     def test_ascend_ops_rejected_by_waterfill_without_config(self):

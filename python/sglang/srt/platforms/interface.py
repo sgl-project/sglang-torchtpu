@@ -70,8 +70,8 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     kernels are available; otherwise the host pools skip their staging
     buffers.
     ``supports_pynccl``: model-parallel groups create a PyNccl communicator
-    when the caller does not choose. Read for out-of-tree platforms; in-tree
-    devices decide in ``parallel_state``.
+    when the caller does not choose. Consulted for all platforms in
+    ``parallel_state``.
     """
 
     supports_triton: bool = False

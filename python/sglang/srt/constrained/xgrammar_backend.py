@@ -32,6 +32,7 @@ from xgrammar import (
     get_bitmask_shape,
 )
 
+from sglang.srt import platforms
 from sglang.srt.constrained.base_grammar_backend import (
     BaseGrammarBackend,
     BaseGrammarObject,
@@ -62,6 +63,28 @@ from sglang.srt.constrained.torch_ops.token_filter_torch_ops import (
 
 logger = logging.getLogger(__name__)
 MAX_ROLLBACK_TOKENS = 200
+
+
+def _apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
+    if logits.device.type in {"cuda", "xpu", "musa"}:
+        if _is_hip:
+            apply_token_bitmask_inplace_cuda(logits, vocab_mask)
+        else:
+            apply_token_bitmask_inplace_triton(logits, vocab_mask)
+    elif logits.device.type == "npu":
+        import sgl_kernel_npu  # noqa: F401
+
+        torch.ops.npu.apply_token_bitmask(logits, vocab_mask)
+    elif logits.device.type == "cpu":
+        # Used by the MLX backend, which builds its additive mask rows
+        # on the CPU before inserting them into the lazy graph.
+        apply_token_bitmask_inplace(logits, vocab_mask, backend="cpu")
+    elif platforms.current_platform.supports_torch_compile():
+        # Compiled accelerator backends without a custom kernel (e.g. TPU)
+        # lower the bitmask via xgrammar's torch_compile backend.
+        apply_token_bitmask_inplace(logits, vocab_mask, backend="torch_compile")
+    else:
+        raise RuntimeError(f"Unsupported device: {logits.device.type}")
 
 
 def _allocate_token_bitmask(vocab_size: int, batch_size: int) -> torch.Tensor:
@@ -146,23 +169,7 @@ class XGrammarGrammar(BaseGrammarObject):
         return vocab_mask.to(device, non_blocking=True)
 
     def apply_vocab_mask(self, logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-        if logits.device.type in {"cuda", "xpu", "musa"}:
-            if _is_hip:
-                apply_token_bitmask_inplace_cuda(logits, vocab_mask)
-            else:
-                apply_token_bitmask_inplace_triton(logits, vocab_mask)
-        elif logits.device.type == "npu":
-            import sgl_kernel_npu  # noqa: F401
-
-            torch.ops.npu.apply_token_bitmask(logits, vocab_mask)
-        elif logits.device.type == "tpu":
-            apply_token_bitmask_inplace(logits, vocab_mask, backend="torch_compile")
-        elif logits.device.type == "cpu":
-            # Used by the MLX backend, which builds its additive mask rows
-            # on the CPU before inserting them into the lazy graph.
-            apply_token_bitmask_inplace(logits, vocab_mask, backend="cpu")
-        else:
-            raise RuntimeError(f"Unsupported device: {logits.device.type}")
+        _apply_vocab_mask(logits, vocab_mask)
 
     def copy(self):
         matcher = GrammarMatcher(
@@ -297,19 +304,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
 
     @staticmethod
     def apply_vocab_mask(logits: torch.Tensor, vocab_mask: torch.Tensor) -> None:
-        if logits.device.type in {"cuda", "xpu", "musa"}:
-            if _is_hip:
-                apply_token_bitmask_inplace_cuda(logits, vocab_mask)
-            else:
-                apply_token_bitmask_inplace_triton(logits, vocab_mask)
-        elif logits.device.type == "tpu":
-            apply_token_bitmask_inplace(logits, vocab_mask, backend="torch_compile")
-        elif logits.device.type == "npu":
-            import sgl_kernel_npu  # noqa: F401
-
-            torch.ops.npu.apply_token_bitmask(logits, vocab_mask)
-        else:
-            raise RuntimeError(f"Unsupported device: {logits.device.type}")
+        _apply_vocab_mask(logits, vocab_mask)
 
     @staticmethod
     def set_token_filter(

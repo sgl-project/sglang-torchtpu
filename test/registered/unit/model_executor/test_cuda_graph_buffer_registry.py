@@ -92,10 +92,22 @@ class TestEagerRegistry(unittest.TestCase):
             device="cpu",
         )
         batch = _MiniForwardBatch(batch_size=3, input_ids=torch.arange(3))
-        for is_tpu, no_copy in ((True, False), (False, True), (False, False)):
+        from sglang.srt.platforms.cpu import CpuSRTPlatform
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform, no_copy, expect_registry in (
+            (TpuSRTPlatform(), False, False),
+            (TpuOOTPlatform(), False, False),
+            (CpuSRTPlatform(), True, False),
+            (CpuSRTPlatform(), False, True),
+        ):
             with (
-                self.subTest(is_tpu=is_tpu, no_copy=no_copy),
-                patch.object(eager_runner, "_is_tpu", is_tpu),
+                self.subTest(
+                    platform=type(platform).__name__,
+                    no_copy=no_copy,
+                ),
+                patch.object(eager_runner, "current_platform", platform),
                 patch.object(eager_runner.BaseRunner, "__init__", return_value=None),
                 patch.object(eager_runner.EagerRunner, "warmup") as warmup,
                 patch.object(
@@ -122,7 +134,7 @@ class TestEagerRegistry(unittest.TestCase):
                 runner = eager_runner.EagerRunner(mr)
                 warmup.assert_called_once_with()
                 loaded = runner.load_batch(batch)
-                if is_tpu or no_copy:
+                if not expect_registry:
                     build.assert_not_called()
                     self.assertIsNone(runner._eager_registry)
                     self.assertIsNot(loaded, batch)

@@ -395,10 +395,11 @@ def drop_elastic_cuda_graph_state(
 
 
 def _registers_forward_hooks_before_capture(model_runner: ModelRunner) -> bool:
-    """Compiled TPU execution registers forward hooks before capture; other
-    backends register them after the final capture."""
+    """Platforms using annotation-driven torch.compile (e.g. TPU) register
+    forward hooks before compilation; graph-capturing backends register them
+    after the final capture."""
     return (
-        model_runner.device == "tpu"
+        current_platform.supports_torch_compile()
         and get_flags().capture.enable_torch_compile
         and bool(get_observability().forward_hooks)
     )
@@ -453,14 +454,20 @@ def capture_cuda_graphs(
     )
     if capture_decode_cuda_graph:
         model_runner.maybe_init_uocr_greedy_graph()
-        if current_platform.capabilities.graph_capture or model_runner.device == "tpu":
+        if (
+            current_platform.capabilities.graph_capture
+            or current_platform.supports_torch_compile()
+        ):
             decode = capture_decode_graph(
                 model_runner=model_runner, prefill_runner=prefill.runner
             )
-    elif model_runner.device == "tpu" and get_flags().capture.enable_torch_compile:
-        # EAGLE draft workers own their decode-style graph capture, but TPU
-        # still uses this hook to install its torch.compile policy. The TPU
-        # graph runner does not capture or replay a device graph.
+    elif (
+        current_platform.supports_torch_compile()
+        and get_flags().capture.enable_torch_compile
+    ):
+        # Draft workers own their decode-style graph capture, but compiled-only
+        # platforms (e.g. TPU) still use this hook to install their torch.compile
+        # policy; their graph runner does not capture or replay a device graph.
         decode = capture_decode_graph(
             model_runner=model_runner, prefill_runner=prefill.runner
         )
@@ -790,19 +797,27 @@ def capture_decode_graph(
         capture_time=0,
     )
 
+    if current_platform.supports_torch_compile():
+        # Annotation-driven compile platforms (e.g. TPU) install torch.compile
+        # via get_graph_runner_cls() instead of CUDA-style capture/replay, so
+        # CUDA-only skips (PD prefill target-verify, disabled decode backend)
+        # do not apply.
+        if (
+            not model_runner.is_generation
+            or get_model().model_impl.lower() == ModelImpl.MINDSPORE
+            or not get_flags().capture.enable_torch_compile
+        ):
+            return no_capture
+        return _run_graph_runner_capture(
+            model_runner=model_runner, memory_phase=memory_phase
+        )
+
     # A PD prefill server never replays the target-verify graph, and its pool
     # is built without the spec-verify scratch the capture would need.
-    # TPU is exempt: its compile policies already skip target-verify under
-    # disaggregation_mode=prefill, and skipping here would instead drop the
-    # EXTEND graphs that a prefill server exists to run.
-    # FIXME: TPU piggybacks on this decode-named hook to install torch.compile,
-    # so every CUDA-motivated skip has to remember to exempt it. Give TPU its
-    # own install hook in capture_cuda_graphs and drop the device check here.
     if (
         model_runner.spec_algorithm.is_speculative()
         and not model_runner.is_draft_worker
         and get_disagg().disaggregation_mode == "prefill"
-        and model_runner.device != "tpu"
     ):
         return no_capture
     if not model_runner.is_generation:
@@ -811,15 +826,7 @@ def capture_decode_graph(
 
     if get_model().model_impl.lower() == ModelImpl.MINDSPORE:
         return no_capture
-    # TPU uses this hook only to install torch.compile via TpuGraphRunner (PJRT
-    # handles compilation caching, so there is no CUDA-style capture/replay).
-    # The upstream DISABLED-backend gate below would always return early on TPU
-    # (its decode backend resolves to disabled by default), so handle TPU in a
-    # dedicated branch and leave the original gates untouched for other devices.
-    if model_runner.device == "tpu":
-        if not get_flags().capture.enable_torch_compile:
-            return no_capture
-    elif check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
+    if check_cuda_graph_backend(Phase.DECODE, Backend.DISABLED):
         return no_capture
 
     if getattr(model_runner, "device", None) == "cpu":
@@ -848,6 +855,16 @@ def capture_decode_graph(
             capture_time=0,
         )
 
+    return _run_graph_runner_capture(
+        model_runner=model_runner, memory_phase=memory_phase
+    )
+
+
+def _run_graph_runner_capture(
+    *,
+    model_runner: ModelRunner,
+    memory_phase: str,
+) -> GraphCapture:
     tic = time.perf_counter()
     before_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     graph_backend = defaultdict(

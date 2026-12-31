@@ -122,34 +122,52 @@ class TestWorkerEnvUnderPipelineParallelism(CustomTestCase):
 
 
 class TestResolveBackend(CustomTestCase):
-    def _resolve(self, tp_size, pp_size):
-        with patch.object(
-            bootstrap, "get_default_distributed_backend", return_value="tpu_dist"
+    def _resolve(self, tp_size, pp_size, *, platform_cls):
+        from sglang.srt import platforms
+
+        with (
+            patch.object(platforms, "_current_platform", platform_cls()),
+            get_parallel().override(tp_size=tp_size, pp_size=pp_size),
         ):
-            return bootstrap._resolve_backend(
-                device="tpu",
-                tp_size=tp_size,
-                pp_size=pp_size,
-            )
+            return bootstrap._resolve_backend(device="tpu")
 
     def test_single_process_world_uses_gloo(self):
-        self.assertEqual(self._resolve(1, 1), "gloo")
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertEqual(self._resolve(1, 1, platform_cls=platform_cls), "gloo")
 
     def test_pipeline_world_keeps_the_device_backend(self):
-        self.assertEqual(self._resolve(1, 8), "tpu_dist")
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertEqual(
+                    self._resolve(1, 8, platform_cls=platform_cls), "tpu_dist"
+                )
 
     def test_tensor_parallel_world_keeps_the_device_backend(self):
-        self.assertEqual(self._resolve(8, 1), "tpu_dist")
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
 
-    def test_pp_size_defaults_to_one(self):
-        with patch.object(
-            bootstrap, "get_default_distributed_backend", return_value="tpu_dist"
-        ):
-            backend = bootstrap._resolve_backend(
-                device="tpu",
-                tp_size=1,
-            )
-        self.assertEqual(backend, "gloo")
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertEqual(
+                    self._resolve(8, 1, platform_cls=platform_cls), "tpu_dist"
+                )
+
+    def test_unpublished_parallel_defaults_to_tpu_dist(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertEqual(
+                    platform_cls().get_torch_distributed_backend_str(), "tpu_dist"
+                )
 
 
 class TestPipelineGroupCommunicators(CustomTestCase):

@@ -245,5 +245,111 @@ class TestPagedExpertsAutoSizing(CustomTestCase):
                 self.assertEqual(sizing.mamba_slots, slots)
 
 
+class TestPlatformPoolAndAllocatorHooks(CustomTestCase):
+    """HybridLinearKVPool MHA pool and KVCacheConfigurator paged allocator both
+    dispatch through existing SRTPlatform hooks without is_tpu() branches."""
+
+    def test_hybrid_linear_kv_pool_uses_platform_mha_pool_cls(self):
+        from sglang.srt.mem_cache import memory_pool
+
+        captured = {}
+
+        class _FakePlatformMHAPool:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+                self.size = kwargs["size"]
+                self.dtype = kwargs["dtype"]
+                self.layer_num = kwargs["layer_num"]
+                self.device = kwargs["device"]
+
+            def get_kv_size_bytes(self):
+                return 0, 0
+
+        for has_platform_pool in (True, False):
+            captured.clear()
+            platform = SRTPlatform()
+            platform.get_kv_pool_cls = mock.Mock(
+                return_value=_FakePlatformMHAPool if has_platform_pool else None
+            )
+            with (
+                self.subTest(has_platform_pool=has_platform_pool),
+                mock.patch.object(memory_pool, "current_platform", platform),
+                mock.patch.object(
+                    memory_pool, "MHATokenToKVPool", _FakePlatformMHAPool
+                ),
+            ):
+                pool = memory_pool.HybridLinearKVPool(
+                    size=16,
+                    dtype=torch.bfloat16,
+                    page_size=4,
+                    head_num=2,
+                    head_dim=16,
+                    full_attention_layer_ids=[0, 2],
+                    device="cpu",
+                    mamba_pool=SimpleNamespace(size=4),
+                    enable_memory_saver=False,
+                    quant_method="fp8",
+                )
+            self.assertIsInstance(pool.full_kv_pool, _FakePlatformMHAPool)
+            if has_platform_pool:
+                self.assertNotIn("quant_method", captured)
+            else:
+                self.assertEqual(captured.get("quant_method"), "fp8")
+
+    def test_paged_allocator_uses_get_paged_allocator_cls_without_is_tpu(self):
+        from sglang.srt.mem_cache import kv_cache_configurator as kvc_mod
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        fake_allocator = object()
+        allocator_cls = mock.Mock(return_value=fake_allocator)
+
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            allocator_cls.reset_mock()
+            platform = platform_cls()
+            platform.get_paged_allocator_cls = mock.Mock(return_value=allocator_cls)
+            cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
+            cfg.is_hybrid_swa = False
+            cfg.kv_cache_dtype = torch.bfloat16
+            cfg.device = "cpu"
+            sizes = SimpleNamespace(max_total_num_tokens=64)
+            with (
+                self.subTest(platform=platform_cls.__name__),
+                mock.patch.object(kvc_mod, "current_platform", platform),
+                mock.patch.object(
+                    kvc_mod, "_need_sorted_free_pages", return_value=False
+                ),
+                mock.patch.object(
+                    kvc_mod,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_dcp_size=2),
+                ),
+                mock.patch.object(
+                    kvc_mod, "get_schedule", return_value=SimpleNamespace(page_size=16)
+                ),
+                mock.patch.object(
+                    kvc_mod,
+                    "get_memory",
+                    return_value=SimpleNamespace(enable_hisparse=False),
+                ),
+            ):
+                result = cfg._build_token_to_kv_pool_allocator(
+                    sizes=sizes,
+                    token_to_kv_pool=SimpleNamespace(),
+                    is_compressed_kv_model=False,
+                    req_to_token_pool=SimpleNamespace(),
+                    token_to_kv_pool_allocator=None,
+                )
+            self.assertIs(result, fake_allocator)
+            allocator_cls.assert_called_once_with(
+                128,
+                page_size=32,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=mock.ANY,
+                need_sort=False,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

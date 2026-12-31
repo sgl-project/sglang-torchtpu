@@ -54,7 +54,6 @@ def _batch(indices):
 
 @pytest.mark.parametrize("indices", [[4], [3, 1], [4, 0, 2], [1, 4, 0, 3]])
 def test_host_decode_allocation_uses_request_index_mirror(monkeypatch, indices):
-    monkeypatch.setattr(allocation, "_is_tpu", True)
     monkeypatch.setattr(allocation, "_is_npu", False)
     monkeypatch.setattr(allocation, "_alloc_page_size", lambda batch: 16)
     table = torch.arange(5 * 16, dtype=torch.int32).reshape(5, 16)

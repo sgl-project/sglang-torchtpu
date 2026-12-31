@@ -4456,10 +4456,6 @@ class HybridLinearKVPool(KVCache):
         self._mamba_translate = lambda ids: ids
         self.use_mla = use_mla
         self.use_dsa = use_dsa
-        # TPU is in-tree but supplies its own pool classes, like OOT platforms.
-        uses_platform_pools = (
-            current_platform.is_out_of_tree() or current_platform.is_tpu()
-        )
         if full_kv_pool is not None:
             # Shared-KV-pool path: the caller built an MHA view
             # aliasing the shared byte buffer.
@@ -4471,12 +4467,12 @@ class HybridLinearKVPool(KVCache):
                 else MHATokenToKVPool
             )
             quant_method_kwarg = {"quant_method": quant_method}
-            # TPU is a known-enum platform (is_out_of_tree() is False) but still
-            # overrides the MHA pool class (fused RPA-v3 layout), so include it.
-            if uses_platform_pools:
-                TokenToKVPoolClass = (
-                    current_platform.get_kv_pool_cls(kind="mha") or TokenToKVPoolClass
-                )
+            # Platforms supplying a custom MHA pool (e.g. TPU fused RPA-v3 or
+            # OOT pools) do not accept core's quant_method kwarg.
+            if (
+                platform_cls := current_platform.get_kv_pool_cls(kind="mha")
+            ) is not None:
+                TokenToKVPoolClass = platform_cls
                 quant_method_kwarg = {}
             post_capture_kwargs = (
                 {"post_capture_active": True} if post_capture_active else {}

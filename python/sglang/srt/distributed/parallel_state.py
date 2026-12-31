@@ -2291,21 +2291,17 @@ def init_model_parallel_group(
         use_mscclpp = _ENABLE_MSCCLPP
     if use_torch_symm_mem_allreduce is None:
         use_torch_symm_mem_allreduce = _ENABLE_TORCH_SYMM_MEM_ALL_REDUCE
-    # All three of these communicators are CUDA-only (PyNcclCommunicator,
-    # CustomAllReduce, MscclppCommunicator, TorchSymmMemCommunicator all
-    # call torch.cuda.device(...) which raises on TPU). Disable for tpu_dist.
-    if backend == "tpu_dist":
+    platform = platforms.current_platform
+    # CustomAllReduce, PyMscclppCommunicator, and TorchSymmMemCommunicator are
+    # CUDA-alike only; disable them on non-CUDA platforms.
+    if not platform.is_cuda_alike():
         use_custom_allreduce = False
-        use_mscclpp_allreduce = False
+        use_mscclpp = False
         use_torch_symm_mem_allreduce = False
     if use_pynccl is None:
-        platform = platforms.current_platform
-        if platform.is_out_of_tree() and not platform.capabilities.supports_pynccl:
-            use_pynccl = False
-        else:
-            use_pynccl = not (
-                _is_npu or _is_xpu or _is_mlu or backend in ("mooncake", "tpu_dist")
-            )
+        # Every platform declares capabilities.supports_pynccl (True on
+        # CUDA/ROCm/MUSA/SAIL, False on CPU/NPU/XPU/MLU/MPS/TPU/default OOT).
+        use_pynccl = platform.capabilities.supports_pynccl and backend != "mooncake"
     return platforms.current_platform.get_group_coordinator_cls()(
         group_ranks=group_ranks,
         local_rank=local_rank,

@@ -3758,12 +3758,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             ),
             {},
         )
-        self.assertEqual(
-            _moe_runner_backend_quant_constraints(
-                _view(device="tpu", speculative_algorithm="EAGLE3")
-            ),
-            {"moe_runner_backend": "pallas_tpu"},
-        )
         self.assertEqual(_moe_runner_backend_quant_constraints(_view()), {})
 
     def test_gguf_quantization_pass(self):

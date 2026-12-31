@@ -284,6 +284,20 @@ def _default_free_swa_slots_on_tpu(server_args, previous):
         field.set(True)
 
 
+# Builtin speculative algorithms served by TpuSpecWorker.
+_SUPPORTED_SPEC_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "DFLASH", "DSPARK"})
+
+# The draft backends speculative/draft_utils.py and DRAFT_ATTENTION_BACKEND_CHOICES
+# support on TPU.
+_SUPPORTED_DRAFT_ATTENTION_BACKENDS = frozenset(
+    {
+        "pallas_tpu_rpa_v3",
+        "pallas_tpu_rpa_batched",
+        "pallas_tpu_mla",
+    }
+)
+_DEFAULT_DRAFT_ATTENTION_BACKEND = "pallas_tpu_rpa_v3"
+
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
@@ -2332,6 +2346,24 @@ class TpuSRTPlatform(SRTPlatform):
         # TPU resolves DeepSeek DSA in apply_server_args_defaults.
         return False
 
+    def supports_speculative_algorithm(self, algorithm: str) -> bool:
+        return str(algorithm).upper() in _SUPPORTED_SPEC_ALGORITHMS
+
+    def supports_speculative_draft_attention_backend(
+        self, algorithm: str, backend: str
+    ) -> bool:
+        if not self.supports_speculative_algorithm(algorithm):
+            return False
+        return backend in _SUPPORTED_DRAFT_ATTENTION_BACKENDS
+
+    def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
+        if not self.supports_speculative_algorithm(algorithm):
+            raise ValueError(
+                f"Speculative algorithm {algorithm!r} is not supported on TPU; "
+                f"supported: {sorted(_SUPPORTED_SPEC_ALGORITHMS)}."
+            )
+        return _DEFAULT_DRAFT_ATTENTION_BACKEND
+
     def supports_speculative_dp_attention(self, algorithm: str) -> bool:
         # Every experimental TpuSpecWorker serves DP attention; core's DFlash worker does not.
         # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
@@ -2768,7 +2800,17 @@ class TpuSRTPlatform(SRTPlatform):
         return (total - used, total)
 
     def get_torch_distributed_backend_str(self) -> str:
-        return "tpu_dist"
+        # tpu_dist bootstrap requires one TPU device per process; on multi-chip
+        # hosts with tp_size * pp_size == 1 PJRT sees multiple chips and raises,
+        # so use gloo for a single-process world (matching multimodal_gen).
+        from sglang.srt.runtime_context import get_parallel
+
+        try:
+            parallel = get_parallel()
+            world_size = parallel.tp_size * parallel.pp_size
+        except (ValueError, RuntimeError):
+            return "tpu_dist"
+        return "gloo" if world_size == 1 else "tpu_dist"
 
     @classmethod
     def inference_mode(cls):
