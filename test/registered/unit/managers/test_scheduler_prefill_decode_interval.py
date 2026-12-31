@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -37,10 +38,15 @@ def _make_scheduler(
     min_bs: int,
     require_mlp_sync: bool = False,
     below_min_bs: int = 0,
+    chunked: int = 0,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
+    scheduler.prefill_decode_interval_chunked = chunked
+    scheduler._prefill_decode_interval_armed = interval
+    scheduler._prefill_decode_interval_chunked_armed = False
     scheduler._prefill_decode_interval_remaining = 0
+    scheduler.chunked_reqs = []
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.prefill_decode_interval_below_min_bs = below_min_bs
     scheduler.require_mlp_sync = require_mlp_sync
@@ -160,6 +166,54 @@ class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
         self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(0)))
         running = _make_running_batch(3, prefill_only=True)
         self.assertTrue(scheduler._should_defer_prefill(running))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
+
+
+class TestPrefillDecodeIntervalChunked(unittest.TestCase):
+    def _arm_after_chunk(self, scheduler: Scheduler, *, prompt_continues: bool):
+        scheduler.chunked_reqs = [SimpleNamespace()] if prompt_continues else []
+        _arm(scheduler)
+
+    def test_chunk_with_more_to_come_arms_the_chunked_interval(self):
+        scheduler = _make_scheduler(interval=0, min_bs=0, chunked=3)
+        self._arm_after_chunk(scheduler, prompt_continues=True)
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 3)
+
+    def test_last_chunk_arms_only_the_plain_interval(self):
+        scheduler = _make_scheduler(interval=0, min_bs=0, chunked=3)
+        self._arm_after_chunk(scheduler, prompt_continues=False)
+
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(4)))
+
+    def test_chunked_rounds_add_to_the_plain_interval_after_a_chunk(self):
+        scheduler = _make_scheduler(interval=5, min_bs=0, chunked=3)
+        self._arm_after_chunk(scheduler, prompt_continues=True)
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 8)
+
+    def test_plain_interval_applies_after_a_last_chunk(self):
+        scheduler = _make_scheduler(interval=2, min_bs=0, chunked=3)
+        self._arm_after_chunk(scheduler, prompt_continues=False)
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 2)
+
+    def test_below_min_bs_rounds_count_from_the_chunked_interval(self):
+        scheduler = _make_scheduler(interval=0, min_bs=3, below_min_bs=2, chunked=6)
+        self._arm_after_chunk(scheduler, prompt_continues=True)
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(4)))
+        # One round has run since the chunk, so a shrunken batch waits one more.
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(2)))
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(2)))
+
+    @parameterized.expand([(False,), (True,)])
+    def test_nothing_decoding_runs_the_next_chunk_at_once(self, require_mlp_sync):
+        # Without DP attention, a gathered MoE buffer also requires the MLP sync.
+        scheduler = _make_scheduler(
+            interval=0, min_bs=0, chunked=3, require_mlp_sync=require_mlp_sync
+        )
+        self._arm_after_chunk(scheduler, prompt_continues=True)
+
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
 
 

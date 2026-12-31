@@ -925,6 +925,26 @@ class TestPrepareServerArgs(CustomTestCase):
                 model_path="dummy", prefill_decode_interval_below_min_bs=8
             ).resolve_once()
 
+        with self.assertRaisesRegex(
+            ValueError, "--prefill-decode-interval-chunked must be non-negative"
+        ):
+            ServerArgs(
+                model_path="dummy", prefill_decode_interval_chunked=-1
+            ).resolve_once()
+
+        # A rank-local chunked prompt must not split the DP ranks' cadence.
+        with self.assertRaisesRegex(
+            ValueError,
+            "--prefill-decode-interval-chunked is not supported with "
+            "data-parallel attention",
+        ):
+            ServerArgs(
+                model_path="dummy",
+                tp_size=2,
+                attn_dp_size=2,
+                prefill_decode_interval_chunked=4,
+            ).resolve_once()
+
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)
         self.assertEqual(

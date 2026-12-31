@@ -1509,6 +1509,12 @@ class Scheduler(
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
+        self.prefill_decode_interval_chunked = (
+            get_schedule().prefill_decode_interval_chunked
+        )
+        # The interval the last extend armed: rounds deferred count from it.
+        self._prefill_decode_interval_armed = self.prefill_decode_interval
+        self._prefill_decode_interval_chunked_armed = False
         self._prefill_decode_interval_remaining = 0
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
@@ -1578,17 +1584,22 @@ class Scheduler(
         # decode once the batch is large enough.
         # With nothing decoding there is no decode to protect, and waiting only
         # idles the GPU between chunks. DP attention keeps the synchronized
-        # cadence because peer ranks may still be decoding.
+        # cadence because peer ranks may still be decoding; the chunked
+        # interval refuses DP attention, so it never keeps it.
         # Arming always sets the full interval, so this counts from the last arm.
         rounds_deferred = (
-            self.prefill_decode_interval - self._prefill_decode_interval_remaining
+            self._prefill_decode_interval_armed
+            - self._prefill_decode_interval_remaining
         )
         small_batch_ready = (
             running_batch.batch_size() < self.prefill_decode_interval_min_bs
             and rounds_deferred >= self.prefill_decode_interval_below_min_bs
         )
         nothing_decodes = running_batch.is_empty() or running_batch.is_prefill_only
-        if small_batch_ready or (nothing_decodes and not self.require_mlp_sync):
+        keep_cadence = (
+            self.require_mlp_sync and not self._prefill_decode_interval_chunked_armed
+        )
+        if small_batch_ready or (nothing_decodes and not keep_cadence):
             self._prefill_decode_interval_remaining = 0
             return False
 
@@ -1609,7 +1620,10 @@ class Scheduler(
         ).finalize(actual_prefill_bs=0)
 
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
-        if self.prefill_decode_interval == 0 or batch is None:
+        if batch is None or (
+            self.prefill_decode_interval == 0
+            and self.prefill_decode_interval_chunked == 0
+        ):
             return
 
         # DP attention synchronizes this flag across ranks. This keeps every
@@ -1621,7 +1635,16 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            interval = self.prefill_decode_interval
+            # The batch prefilled a chunk of a prompt that has more to come.
+            self._prefill_decode_interval_chunked_armed = (
+                self.chunked_req is not None
+                and self.prefill_decode_interval_chunked > 0
+            )
+            if self._prefill_decode_interval_chunked_armed:
+                interval += self.prefill_decode_interval_chunked
+            self._prefill_decode_interval_armed = interval
+            self._prefill_decode_interval_remaining = interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.

@@ -887,6 +887,15 @@ def validate_prefill_decode_interval(server_args: Any):
             "--prefill-decode-interval-below-min-bs needs "
             "--prefill-decode-interval-min-bs > 0."
         )
+    if cfg.prefill_decode_interval_chunked < 0:
+        raise ValueError("--prefill-decode-interval-chunked must be non-negative.")
+    # Each DP rank prefills its own prompts, so a cadence armed by a rank-local
+    # chunked prompt would split the ranks' synchronized prefill/decode rounds.
+    if cfg.prefill_decode_interval_chunked > 0 and attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "--prefill-decode-interval-chunked is not supported with "
+            "data-parallel attention."
+        )
 
 
 def default_unset_prefill_decode_interval(server_args: Any):
