@@ -89,19 +89,21 @@ class TestAttentionSplitRows(CustomTestCase):
         self.assertEqual(_rows(bare, 4096), 0)
 
     def test_rows_that_leave_the_layer(self):
-        # MTP top-k sharing and the top-k capturer need every token's rows.
+        # MTP top-k sharing and the top-k capturer need every token's rows: the
+        # indexer assembles them (TestIndexTopkKeepsLocalRows), and attention
+        # still splits.
         backend = _backend(32, qblock_op=False)
         seed = SimpleNamespace(dsa_seed_topk_capture=torch.zeros(1))
         for batch in (
             SimpleNamespace(forward_mode=_Mode(), reuse_dsa_topk_indices=True),
             SimpleNamespace(forward_mode=_Mode(), spec_info=seed),
         ):
-            self.assertEqual(backend._attention_split_rows(batch, 4096), 0)
+            self.assertEqual(backend._attention_split_rows(batch, 4096), 128)
         with mock.patch(
             "sglang.srt.state_capturer.indexer_topk.get_global_indexer_capturer",
             lambda: object(),
         ):
-            self.assertEqual(_rows(backend, 4096), 0)
+            self.assertEqual(_rows(backend, 4096), 128)
 
 
 @unittest.skipUnless(_HAS_JAX, "requires JAX")
@@ -193,7 +195,7 @@ class TestAttentionSplitNeedsTheIndexerSplit(CustomTestCase):
 
 
 class TestIndexTopkKeepsLocalRows(CustomTestCase):
-    def _index_topk(self, attention_split):
+    def _index_topk(self, attention_split, leave_layer=False):
         # T=2048 at TP4: 512 rows per rank.
         backend = _backend(4, split=attention_split, qblock_op=False)
         local = torch.arange(512 * 16, dtype=torch.int32).view(512, 16)
@@ -207,7 +209,9 @@ class TestIndexTopkKeepsLocalRows(CustomTestCase):
             lambda axis, device: torch.tensor(1),
         ):
             out = backend.index_topk(
-                forward_batch=SimpleNamespace(forward_mode=_Mode()),
+                forward_batch=SimpleNamespace(
+                    forward_mode=_Mode(), reuse_dsa_topk_indices=leave_layer
+                ),
                 layer_id=0,
                 query=torch.zeros(2048, 32, 128),
                 key=torch.zeros(2048, 128),
@@ -222,14 +226,19 @@ class TestIndexTopkKeepsLocalRows(CustomTestCase):
         all_reduce.assert_not_called()
 
     def test_without_it_the_rows_are_assembled(self):
-        out, local, all_reduce = self._index_topk(attention_split=False)
-        all_reduce.assert_called_once()
-        self.assertEqual(tuple(out.shape), (2048, 16))
-        self.assertTrue(torch.equal(out[512:1024], local))  # rank 1's slot
+        for kwargs in (
+            dict(attention_split=False),
+            # Rows that leave the layer are the whole batch's, split or not.
+            dict(attention_split=True, leave_layer=True),
+        ):
+            out, local, all_reduce = self._index_topk(**kwargs)
+            all_reduce.assert_called_once()
+            self.assertEqual(tuple(out.shape), (2048, 16))
+            self.assertTrue(torch.equal(out[512:1024], local))  # rank 1's slot
 
 
 class TestPooledIndexTopkKeepsLocalRows(CustomTestCase):
-    def _index_topk_kpool(self, attention_split):
+    def _index_topk_kpool(self, attention_split, leave_layer=False):
         # GLM-5.3-Flash at T=4096, TP8: 512 rows per rank, 512 picked pools.
         backend = _backend(8, split=attention_split, qblock_op=False)
         backend._kpool, backend._topk, backend._kpool_width = 4, 2048, 2176
@@ -247,7 +256,9 @@ class TestPooledIndexTopkKeepsLocalRows(CustomTestCase):
             lambda axis, device: torch.tensor(3),
         ):
             out = backend.index_topk_kpool(
-                forward_batch=SimpleNamespace(forward_mode=_Mode()),
+                forward_batch=SimpleNamespace(
+                    forward_mode=_Mode(), reuse_dsa_topk_indices=leave_layer
+                ),
                 layer_id=0,
                 query=torch.zeros(4096, 32, 128),
                 key=torch.zeros(4096, 128),
@@ -271,13 +282,17 @@ class TestPooledIndexTopkKeepsLocalRows(CustomTestCase):
         backend._kpool_expand_op.assert_not_called()
 
     def test_without_it_the_pools_are_assembled(self):
-        out, local, backend = self._index_topk_kpool(attention_split=False)
-        self.assertIs(out, backend._kpool_expand_op.return_value)
-        backend._idx_split_group.all_reduce.assert_called_once()
-        picked = backend._kpool_expand_op.call_args.args[0]
-        self.assertEqual(tuple(picked.shape), (4096, 512))
-        self.assertTrue(torch.equal(picked[1536:2048], local))  # rank 3's slot
-        backend._kpool_expand_window_op.assert_not_called()
+        for kwargs in (
+            dict(attention_split=False),
+            dict(attention_split=True, leave_layer=True),
+        ):
+            out, local, backend = self._index_topk_kpool(**kwargs)
+            self.assertIs(out, backend._kpool_expand_op.return_value)
+            backend._idx_split_group.all_reduce.assert_called_once()
+            picked = backend._kpool_expand_op.call_args.args[0]
+            self.assertEqual(tuple(picked.shape), (4096, 512))
+            self.assertTrue(torch.equal(picked[1536:2048], local))  # rank 3's slot
+            backend._kpool_expand_window_op.assert_not_called()
 
 
 class _Ranks:
@@ -329,7 +344,9 @@ class TestForwardMlaTokenSplit(CustomTestCase):
     # ranks light; the layout code reads the widths from the tensors.
     NOPE, ROPE, TOPK = 16, 8, 16
 
-    def _run(self, world, num_tokens, cu_q_lens, heads=3, zero_rope=False):
+    def _run(
+        self, world, num_tokens, cu_q_lens, heads=3, zero_rope=False, whole_rows=False
+    ):
         rows = _split_rows(num_tokens, world)
         g = torch.Generator().manual_seed(world * 10_000 + num_tokens)
         ql = [
@@ -339,6 +356,7 @@ class TestForwardMlaTokenSplit(CustomTestCase):
             torch.randn(num_tokens, heads, self.ROPE, generator=g) for _ in range(world)
         ]
         topk = torch.randint(-1, 1 << 17, (world * rows, self.TOPK), generator=g)
+        topk[num_tokens:] = -1  # the indexer's rows past the batch
         cu_q_lens = torch.tensor(cu_q_lens, dtype=torch.int32)
         ranks, seen = _Ranks(world), {}
 
@@ -359,8 +377,11 @@ class TestForwardMlaTokenSplit(CustomTestCase):
             backend._zero_rope = zero_rope
             args = (ql[rank], qpe[rank]) + (None,) * 6 + (cu_q_lens, None, None)
             args += (0.1, 1.0, 1.0)
-            local_topk = topk[rank * rows : (rank + 1) * rows]
-            return backend._forward_mla_token_split(args, local_topk, rows)
+            if whole_rows:  # rows that leave the layer: the whole batch's
+                rank_topk = topk[:num_tokens]
+            else:
+                rank_topk = topk[rank * rows : (rank + 1) * rows]
+            return backend._forward_mla_token_split(args, rank_topk, rows)
 
         with (
             mock.patch(
@@ -405,6 +426,11 @@ class TestForwardMlaTokenSplit(CustomTestCase):
         self._run(32, 4096, [0, 37, 1000, 4083, 4083, 4083, 4083, 4083, 4083])
         self._run(8, 4096, [0, 3000, 4096, 4096, 4096, 4096, 4096, 4096, 4096])
         self._run(4, 200, [0, 10, 170, 170, 170])
+
+    def test_whole_batch_rows(self):
+        # Rows that leave the layer reach attention whole; each rank attends
+        # its window of them (T=4000: the last window runs past T).
+        self._run(8, 4000, [0, 3000, 4000] + [4000] * 6, whole_rows=True)
 
     def test_zero_rope_layout(self):
         # GLM-5.3-Flash: TP8, 8 heads per rank, no rope.

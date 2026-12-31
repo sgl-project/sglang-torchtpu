@@ -691,15 +691,15 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
         Static per trace, like _indexer_split_rows: prefill batches the
         indexer splits and the per-query kernel would attend. Batches the
-        query-blocked kernel takes keep it.
+        query-blocked kernel takes keep it. Where the rows leave the layer
+        (_topk_rows_leave_layer: the MTP draft prompt's top-k seeds), the
+        indexer still assembles the whole batch's rows and each rank attends
+        its window of them.
         """
         # getattr: tests build the backend without __init__.
         if not getattr(self, "_attn_split_world", 0):
             return 0
         if not forward_batch.forward_mode.is_extend_without_speculative():
-            return 0
-        # Rows that leave the layer must be the whole batch's.
-        if _topk_rows_leave_layer(forward_batch):
             return 0
         rows = self._indexer_split_rows(forward_batch, num_tokens)
         if not rows or self._prefill_takes_qblock(num_tokens):
@@ -900,7 +900,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             key_store,
             split_rows,
         )  # i32[split_rows, topk]
-        if self._attention_split_rows(forward_batch, num_tokens):
+        if self._attention_split_rows(
+            forward_batch, num_tokens
+        ) and not _topk_rows_leave_layer(forward_batch):
             # The attention token split attends this rank's window with these
             # rows; no other rank needs them.
             return local_rows
@@ -1151,7 +1153,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             split_rows,
             raw_ring_pages_cnt,
         )  # i32[split_rows, topk // kpool]
-        if self._attention_split_rows(forward_batch, num_tokens):
+        if self._attention_split_rows(
+            forward_batch, num_tokens
+        ) and not _topk_rows_leave_layer(forward_batch):
             # The attention token split attends this rank's window with these
             # rows; no other rank needs them.
             return self._kpool_expand_window_op(
@@ -1487,7 +1491,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         """Prefill attention with SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.
 
         Each rank holds its heads' queries for all T tokens and the indexer
-        rows of its window ``[rank * rows, (rank + 1) * rows)``. An all-to-all
+        rows of its window ``[rank * rows, (rank + 1) * rows)`` (or of the whole
+        batch, when they also leave the layer). An all-to-all
         gives each rank its window's queries for every head; the window op
         stores the step's latents (every token, on every rank) and attends the
         window; a second all-to-all returns each rank's heads for every token.
@@ -1499,6 +1504,18 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         ql_nope, q_pe, cu_q_lens = args[0], args[1], args[8]
         num_tokens, heads, nope = ql_nope.shape
         world = self._attn_split_world
+        rank = _rank_tensor("attn_tp", ql_nope.device)
+        if topk_indices.shape[0] != rows:
+            # The whole batch's rows: take this rank's window.
+            if world * rows != topk_indices.shape[0]:
+                topk_indices = torch.nn.functional.pad(
+                    topk_indices,
+                    (0, 0, 0, world * rows - topk_indices.shape[0]),
+                    value=-1,
+                )
+            topk_indices = topk_indices.view(world, rows, -1).index_select(
+                0, rank.reshape(1)
+            )[0]
         # Send block j = window j's tokens: [world, rows * heads * (512 + 64)].
         # A zero rope lane stays home: the window op gets zeros of its own.
         q = ql_nope if self._zero_rope else torch.cat([ql_nope, q_pe], dim=-1)
@@ -1513,7 +1530,6 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         else:
             window_q_pe = q[..., nope:].contiguous()
         # The window's own cu_q_lens: each request's tokens inside the window.
-        rank = _rank_tensor("attn_tp", q.device)
         window_cu_q_lens = (cu_q_lens - rank * rows).clamp(0, rows).to(torch.int32)
         out = self._window_op(
             q[..., :nope].contiguous(),
