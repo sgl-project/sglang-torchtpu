@@ -1353,7 +1353,8 @@ class TpuEnvs:
     # "" (default) is off. Logs site=commit_in_verify.
     SGLANG_TPU_DSV41_COMMIT_IN_VERIFY = EnvStr("")
     # With SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: the decode buckets (requests) whose
-    # fused programs compile at startup, e.g. "2,4"; "" compiles every bucket.
+    # fused programs compile at startup, e.g. "2,4"; "" takes the buckets up to 4
+    # requests and logs the ones it leaves out. Larger ones are opt-in: name them.
     # Each is a verify-sized compile; other buckets keep the separate launches.
     SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS = EnvStr("")
     # With SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: a busy step in a bucket the flag did

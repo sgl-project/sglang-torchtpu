@@ -7,6 +7,7 @@ Layout 2 (TP8 attention / attn_dp 1 / EP4 local MoE), max_running_requests 8, de
 [1, 2, 4, 8] (no bs=3), extend bucket [2048], mem_fraction_static 0.905,
 prefill_decode_interval 96 (alt 64), prefill_max_requests 4, HiCache off.
 The bs=8 bucket (48 rows) runs both megakernels too; only layers 0 + 1 stay unfused there.
+All 8 verify megakernel segments (layers 2-39) are checked at boot.
 
 Draft precision: strict BF16 draft head (MARKOV_FP8_HEAD=0, VOCAB_PARALLEL_FP8_DROP_BF16=0).
 R4 expert replicas (dsv41_flash_ep4_c4_replicas_r4.json) are opt-in via ``build_v3(...,
@@ -15,7 +16,6 @@ For real serving or accuracy gates (no simulated acceptance), use ``PRODUCTION_C
 """
 
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_agx_v3_common import (
-    EXPECT_NONE_ENV,
     HICACHE_OFF_ENV,
     build_v3,
 )
@@ -34,7 +34,8 @@ SOURCE = {
 KIT_SETTINGS = {"CPU_PIN": "main-isolate", "DURATION": 3600}
 ENV = {
     **HICACHE_OFF_ENV,
-    **EXPECT_NONE_ENV,
+    # All 8 verify MK segments checked on every bs in [1, 2, 4, 8] (rows <= 48).
+    "SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT": "",
 }
 SERVER_ARGS = {
     "max_running_requests": 8,

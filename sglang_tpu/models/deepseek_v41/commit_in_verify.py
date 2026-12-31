@@ -69,6 +69,9 @@ logger = logging.getLogger(__name__)
 
 SITE = "commit_in_verify"
 MODES = ("1", "check")
+# Without SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS the flag takes the decode
+# buckets up to this many requests; larger ones have to be named.
+DEFAULT_MAX_BUCKET = 4
 # check: launches of each fused program checked against the separate programs.
 # Arbitrary; enough to cover a bucket's first steps.
 CHECK_LAUNCHES = 8
@@ -141,12 +144,22 @@ def mode() -> str:
 
 
 def selected_buckets(buckets: Sequence[int]) -> tuple[int, ...]:
-    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS among ``buckets`` (all if unset)."""
+    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS among ``buckets``; if unset, those
+    of at most DEFAULT_MAX_BUCKET requests, with a line naming the others."""
     from sglang_tpu.envs import envs as tpu_envs
 
     raw = (tpu_envs.SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS.get() or "").strip()
     if not raw:
-        return tuple(buckets)
+        left_out = [b for b in buckets if b > DEFAULT_MAX_BUCKET]
+        if left_out:
+            logger.info(
+                "[dsv41] site=%s buckets left out: %s (over %d requests; "
+                "SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS can name them)",
+                SITE,
+                ",".join(map(str, left_out)),
+                DEFAULT_MAX_BUCKET,
+            )
+        return tuple(b for b in buckets if b <= DEFAULT_MAX_BUCKET)
     wanted = {int(part) for part in raw.split(",") if part.strip()}
     unknown = wanted - set(buckets)
     if unknown:

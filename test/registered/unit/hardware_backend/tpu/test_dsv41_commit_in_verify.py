@@ -564,7 +564,7 @@ def _run(
     mode,
     *,
     variant="greedy_top_k",
-    buckets="",
+    buckets="1,2,4,8",
     poison=False,
     guard=None,
     rank_check=0,
@@ -991,6 +991,33 @@ def test_invalid_flag_value_raises():
     with RP.tpu_envs.SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS.override("3"):
         with pytest.raises(ValueError, match="BUCKETS"):
             civ.selected_buckets((1, 2, 4))
+
+
+def test_unset_buckets_leave_out_more_than_4_requests(caplog):
+    """The flag alone takes the buckets up to 4 requests and names the ones it
+    leaves out; a list can name every bucket."""
+    flag = RP.tpu_envs.SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS
+
+    def lines():
+        return [m for m in caplog.messages if "buckets left out" in m]
+
+    with caplog.at_level("INFO", logger=civ.__name__), flag.override(""):
+        assert civ.selected_buckets((1, 2, 4)) == (1, 2, 4)
+        assert not lines()
+        assert civ.selected_buckets((1, 2, 4, 6, 8)) == (1, 2, 4)
+        assert len(lines()) == 1 and "left out: 6,8 " in lines()[0], lines()
+        assert civ.selected_buckets((8,)) == ()
+    caplog.clear()
+    with caplog.at_level("INFO", logger=civ.__name__), flag.override("1,2,4,6,8"):
+        assert civ.selected_buckets((1, 2, 4, 6, 8)) == (1, 2, 4, 6, 8)
+        assert not lines()
+
+
+def test_unset_buckets_keep_the_separate_programs_above_4_requests():
+    off, _ = _arms()
+    on = _run("1", buckets="")
+    _assert_same(off, on)
+    assert sorted(on[0].forms) == [f"bs{b}/greedy_top_k" for b in (1, 2, 4)]
 
 
 def test_flags_are_keyed_and_default_off():

@@ -60,8 +60,9 @@ R11X_ENV: dict = {
     "SGLANG_TPU_DSV41_VERIFY_WINDOW_NUMPY_STAGE": "1",
 }
 
-# Above 4 requests a decode bucket's verify rows (36+) run every megakernel segment unfused by design, so the
-# megakernel's expected-engagement boot check must expect none (c8, c16, c32).
+# A decode bucket with more verify rows than SGLANG_TPU_DSV41_L2_VERIFY_MK_MAX_ROWS (24 by default: 4 requests) runs
+# every megakernel segment unfused by design, so the megakernel's expected-engagement boot check must expect none: v2
+# c8, c16 and c32 (default limit), v3 c16 (limit 48, 96 rows at 16 requests). v3 c8 (48 rows) keeps the check.
 EXPECT_NONE_ENV: dict = {"SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT": "none"}
 
 # What the kit's render_config.py sets on every AgentX boot.
