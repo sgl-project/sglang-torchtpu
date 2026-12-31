@@ -1528,7 +1528,7 @@ def test_static_verify_segment_matches_mixed_pass(kv_layout):
     )
 
 
-@pytest.mark.parametrize("decode_bkv_p", [2, 8])
+@pytest.mark.parametrize("decode_bkv_p", [2, 4])
 @pytest.mark.parametrize("page_table_in_hbm", [False, True])
 @pytest.mark.parametrize("decode_query_size", [2, 3, 4])
 def test_batched_verify_pass_matches_mixed_pass(
@@ -1538,9 +1538,9 @@ def test_batched_verify_pass_matches_mixed_pass(
     `decode_query_size` rows per sequence packed per head) give the mixed pass's
     top-k. The lengths mix 1 to 4 KV blocks per tile and one sequence of
     `decode_query_size` tokens (no compressed position below 4), so members of a
-    tile and of a packed group run out at different steps. `decode_bkv_p` 8 gives
-    the decode passes a whole page-table row per block, larger than the mixed
-    pass's, as kpool_score_step does with the table in HBM."""
+    tile and of a packed group run out at different steps. `decode_bkv_p` 4 gives
+    the decode passes larger KV blocks than the mixed pass's (1 or 2 per
+    sequence), as kpool_score_step does with the table in HBM."""
     qw = decode_query_size
     S_list = (4096, 1024, 3600, qw, 2400, 520, 4000, 1200)
     T_list = (qw,) * len(S_list)
