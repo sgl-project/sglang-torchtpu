@@ -1009,6 +1009,9 @@ class TpuEnvs:
     # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
     SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
 
+    # Fused EP MoE v2: opt-in lossy INT4 dispatch wire quantization (1 = on).
+    SGLANG_TPU_FUSED_EP_MOE_DISPATCH_INT4 = EnvInt(0)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
