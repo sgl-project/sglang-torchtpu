@@ -938,6 +938,11 @@ class TpuEnvs:
     # Batched RPA backend returns each head's output RMS-normalized (weightless, this
     # eps); Muse Spark's attention then skips its own output head norm.
     SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS = EnvFloat(None)
+    # With dual-MXU fused streaming enabled on global no_max transposed tiles, offload
+    # every N-th score piece's exp2 from EUP to VALU (0 disables VALU offload; default 3).
+    SGLANG_TPU_RPA_VALU_EXP2_EVERY = EnvInt(3)
+    # Keys per interleaved MXU piece for dual-MXU fused streaming (32 or 64; default 32).
+    SGLANG_TPU_RPA_STREAM_PIECE = EnvInt(32)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)

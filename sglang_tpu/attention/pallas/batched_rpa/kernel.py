@@ -30,6 +30,7 @@ from sglang_tpu.attention.pallas.batched_rpa import (
     schedule,
     stitch_utils,
     transposed,
+    transposed_streams,
     utils,
 )
 
@@ -295,6 +296,7 @@ def rpa_body(
     kv_lens_global_ref: jax.Ref | None,
     # Configs.
     cfgs: configs.RpaConfigs,
+    acc_pool: transposed_streams.MxuAccPool | None = None,
 ):
     if cfgs.use_transposed:
         qt_scratch_ref, qkey_scratch_ref, *extra_scratch, lse_stage_ref = (
@@ -660,6 +662,7 @@ def rpa_body(
             processed_kv_len=processed_kv_len[0],
             cfgs=cfgs,
             vt_ref=vt_scratch_ref,
+            acc_pool=acc_pool,
         )
         if transposed.skips_pad_q(cfgs):
             run_full_q = run_tile
@@ -680,7 +683,15 @@ def rpa_body(
             )
             pl.when(full_tile)(lambda: run_tile(apply_mask=False))
             masked = jnp.logical_not(full_tile)
-            if cfgs.serve.transposed_tri:
+            # Static-offset masked tiles (`tile_tri`) expand straight-line code per
+            # offset; skip them above 1536 keys/tile so wide-bkv kernels stay under
+            # TPU7x's ~48.5K IMEM bundle cliff and fall through to the rolled path.
+            _transposed_tri_max_bkv = 1536
+            if (
+                cfgs.bkv_sz <= _transposed_tri_max_bkv
+                and cfgs.serve.transposed_tri
+                and not transposed_streams.use_streams_mxu(cfgs)
+            ):
                 # Masked tiles of a whole q block at a static query - key offset.
                 s_tri = jnp.maximum(0, schedule_ref.s_idx[step, 0])
                 q_rows_tri = (
@@ -993,6 +1004,13 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
             name += "-tri"
         if cfgs.serve.transposed_out_tok:
             name += "-otok"
+        if cfgs.serve.transposed_kv_loop:
+            name += "-kvl"
+        if cfgs.serve.transposed_streams_fused:
+            name += (
+                f"-sf{cfgs.serve.transposed_stream_piece}"
+                f"v{cfgs.serve.transposed_valu_exp2_every}"
+            )
     elif cfgs.serve.no_max:
         name += "-nm"
     if cfgs.serve.guard_new_kv:
@@ -1112,6 +1130,20 @@ def rpa_kernel(
         actual_steps = schedule_hbm_ref.actual_steps[0]
         num_safe_step_iterations = pl.cdiv(actual_steps, cfgs.max_steps_ub)
 
+        # Allocate dual-MXU ACC refs once at the outermost pallas_call scope
+        # (outside @pl.with_scoped, @pl.loop, emit_pipeline, and pl.when) so
+        # every lowered copy of rpa_body reuses the same <= 100/128-entry pool.
+        use_streams_pool = transposed_streams.use_streams_mxu(cfgs)
+        acc_pool = (
+            transposed_streams.MxuAccPool.create(
+                bkv=cfgs.bkv_sz,
+                acc_rows=cfgs.acct_scratch_shape[1],
+                piece=cfgs.serve.transposed_stream_piece,
+            )
+            if use_streams_pool
+            else None
+        )
+
         @pl.with_scoped(
             final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
             schedule_ref=schedule.RpaSchedule.create_shape_dtype(cfgs).scratch_shapes(),
@@ -1184,6 +1216,7 @@ def rpa_kernel(
                     body=functools.partial(
                         rpa_body,
                         cfgs=cfgs,
+                        acc_pool=acc_pool,
                         cu_q_lens_ref=cu_q_lens_ref,
                         kv_lens_ref=kv_lens_ref,
                         sink_ref=sink_ref,

@@ -8,7 +8,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
-_T, _PAGE, _BLOCK = 4096, 256, 1024
+_T, _PAGE = 4096, 256
 
 
 class TestSptpRpaSchedule(CustomTestCase):
@@ -58,10 +58,13 @@ class TestSptpRpaSchedule(CustomTestCase):
         return int(np.asarray(sched.actual_steps)[0])
 
     def test_extend_steps_visit_every_cached_key_block(self):
-        n_q = _T // _BLOCK
+        from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa
+
+        bq, bkv = rpa._GLOBAL_BLOCKS
+        n_q = _T // bq
         for context in (0, 131072):
             # each q block visits the cached key blocks and the causal new ones
-            want = sum(context // _BLOCK + i for i in range(1, n_q + 1))
+            want = sum((context + (i + 1) * bq + bkv - 1) // bkv for i in range(n_q))
             # the submission's [0, 0, n] and batched RPA's [n, n, n] extend encodings
             for distribution in ([0, 0, 1], [1, 1, 1]):
                 with self.subTest(context=context, distribution=distribution):
