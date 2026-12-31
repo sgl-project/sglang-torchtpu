@@ -10,7 +10,10 @@ from pathlib import Path
 import jax.numpy as jnp
 import pytest
 
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 RPA_V3 = Path(rpa.__file__)
 
