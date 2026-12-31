@@ -31,6 +31,7 @@ if __name__ == "__main__":
 
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
 
+import dataclasses
 import functools
 from typing import NamedTuple
 
@@ -802,8 +803,8 @@ def test_pallas_smem_oom_when_unclamped(monkeypatch):
         res = orig_compute_metadata(*args, **kwargs)
         # Return metadata arrays of length 100,000.
         # In Pallas, 100,000 steps require ~2.4 MB of SMEM.
-        return metadata.MetadataRef.create(
-            num_steps=res.num_steps,
+        return dataclasses.replace(
+            res,
             batch_tile_idx=jnp.zeros((100000,), dtype=jnp.int32),
             bq_idx=jnp.zeros((100000,), dtype=jnp.int32),
             bkv_idx=jnp.zeros((100000,), dtype=jnp.int32),
@@ -1524,4 +1525,44 @@ def test_static_verify_segment_matches_mixed_pass(kv_layout):
     np.testing.assert_array_equal(
         np.sort(via_verify, axis=-1),
         np.sort(via_mixed, axis=-1),
+    )
+
+
+@pytest.mark.parametrize("page_table_in_hbm", [False, True])
+@pytest.mark.parametrize("decode_query_size", [2, 3, 4])
+def test_batched_verify_pass_matches_mixed_pass(decode_query_size, page_table_in_hbm):
+    """Two four-sequence verify tiles on the batched pass (sorted longest first,
+    `decode_query_size` rows per sequence packed per head) give the mixed pass's
+    top-k. The lengths mix 1 to 4 KV blocks per tile and one sequence with no
+    compressed position, so members of a tile and of a packed group run out at
+    different steps."""
+    qw = decode_query_size
+    S_list = (4096, 1024, 3600, qw, 2400, 520, 4000, 1200)
+    T_list = (qw,) * len(S_list)
+    page_size, H_I, D, k, comp_ratio, bkv_p = 128, 4, 128, 64, 4, 2
+
+    inputs = _chunk_inputs(T_list, _fragmented_pages(len(T_list), 8), page_size, H_I, D)
+    base = dict(
+        q=jnp.array(inputs.q),
+        indexer_weights=jnp.array(inputs.weights),
+        cache_kv=jnp.array(inputs.cache_kv),
+        seq_lens=jnp.array(np.array(S_list, dtype=np.int32)),
+        page_indices=jnp.array(inputs.page_indices),
+        cu_q_lens=jnp.array(np.concatenate([[0], np.cumsum(T_list)]).astype(np.int32)),
+        k=k,
+        compression_ratio=comp_ratio,
+        causal_offset=comp_ratio - 1,
+        num_kv_pages_per_block=bkv_p,
+        num_queries_per_block=(1, 128, 128),
+        decode_query_size=qw,
+        enable_early_exit=False,
+        page_table_in_hbm=page_table_in_hbm,
+    )
+    n = len(S_list)
+    via_mixed = np.array(streamindex_topk(**base, distribution=(0, 0, n)))
+    via_batched = np.array(streamindex_topk(**base, distribution=(n, n, n)))
+
+    _verify_padding_at_end(via_batched)
+    np.testing.assert_array_equal(
+        np.sort(via_batched, axis=-1), np.sort(via_mixed, axis=-1)
     )

@@ -174,6 +174,50 @@ class _BlockedPrefillConfig:
         )
 
 
+@dataclasses.dataclass(frozen=True)
+class _PackedDecodeConfig:
+    """Batched-decode (``seq_batch_size > 1``) scoring layout.
+
+    Each sequence contributes ``bq_sz`` query rows per head, under the 8-row
+    sublane tile. ``group`` sequences share one tile per head (sequence ``m`` of
+    a group in rows ``[m * bq_sz, (m + 1) * bq_sz)``) and one ``q @ k``: its
+    contraction runs over the group's keys side by side, ``head_dim`` lanes per
+    sequence, and each query row is zero outside its own sequence's lanes. So a
+    group pops one score tile per head and KV position from the MXU and reduces
+    it once, where one sequence per tile would leave the rest of it padding.
+    The head-major queries and lane-broadcast weights of a sequence tile are
+    built at its first KV block and kept for the rest of its blocks.
+
+    Every head is reduced in the same order as `reduce_heads`, so the scores are
+    bitwise those of one sequence per tile, as long as the fetched key blocks
+    hold finite values: a group member's NaN key reaches the other members'
+    rows through the zero lanes. The index-key pool is allocated zeroed and
+    only ever written with clipped FP8 values; a member past its own blocks is
+    zeroed before it enters the contraction.
+    """
+
+    enabled: bool
+    group: int
+    num_groups: int
+
+    @classmethod
+    def create(
+        cls, *, bq_sz: int, seq_batch_size: int, seq_along_lane: bool
+    ) -> "_PackedDecodeConfig":
+        """Layout of a pass.
+
+        Args:
+          bq_sz: query rows per sequence (static).
+          seq_batch_size: sequences per tile (static).
+          seq_along_lane: the KV layout is SEQ_ALONG_LANE, which keeps the
+            one-sequence-per-tile path.
+        """
+        rows = align_to(bq_sz, 8)
+        group = max(g for g in range(1, rows // bq_sz + 1) if seq_batch_size % g == 0)
+        enabled = seq_batch_size > 1 and bq_sz > 1 and not seq_along_lane
+        return cls(enabled=enabled, group=group, num_groups=seq_batch_size // group)
+
+
 def kernel(
     *refs,
     page_table_in_hbm: bool,
@@ -184,8 +228,12 @@ def kernel(
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_idx: int = 0,
     page_group: int = 0,
+    sorted_seqs: bool = False,
 ):
     """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
+
+    ``sorted_seqs``: sequence tiles come from ``MetadataRef.seq_order`` and a
+    member past its own KV blocks is neither fetched nor written.
 
     ``page_group`` > 0: the HBM page table carries, after each row's page ids,
     one entry per group of ``page_group`` pages (page_group_starts); a group
@@ -279,6 +327,9 @@ def kernel(
         q_dtype=q_hbm_ref.dtype,
         seq_batch_size=seq_batch_size,
     )
+    packed_cfg = _PackedDecodeConfig.create(
+        bq_sz=bq_sz, seq_batch_size=seq_batch_size, seq_along_lane=seq_along_lane
+    )
 
     q_spec = pl.BlockSpec(
         (pl.BoundedSlice(seq_batch_size * bq_sz), num_q_heads, head_dim),
@@ -327,6 +378,7 @@ def kernel(
         seq_batch_size=seq_batch_size,
         chunk_tokens=scores_hbm_ref.shape[0],
         chunk_idx=chunk_idx,
+        sorted_seqs=sorted_seqs,
     )
     weights_alloc = bref_override.StreamIndexQBufferedRef.input(
         spec=weights_spec,
@@ -337,6 +389,7 @@ def kernel(
         seq_batch_size=seq_batch_size,
         chunk_tokens=scores_hbm_ref.shape[0],
         chunk_idx=chunk_idx,
+        sorted_seqs=sorted_seqs,
     )
     if seq_along_lane:
         kv_alloc = bref_override.StreamIndexKVSeqAlongLaneBufferedRef.input(
@@ -363,6 +416,7 @@ def kernel(
             seq_batch_size=seq_batch_size,
             chunk_idx=chunk_idx,
             page_group=page_group,
+            sorted_seqs=sorted_seqs,
         )
     o_alloc = bref_override.StreamIndexOBufferedRef.output(
         spec=out_spec,
@@ -373,6 +427,7 @@ def kernel(
         num_sublanes=num_sublanes_bkv,
         seq_batch_size=seq_batch_size,
         chunk_idx=chunk_idx,
+        sorted_seqs=sorted_seqs,
     )
 
     num_lane_tiles_bkv = bkv_sz // 128
@@ -533,6 +588,93 @@ def kernel(
         )
         scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
 
+    def pack_tile(q_vmem, weights_vmem, q_pk_ref, wb_ref):
+        """Head-major group queries and lane-broadcast weights of a sequence tile
+        (see `_PackedDecodeConfig`)."""
+        group = packed_cfg.group
+        q_data = q_vmem[...].reshape(seq_batch_size, bq_sz, num_q_heads, head_dim)
+        w_data = weights_vmem[...].astype(jnp.float32)
+
+        def zero_rows(n):
+            return jnp.zeros((n, num_q_heads, head_dim), q_vmem.dtype)
+
+        for g in range(packed_cfg.num_groups):
+            cols = []
+            for m in range(group):
+                parts = [q_data[g * group + m]]
+                if m:
+                    parts.insert(0, zero_rows(m * bq_sz))
+                if hm_tok > (m + 1) * bq_sz:
+                    parts.append(zero_rows(hm_tok - (m + 1) * bq_sz))
+                rows = parts[0] if len(parts) == 1 else jnp.concatenate(parts, 0)
+                cols.append(transpose_to_head_major(rows, hm_tok))
+            q_pk_ref[g] = cols[0] if group == 1 else jnp.concatenate(cols, 1)
+            w = w_data[g * group * bq_sz : (g + 1) * group * bq_sz]
+            if hm_tok > group * bq_sz:
+                w = jnp.pad(w, ((0, hm_tok - group * bq_sz), (0, 0)))
+            for h in range(num_q_heads):
+                wb_ref[g, h] = jnp.broadcast_to(w[:, h : h + 1], (hm_tok, 128))
+
+    def score_group(g, bkv_vmem, scores_vmem, q_pk_ref, wb_ref):
+        """Scores sequence group ``g`` of the tile against its KV block."""
+        group = packed_cfg.group
+        keys, scales = [], []
+        for m in range(group):
+            bkv = bkv_vmem[g * group + m, :bkv_sz_per_kv_packing][...]
+            flat_bkv = bkv.reshape(-1, bkv.shape[-1])
+            keys.append(pltpu.bitcast(flat_bkv[:, :head_dim], jnp.float8_e4m3fn))
+            scales.append(
+                pltpu.bitcast(
+                    flat_bkv[:, head_dim : head_dim + 1].T, jnp.float8_e8m0fnu
+                ).astype(jnp.float32)
+            )
+        rhs = keys[0] if group == 1 else jnp.concatenate(keys, 1)
+        st = jnp.einsum(
+            "nd,md->nm", q_pk_ref[g], rhs, preferred_element_type=jnp.float32
+        )
+        # Heads in order, as `reduce_heads` sums them.
+        acc = None
+        for h in range(num_q_heads):
+            w_h = jnp.concatenate([wb_ref[g, h]] * (bkv_sz // 128), axis=1)
+            term = jnp.maximum(st[h * hm_tok : (h + 1) * hm_tok], 0.0) * w_h
+            acc = term if acc is None else acc + term
+        for m in range(group):
+            s_m = acc[m * bq_sz : (m + 1) * bq_sz] * scales[m]
+            scores_vmem[pl.ds((g * group + m) * bq_sz, bq_sz)] = pltpu.bitcast(
+                s_m.reshape(-1, num_sublanes_bkv, 128), jnp.int32
+            )
+
+    def packed_decode_step(
+        q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_pk_ref, wb_ref
+    ):
+        """Scores one KV block of a sequence tile, ``packed_cfg.group``
+        sequences per ``q @ k``."""
+        p_id = pl.program_id(0)
+        bkv_idx = bkv_block(p_id)
+        pl.when(bkv_idx == 0)(
+            functools.partial(pack_tile, q_vmem, weights_vmem, q_pk_ref, wb_ref)
+        )
+        group = packed_cfg.group
+        if sorted_seqs:
+            for b in range(seq_batch_size):
+                if b % group == 0:
+                    continue
+                lead, member = (
+                    bref_override.tile_member(metadata_ref, p_id, i, chunk_idx)[1]
+                    for i in (b - b % group, b)
+                )
+
+                # A member past its blocks was not fetched: its slot holds
+                # anything, and its keys share the group's contraction.
+                @pl.when((bkv_idx < lead) & (bkv_idx >= member))
+                def _(b=b):
+                    bkv_vmem[b] = jnp.zeros(bkv_vmem.shape[1:], bkv_vmem.dtype)
+
+        # Every group, as one block the scheduler can overlap: a group whose
+        # members are all past their blocks scores rows nobody copies out.
+        for g in range(packed_cfg.num_groups):
+            score_group(g, bkv_vmem, scores_vmem, q_pk_ref, wb_ref)
+
     def blocked_prefill_step(
         q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
     ):
@@ -665,6 +807,10 @@ def kernel(
             body = functools.partial(
                 blocked_prefill_step, q_hm_ref=q_hm_ref, wb_ref=wb_ref
             )
+        elif packed_cfg.enabled:
+            body = functools.partial(
+                packed_decode_step, q_pk_ref=q_hm_ref, wb_ref=wb_ref
+            )
         else:
             body = functools.partial(step_body, q_hm_ref=q_hm_ref)
 
@@ -701,6 +847,19 @@ def kernel(
                 ),
                 prefill_cfg.wb_dtype,
             ),
+        )
+    elif packed_cfg.enabled:
+        pl.run_scoped(
+            _run_all,
+            pltpu.VMEM(
+                (
+                    packed_cfg.num_groups,
+                    num_q_heads * hm_tok,
+                    packed_cfg.group * head_dim,
+                ),
+                q_hbm_ref.dtype,
+            ),
+            pltpu.VMEM((packed_cfg.num_groups, num_q_heads, hm_tok, 128), jnp.float32),
         )
     elif seq_batch_size == 1 and bq_sz > 1:
         pl.run_scoped(
@@ -1125,6 +1284,15 @@ def streamindex_topk(
             num_pages=cache_kv.shape[0],
         )
 
+    def _sorts_seqs(seq_batch_size, chunked):
+        """Whether a pass fills its sequence tiles longest first
+        (`metadata.compute_metadata`'s ``sort_seqs``)."""
+        return (
+            seq_batch_size > 1
+            and not chunked
+            and kv_layout == KVLayout.HEAD_ALONG_SUBLANE
+        )
+
     def _block_sizes(num_queries_per_block, bkv_p, static_q_len):
         """Query and KV block sizes a pass runs with."""
         if static_q_len is not None:
@@ -1217,6 +1385,7 @@ def streamindex_topk(
                     kv_layout=kv_layout,
                     chunk_idx=chunk_idx,
                     page_group=_PAGE_GROUP if group_starts is not None else 0,
+                    sorted_seqs=_sorts_seqs(seq_batch_size, chunked),
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1332,6 +1501,7 @@ def streamindex_topk(
             cp_rank=cp_rank,
             cp_size=cp_size,
             interleave_c=interleave_c,
+            sort_seqs=_sorts_seqs(spec["seq_batch_size"], chunk_starts[0] is not None),
         )
 
     def _scores_for_chunk(

@@ -79,6 +79,10 @@ class MetadataRef:
     batch_tile_idx: Any
     bq_idx: Any
     bkv_idx: Any
+    # Sorted passes only (``sort_seqs``): the sequence in each tile slot and its
+    # KV block count; ``batch_tile_idx`` is then the tile's first slot.
+    seq_order: Any = None
+    seq_num_bkv: Any = None
 
     @classmethod
     def create(
@@ -87,12 +91,16 @@ class MetadataRef:
         batch_tile_idx: Any,
         bq_idx: Any,
         bkv_idx: Any,
+        seq_order: Any = None,
+        seq_num_bkv: Any = None,
     ):
         return cls(
             num_steps=num_steps,
             batch_tile_idx=batch_tile_idx,
             bq_idx=bq_idx,
             bkv_idx=bkv_idx,
+            seq_order=seq_order,
+            seq_num_bkv=seq_num_bkv,
         )
 
     @property
@@ -150,7 +158,13 @@ def compute_batched_seq_metadata(
     cp_rank: jax.Array | int = 0,
     cp_size: int = 1,
     interleave_c: int = 1,
+    sort_seqs: bool = False,
 ) -> MetadataRef:
+    """``sort_seqs`` fills the sequence tiles longest first (``seq_order``), so a
+    tile's members need about the same number of KV blocks, and records each
+    member's own count (``seq_num_bkv``, 0 for a slot outside the pass): a tile
+    runs as many steps as its longest member, so tiles of mixed lengths make the
+    short members idle through most of them."""
     max_num_seqs = seq_lens.shape[0]
     max_seq_tiles = pl.cdiv(max_num_seqs, seq_batch_size)
 
@@ -161,6 +175,12 @@ def compute_batched_seq_metadata(
     )
     num_chunks = len(chunk_starts)
     chunked = chunk_tokens is not None and chunk_starts[0] is not None
+    # A sorted tile's members are fetched and written one q block each.
+    if sort_seqs and (chunked or seq_batch_size == 1 or static_q_len != bq_sz):
+        raise ValueError(
+            "sort_seqs needs sequence tiles (seq_batch_size > 1) of one q block"
+            " (static_q_len == bq_sz) and no row chunks."
+        )
 
     if static_q_len == 1:
         total_max_bq = max_seq_tiles
@@ -203,15 +223,25 @@ def compute_batched_seq_metadata(
         is_valid_seq = (seq_indices >= start_seq_idx) & (seq_indices < end_seq_idx)
         valid_seq_lens = jnp.where(is_valid_seq, padded_seq_lens, 0)
 
-        kv_lens_all = (valid_seq_lens // compression_ratio).reshape(
-            max_seq_tiles, seq_batch_size
-        )
+        local_kv_lens = valid_seq_lens // compression_ratio
         if cp_size > 1:
-            local_kv_lens_all = cp_local_length(
-                kv_lens_all, cp_rank, cp_size, interleave_c
+            local_kv_lens = cp_local_length(
+                local_kv_lens, cp_rank, cp_size, interleave_c
             )
-        else:
-            local_kv_lens_all = kv_lens_all
+        seq_order = seq_num_bkv = None
+        if sort_seqs:
+            # Sequences outside the pass go last, so its sequences fill the
+            # first tiles and the valid tiles stay a prefix.
+            seq_order = jnp.argsort(
+                -jnp.where(is_valid_seq, local_kv_lens, -1), stable=True
+            ).astype(jnp.int32)
+            local_kv_lens = local_kv_lens[seq_order]
+            num_valid = jnp.sum(is_valid_seq.astype(jnp.int32))
+            is_valid_seq_tile = starting_seq_tile_idx < num_valid
+            seq_num_bkv = jnp.where(
+                seq_indices < num_valid, pl.cdiv(local_kv_lens, bkv_sz), 0
+            ).astype(jnp.int32)
+        local_kv_lens_all = local_kv_lens.reshape(max_seq_tiles, seq_batch_size)
         max_kv_lens = jnp.max(local_kv_lens_all, axis=-1)
         s_num_bkv = jnp.where(
             is_valid_seq_tile,
@@ -290,22 +320,14 @@ def compute_batched_seq_metadata(
             batch_tile_idx=batch_tile_idx,
             bq_idx=bq_idx,
             bkv_idx=bkv_idx,
+            seq_order=seq_order,
+            seq_num_bkv=seq_num_bkv,
         )
 
     # Select, not lax.cond: a cond-free schedule lets XLA share it between
     # layers that run the same pass. An empty pass gets all zeros.
     sched = _compute_schedule()
-    return MetadataRef.create(
-        *(
-            jnp.where(is_empty_pass, jnp.zeros_like(x), x)
-            for x in (
-                sched.num_steps,
-                sched.batch_tile_idx,
-                sched.bq_idx,
-                sched.bkv_idx,
-            )
-        )
-    )
+    return jax.tree.map(lambda x: jnp.where(is_empty_pass, jnp.zeros_like(x), x), sched)
 
 
 def compute_metadata(
@@ -326,6 +348,7 @@ def compute_metadata(
     cp_rank: jax.Array | int = 0,
     cp_size: int = 1,
     interleave_c: int = 1,
+    sort_seqs: bool = False,
 ) -> MetadataRef:
     """Unified metadata calculation for batch_tile_idx, bq_idx, and bkv_idx."""
     return compute_batched_seq_metadata(
@@ -346,4 +369,5 @@ def compute_metadata(
         cp_rank=cp_rank,
         cp_size=cp_size,
         interleave_c=interleave_c,
+        sort_seqs=sort_seqs,
     )

@@ -164,6 +164,60 @@ class MetadataTest(parameterized.TestCase):
         np.testing.assert_array_equal(np.array(meta.bq_idx)[:6], [0, 0, 0, 0, 0, 0])
         np.testing.assert_array_equal(np.array(meta.bkv_idx)[:6], [0, 1, 0, 1, 2, 3])
 
+    def test_sorted_tiles_group_sequences_longest_first(self):
+        # KV blocks of 64 positions at compression 2: 128 tokens per block.
+        seq_lens = jnp.array([128, 1024, 256, 900, 1, 640], dtype=jnp.int32)
+        kwargs = dict(
+            seq_lens=seq_lens,
+            cu_q_lens=jnp.arange(7, dtype=jnp.int32),
+            start_seq_idx=0,
+            end_seq_idx=6,
+            bq_sz=1,
+            bkv_sz=64,
+            pages_per_seq=16,
+            page_size=32,
+            max_num_tokens=6,
+            compression_ratio=2,
+            static_q_len=1,
+            seq_batch_size=2,
+        )
+        meta = metadata.compute_batched_seq_metadata(**kwargs, sort_seqs=True)
+
+        np.testing.assert_array_equal(np.array(meta.seq_order), [1, 3, 5, 2, 0, 4])
+        # Own blocks per slot; the 1-token sequence has no compressed position.
+        np.testing.assert_array_equal(np.array(meta.seq_num_bkv), [8, 8, 5, 2, 1, 0])
+        # Tiles (1, 3), (5, 2), (0, 4) run 8 + 5 + 1 steps, against
+        # 8 (0, 1) + 8 (2, 3) + 5 (4, 5) in admission order.
+        self.assertEqual(int(meta.num_steps[0]), 14)
+        unsorted = metadata.compute_batched_seq_metadata(**kwargs)
+        self.assertEqual(int(unsorted.num_steps[0]), 21)
+        np.testing.assert_array_equal(
+            np.array(meta.batch_tile_idx)[:14], [0] * 8 + [2] * 5 + [4]
+        )
+        np.testing.assert_array_equal(
+            np.array(meta.bkv_idx)[:14], [*range(8), *range(5), 0]
+        )
+
+    def test_sorted_tiles_leave_sequences_outside_the_pass_last(self):
+        meta = metadata.compute_batched_seq_metadata(
+            seq_lens=jnp.array([512, 128, 1024, 256], dtype=jnp.int32),
+            cu_q_lens=jnp.arange(5, dtype=jnp.int32),
+            start_seq_idx=0,
+            end_seq_idx=2,
+            bq_sz=1,
+            bkv_sz=64,
+            pages_per_seq=16,
+            page_size=32,
+            max_num_tokens=4,
+            compression_ratio=2,
+            static_q_len=1,
+            seq_batch_size=2,
+            sort_seqs=True,
+        )
+        np.testing.assert_array_equal(np.array(meta.seq_order)[:2], [0, 1])
+        np.testing.assert_array_equal(np.array(meta.seq_num_bkv), [4, 1, 0, 0])
+        self.assertEqual(int(meta.num_steps[0]), 4)
+
     def test_compute_per_seq_metadata_prefill(self):
         seq_lens = jnp.array([128, 256], dtype=jnp.int32)
         cu_q_lens = jnp.array([0, 64, 256], dtype=jnp.int32)

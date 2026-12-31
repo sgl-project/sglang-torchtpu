@@ -31,6 +31,27 @@ def _step_offset(meta_ref: Any, chunk_idx: int):
     return sum(meta_ref.num_steps[m] for m in range(chunk_idx))
 
 
+def tile_member(meta_ref: Any, p_id: int | jax.Array, member: int, chunk_idx: int = 0):
+    """A sequence tile's member at a pipeline step of a sorted pass.
+
+    Args:
+      meta_ref: the pass's MetadataRef (SMEM), with ``seq_order`` and
+        ``seq_num_bkv``.
+      p_id: pipeline step within chunk ``chunk_idx`` (traced).
+      member: position in the tile, ``0 <= member < seq_batch_size`` (static).
+      chunk_idx: chunk whose steps ``p_id`` counts (static).
+
+    Returns:
+      (sequence index, the sequence's own number of KV blocks of the pass's
+      ``bkv_sz`` positions), both traced int32 scalars.
+    """
+    tile_slot = meta_ref.batch_tile_idx[p_id + _step_offset(meta_ref, chunk_idx)]
+    return (
+        meta_ref.seq_order[tile_slot + member],
+        meta_ref.seq_num_bkv[tile_slot + member],
+    )
+
+
 def _token_window(
     refs: tuple[Any, ...],
     p_id: int | jax.Array,
@@ -93,6 +114,9 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
     # > 0: page-table rows end with page_group_starts (one entry per group).
     page_group: int = dataclasses.field(default=0, metadata=dict(static=True))
+    # Members from MetadataRef.seq_order; a member past its own KV blocks is
+    # not fetched.
+    sorted_seqs: bool = dataclasses.field(default=False, metadata=dict(static=True))
 
     @classmethod
     def create(
@@ -110,6 +134,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         grid_rank: int = 1,
         chunk_idx: int = 0,
         page_group: int = 0,
+        sorted_seqs: bool = False,
     ):
         assert buffer_type == pltpu.BufferType.INPUT
         standard_ref = pltpu.BufferedRef.create(
@@ -128,6 +153,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             seq_batch_size=seq_batch_size,
             chunk_idx=chunk_idx,
             page_group=page_group,
+            sorted_seqs=sorted_seqs,
             **{
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
@@ -149,6 +175,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         grid_rank: int = 1,
         chunk_idx: int = 0,
         page_group: int = 0,
+        sorted_seqs: bool = False,
         **kwargs: Any,
     ):
         return cls.create(
@@ -165,6 +192,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             grid_rank=grid_rank,
             chunk_idx=chunk_idx,
             page_group=page_group,
+            sorted_seqs=sorted_seqs,
         )
 
     def copy_in(
@@ -189,57 +217,82 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             self.kv_packing,
             cache_kv_hbm.shape[-1],
         )
-        max_hbm_pages = reshaped_cache_hbm_ref.shape[0]
-        effective_seq_idx = batch_tile_idx
 
         for batch_idx in range(self.seq_batch_size):
-            kv_p_start = bkv_idx * self.bkv_p
-            _fetch_page_row(
-                page_table,
-                page_rows,
-                seq_idx=effective_seq_idx + batch_idx,
-                batch_idx=batch_idx,
-                bkv_idx=bkv_idx,
-            )
-            group = self.page_group if page_rows is not None else 0
-            for g in range(0, self.bkv_p, max(group, 1)):
-                pages = range(g, g + group) if group else (g,)
-                if group:
-                    start = page_rows[
-                        batch_idx, self.pages_per_seq + (kv_p_start + g) // group
-                    ]
-                    pl.when(start >= 0)(
-                        functools.partial(
-                            self._copy_pages, reshaped_cache_hbm_ref, vmem_dst, sem,
-                            start * self.page_size_per_kv_packing, batch_idx, g, group,
-                        )
+            if self.sorted_seqs:
+                seq_idx, num_bkv = tile_member(
+                    meta_ref, grid_indices[0], batch_idx, self.chunk_idx
+                )
+                pl.when(bkv_idx < num_bkv)(
+                    functools.partial(
+                        self._copy_member, reshaped_cache_hbm_ref, page_table,
+                        page_rows, vmem_dst, sem, seq_idx, batch_idx, bkv_idx,
+                    )
+                )  # fmt: skip
+            else:
+                self._copy_member(
+                    reshaped_cache_hbm_ref, page_table, page_rows, vmem_dst, sem,
+                    batch_tile_idx + batch_idx, batch_idx, bkv_idx,
+                )  # fmt: skip
+
+    def _copy_member(
+        self,
+        reshaped_cache_hbm_ref,
+        page_table,
+        page_rows,
+        vmem_dst,
+        sem,
+        effective_seq_idx,
+        batch_idx,
+        bkv_idx,
+    ):
+        """Start the DMAs of one member's KV block ``bkv_idx``."""
+        max_hbm_pages = reshaped_cache_hbm_ref.shape[0]
+        kv_p_start = bkv_idx * self.bkv_p
+        _fetch_page_row(
+            page_table,
+            page_rows,
+            seq_idx=effective_seq_idx,
+            batch_idx=batch_idx,
+            bkv_idx=bkv_idx,
+        )
+        group = self.page_group if page_rows is not None else 0
+        for g in range(0, self.bkv_p, max(group, 1)):
+            pages = range(g, g + group) if group else (g,)
+            if group:
+                start = page_rows[
+                    batch_idx, self.pages_per_seq + (kv_p_start + g) // group
+                ]
+                pl.when(start >= 0)(
+                    functools.partial(
+                        self._copy_pages, reshaped_cache_hbm_ref, vmem_dst, sem,
+                        start * self.page_size_per_kv_packing, batch_idx, g, group,
+                    )
+                )  # fmt: skip
+
+            def per_page(pages=pages):
+                for i in pages:
+                    page = _page_id(
+                        page_table,
+                        page_rows,
+                        seq_idx=effective_seq_idx,
+                        batch_idx=batch_idx,
+                        page_col=kv_p_start + i,
+                        pages_per_seq=self.pages_per_seq,
+                    )
+                    safe_page_offset = jnp.minimum(
+                        page * self.page_size_per_kv_packing,
+                        jnp.maximum(0, max_hbm_pages - self.page_size_per_kv_packing),
+                    )
+                    self._copy_pages(
+                        reshaped_cache_hbm_ref, vmem_dst, sem, safe_page_offset,
+                        batch_idx, i, 1,
                     )  # fmt: skip
 
-                def per_page(pages=pages):
-                    for i in pages:
-                        page = _page_id(
-                            page_table,
-                            page_rows,
-                            seq_idx=effective_seq_idx + batch_idx,
-                            batch_idx=batch_idx,
-                            page_col=kv_p_start + i,
-                            pages_per_seq=self.pages_per_seq,
-                        )
-                        safe_page_offset = jnp.minimum(
-                            page * self.page_size_per_kv_packing,
-                            jnp.maximum(
-                                0, max_hbm_pages - self.page_size_per_kv_packing
-                            ),
-                        )
-                        self._copy_pages(
-                            reshaped_cache_hbm_ref, vmem_dst, sem, safe_page_offset,
-                            batch_idx, i, 1,
-                        )  # fmt: skip
-
-                if group:
-                    pl.when(start < 0)(per_page)
-                else:
-                    per_page()
+            if group:
+                pl.when(start < 0)(per_page)
+            else:
+                per_page()
 
     def _copy_pages(self, src, vmem_dst, sem, src_row, batch_idx, first, count):
         """Start one DMA of ``count`` pages from row ``src_row`` into slot pages
@@ -264,11 +317,25 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_dst: Any = self.window_ref.at[slot]
-        pltpu.make_async_copy(
-            vmem_dst,
-            vmem_dst,
-            sem,
-        ).wait()
+        if not self.sorted_seqs:
+            pltpu.make_async_copy(
+                vmem_dst,
+                vmem_dst,
+                sem,
+            ).wait()
+            return
+        meta_ref = src_ref[2]
+        bkv_idx = meta_ref.bkv_idx[
+            grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
+        ]
+        for batch_idx in range(self.seq_batch_size):
+            _, num_bkv = tile_member(
+                meta_ref, grid_indices[0], batch_idx, self.chunk_idx
+            )
+            member = vmem_dst.at[batch_idx]
+            pl.when(bkv_idx < num_bkv)(
+                lambda member=member: pltpu.make_async_copy(member, member, sem).wait()
+            )
 
 
 @jax.tree_util.register_dataclass
@@ -427,6 +494,9 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
     seq_batch_size: int = dataclasses.field(default=1, metadata=dict(static=True))
     chunk_tokens: int = dataclasses.field(default=0, metadata=dict(static=True))
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
+    # Members from MetadataRef.seq_order, ``bq_sz`` rows each; a member with no
+    # KV block is not fetched.
+    sorted_seqs: bool = dataclasses.field(default=False, metadata=dict(static=True))
 
     @classmethod
     def create(
@@ -441,6 +511,7 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         seq_batch_size: int = 1,
         grid_rank: int = 1,
         chunk_idx: int = 0,
+        sorted_seqs: bool = False,
     ):
         assert buffer_type == pltpu.BufferType.INPUT
         standard_ref = pltpu.BufferedRef.create(
@@ -456,6 +527,7 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
             seq_batch_size=seq_batch_size,
             chunk_tokens=chunk_tokens,
             chunk_idx=chunk_idx,
+            sorted_seqs=sorted_seqs,
             **{
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
@@ -474,6 +546,7 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         seq_batch_size: int = 1,
         grid_rank: int = 1,
         chunk_idx: int = 0,
+        sorted_seqs: bool = False,
         **kwargs: Any,
     ):
         return cls.create(
@@ -487,7 +560,18 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
             chunk_tokens=chunk_tokens,
             grid_rank=grid_rank,
             chunk_idx=chunk_idx,
+            sorted_seqs=sorted_seqs,
         )
+
+    def _members(self, meta_ref, p_id, vmem_dst):
+        """((sequence, KV block count), its VMEM rows) per tile member."""
+        return [
+            (
+                tile_member(meta_ref, p_id, m, self.chunk_idx),
+                vmem_dst.at[pl.ds(m * self.bq_sz, self.bq_sz)],
+            )
+            for m in range(self.seq_batch_size)
+        ]
 
     def copy_in(
         self,
@@ -500,6 +584,19 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_dst: Any = self.window_ref.at[slot]
+
+        if self.sorted_seqs:
+            _, cu_q_lens_ref, meta_ref, _ = src_ref
+            for (seq_idx, num_bkv), rows in self._members(
+                meta_ref, grid_indices[0], vmem_dst
+            ):
+                src = q_hbm.at[pl.ds(cu_q_lens_ref[seq_idx], self.bq_sz)]
+                pl.when(num_bkv > 0)(
+                    lambda src=src, rows=rows: pltpu.make_async_copy(
+                        src, rows, sem
+                    ).start()
+                )
+            return
 
         q_len_start, total_sz = _token_window(
             src_ref,
@@ -529,6 +626,14 @@ class StreamIndexQBufferedRef(pltpu.BufferedRef):
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         vmem_dst: Any = self.window_ref.at[slot]
+        if self.sorted_seqs:
+            for (_, num_bkv), rows in self._members(
+                src_ref[2], grid_indices[0], vmem_dst
+            ):
+                pl.when(num_bkv > 0)(
+                    lambda rows=rows: pltpu.make_async_copy(rows, rows, sem).wait()
+                )
+            return
         _, total_sz = _token_window(
             src_ref,
             grid_indices[0],
@@ -554,6 +659,9 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
     num_sublanes: int = dataclasses.field(default=1, metadata=dict(static=True))
     seq_batch_size: int = dataclasses.field(default=1, metadata=dict(static=True))
     chunk_idx: int = dataclasses.field(default=0, metadata=dict(static=True))
+    # Members from MetadataRef.seq_order, ``bq_sz`` rows each, written only for
+    # their own KV blocks.
+    sorted_seqs: bool = dataclasses.field(default=False, metadata=dict(static=True))
 
     @classmethod
     def create(
@@ -568,6 +676,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         seq_batch_size: int = 1,
         grid_rank: int = 1,
         chunk_idx: int = 0,
+        sorted_seqs: bool = False,
     ):
         assert buffer_type == pltpu.BufferType.OUTPUT
         standard_ref = pltpu.BufferedRef.create(
@@ -583,6 +692,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
             num_sublanes=num_sublanes,
             seq_batch_size=seq_batch_size,
             chunk_idx=chunk_idx,
+            sorted_seqs=sorted_seqs,
             **{
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
@@ -601,6 +711,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         seq_batch_size: int = 1,
         grid_rank: int = 1,
         chunk_idx: int = 0,
+        sorted_seqs: bool = False,
         **kwargs: Any,
     ):
         return cls.create(
@@ -614,6 +725,7 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
             seq_batch_size=seq_batch_size,
             grid_rank=grid_rank,
             chunk_idx=chunk_idx,
+            sorted_seqs=sorted_seqs,
         )
 
     def copy_out(
@@ -631,6 +743,25 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         slot = self.current_copy_out_slot
         sem = self.sem_sends.at[slot]
         vmem_src: Any = self.window_ref.at[slot]
+        sublane_start = bkv_idx * self.num_sublanes
+
+        if self.sorted_seqs:
+            cu_q_lens_ref = dst_ref[1]
+            for (seq_idx, num_bkv), rows in self._members(
+                meta_ref, grid_indices[0], vmem_src
+            ):
+                dst = scores_hbm.at[
+                    pl.ds(
+                        cu_q_lens_ref[seq_idx] - start_end_seq_idx_ref[2], self.bq_sz
+                    ),
+                    pl.ds(sublane_start, self.num_sublanes),
+                ]
+                pl.when(bkv_idx < num_bkv)(
+                    lambda rows=rows, dst=dst: pltpu.make_async_copy(
+                        rows, dst, sem
+                    ).start()
+                )
+            return
 
         token_start, total_sz = _token_window(
             dst_ref,
@@ -641,7 +772,6 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
             chunk_idx=self.chunk_idx,
         )
         dst_start = token_start - start_end_seq_idx_ref[2]
-        sublane_start = bkv_idx * self.num_sublanes
 
         pltpu.make_async_copy(
             self._unpadded_slice(vmem_src, total_sz),
@@ -665,6 +795,18 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
         slot = self.current_wait_out_slot
         sem = self.sem_sends.at[slot]
         vmem_src: Any = self.window_ref.at[slot]
+        if self.sorted_seqs:
+            meta_ref = dst_ref[2]
+            bkv_idx = meta_ref.bkv_idx[
+                grid_indices[0] + _step_offset(meta_ref, self.chunk_idx)
+            ]
+            for (_, num_bkv), rows in self._members(
+                meta_ref, grid_indices[0], vmem_src
+            ):
+                pl.when(bkv_idx < num_bkv)(
+                    lambda rows=rows: pltpu.make_async_copy(rows, rows, sem).wait()
+                )
+            return
 
         _, total_sz = _token_window(
             dst_ref,
@@ -677,6 +819,18 @@ class StreamIndexOBufferedRef(pltpu.BufferedRef):
 
         unpadded_src = self._unpadded_slice(vmem_src, total_sz)
         pltpu.make_async_copy(unpadded_src, unpadded_src, sem).wait()
+
+    def _members(self, meta_ref, p_id, vmem_src):
+        """((sequence, KV block count), its unpadded VMEM rows) per tile member."""
+        return [
+            (
+                tile_member(meta_ref, p_id, m, self.chunk_idx),
+                vmem_src.at[
+                    pl.ds(m * self.bq_sz, self.bq_sz), pl.ds(0, self.num_sublanes)
+                ],
+            )
+            for m in range(self.seq_batch_size)
+        ]
 
     def _unpadded_slice(self, vmem_src: Any, total_sz: int | jax.Array):
         """Slices out valid tokens and unpadded sublanes (`num_sublanes`).
