@@ -1564,8 +1564,13 @@ def test_batched_verify_pass_matches_mixed_pass(
         page_table_in_hbm=page_table_in_hbm,
     )
     n = len(S_list)
-    via_mixed = np.array(streamindex_topk(**base, distribution=(0, 0, n)))
-    via_batched = np.array(streamindex_topk(**base, distribution=(n, n, n)))
+    # An array: decode_query_size > 1 checks the decode rows' widths in-graph.
+    via_mixed = np.array(
+        streamindex_topk(**base, distribution=jnp.array([0, 0, n], jnp.int32))
+    )
+    via_batched = np.array(
+        streamindex_topk(**base, distribution=jnp.array([n, n, n], jnp.int32))
+    )
 
     _verify_padding_at_end(via_batched)
     np.testing.assert_array_equal(
