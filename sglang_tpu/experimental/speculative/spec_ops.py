@@ -458,6 +458,7 @@ def accept_drafts_sampled_filtered(
     top_ps: torch.Tensor,
     min_ps: torch.Tensor,
     rng_step: torch.Tensor,
+    top_p_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """accept_drafts_sampled against the target filtered like the target sampler.
 
@@ -469,7 +470,13 @@ def accept_drafts_sampled_filtered(
     temps = temperatures.view(-1).float().clamp_min(1e-5)[:, None, None]
     q = torch.softmax(draft_logits.float() / temps, dim=-1)
     p = _filtered_target_probs(
-        target_logits, temperatures, top_ks, top_ps, min_ps, num_verify_rows=n + 1
+        target_logits,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        num_verify_rows=n + 1,
+        top_p_only=top_p_only,
     )
     return _accept_drafts_rejection_sampling(
         p.view(bs, n + 1, -1),
@@ -671,24 +678,30 @@ def _filtered_target_probs(
     min_ps: torch.Tensor,
     *,
     num_verify_rows: int,
+    top_p_only: bool = False,
 ) -> torch.Tensor:
     """Target p [pbs * (N + 1), V]: temperature, then the target sampler's filter.
 
     Like TpuSampler, every cutoff is taken on the unfiltered probabilities and
     the survivors are normalized once. Runs inside the accept op's program.
+    top_p_only (BucketState.top_p_only) keeps the same tokens without the top-k
+    count, which costs as much as the top-p mass in every pass of the search.
     """
     temps = temperatures.view(-1).float().clamp_min(1e-5)
     temps = temps.repeat_interleave(num_verify_rows)[:, None]
-    # Every flag on: disabled rows carry no-op values (TOP_K_ALL, 1.0, 0.0), so
-    # this is one program per shape instead of one per flag combination.
+    if top_p_only:
+        # Greedy rows (top_k = 1) keep their argmax: the smallest top_p does the same.
+        top_ps = torch.where(top_ks <= 1, torch.finfo(torch.float32).tiny, top_ps)
+    # Disabled rows carry no-op values (TOP_K_ALL, 1.0, 0.0), so this is two
+    # programs per shape instead of one per flag combination.
     kept = tpu_filter_probs(
         torch.softmax(target_logits.float() / temps, dim=-1),
         top_ks.repeat_interleave(num_verify_rows),
         top_ps.repeat_interleave(num_verify_rows),
         min_ps.repeat_interleave(num_verify_rows),
-        need_top_k=True,
+        need_top_k=not top_p_only,
         need_top_p=True,
-        need_min_p=True,
+        need_min_p=not top_p_only,
     )
     return kept / kept.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
@@ -704,6 +717,7 @@ def accept_drafts_target_only(
     threshold_single: float,
     threshold_acc: float,
     rng_step: torch.Tensor,
+    top_p_only: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Lossless acceptance of a deterministic draft chain against the filtered target p.
 
@@ -717,7 +731,13 @@ def accept_drafts_target_only(
     """
     bs, n = draft_tokens.shape
     p = _filtered_target_probs(
-        target_logits, temperatures, top_ks, top_ps, min_ps, num_verify_rows=n + 1
+        target_logits,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        num_verify_rows=n + 1,
+        top_p_only=top_p_only,
     ).view(bs, n + 1, -1)
     verify_mask = _verify_mask(num_verify_drafts, n)
 
@@ -928,6 +948,7 @@ def accept_sampled_filtered_step(
     seq_lens: torch.Tensor,
     live_mask: torch.Tensor,
     rng_step: torch.Tensor,
+    top_p_only: bool = False,
 ) -> tuple[AcceptResult, torch.Tensor]:
     """accept_drafts_sampled_filtered and _finalize in one program; the owner warms it."""
     num_correct, bonus = accept_drafts_sampled_filtered(
@@ -940,6 +961,7 @@ def accept_sampled_filtered_step(
         top_ps,
         min_ps,
         rng_step,
+        top_p_only,
     )
     accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
     return accept, rng_step + 1
@@ -959,6 +981,7 @@ def accept_target_only_step(
     seq_lens: torch.Tensor,
     live_mask: torch.Tensor,
     rng_step: torch.Tensor,
+    top_p_only: bool = False,
 ) -> tuple[AcceptResult, torch.Tensor]:
     """accept_drafts_target_only and _finalize in one program; the owner warms it."""
     num_correct, bonus = accept_drafts_target_only(
@@ -972,6 +995,7 @@ def accept_target_only_step(
         threshold_single,
         threshold_acc,
         rng_step,
+        top_p_only,
     )
     accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
     return accept, rng_step + 1

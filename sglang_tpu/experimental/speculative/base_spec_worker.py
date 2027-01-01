@@ -1357,10 +1357,12 @@ class TpuSpecWorker(BaseSpecWorker):
         )
 
     def _warmup_target_only_accept(self) -> None:
-        """Target-only acceptance, target filter included, per batch bucket."""
+        """Target-only acceptance with each target filter, per batch bucket."""
         vocab_size = self.target_worker.model_runner.model_config.vocab_size
         with torch.no_grad():
-            for width, padded_bs in self._bucket_widths(self._b_bucketer().buckets):
+            for (width, padded_bs), top_p_only in itertools.product(
+                self._bucket_widths(self._b_bucketer().buckets), (False, True)
+            ):
                 warmup_compiled_op(
                     self.verifier.ops.accept_target_only_step,
                     torch.zeros(
@@ -1382,6 +1384,7 @@ class TpuSpecWorker(BaseSpecWorker):
                     self._device_zeros(padded_bs),
                     torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
                     self._rng_step,
+                    top_p_only,
                 )
 
     def _warmup_swapped_registry_ops(self) -> None:
@@ -1559,9 +1562,15 @@ class TpuSpecWorker(BaseSpecWorker):
         )
         ops = self.verifier.ops
         warmup_compiled_op(ops.accept_sampled_step, *args, *tail)
-        warmup_compiled_op(
-            ops.accept_sampled_filtered_step, *args, top_ps, min_ps, *tail
-        )
+        for top_p_only in (False, True):
+            warmup_compiled_op(
+                ops.accept_sampled_filtered_step,
+                *args,
+                top_ps,
+                min_ps,
+                *tail,
+                top_p_only,
+            )
 
     def _warmup_candidates_accept(
         self,

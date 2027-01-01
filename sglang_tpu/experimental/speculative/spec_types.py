@@ -97,6 +97,11 @@ class BucketState(NamedTuple):
     def need_filters(self) -> bool:
         return self.need_top_k or self.need_top_p or self.need_min_p
 
+    @property
+    def top_p_only(self) -> bool:
+        """No sampled row restricts top_k or min_p, so the target filter skips both."""
+        return not (self.need_top_k or self.need_min_p)
+
 
 class VerifyRows(NamedTuple):
     """Positions and KV slots of the N + 1 verify rows [r, d_1, ..., d_N].

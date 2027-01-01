@@ -1,5 +1,6 @@
-"""TPU lowering of the real-draft-token accept and the vocab-shard argmax, under direct compile."""
+"""TPU lowering of the spec accept ops and the vocab-shard argmax, under direct compile."""
 
+import contextlib
 import os
 import sys
 from types import SimpleNamespace
@@ -10,12 +11,15 @@ import torch
 import torch_tpu  # noqa: F401
 
 from sglang.srt.environ import envs
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation import compiled_op as compiled_op_module
 from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.experimental.speculative.spec_ops import (
     accept_real_draft_step,
     accept_real_draft_top_k_step,
+    accept_sampled_filtered_step,
+    accept_target_only_step,
     finalize_accept,
 )
 from sglang_tpu.top_k import local_argmax_pairs, merge_argmax_pairs
@@ -29,6 +33,22 @@ register_tpu_ci(
 
 _TP = 8
 _SHARD = 19_360
+
+
+@contextlib.contextmanager
+def _direct_compile():
+    with (
+        torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER),
+        envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
+        patch.object(
+            compiled_op_module,
+            "get_exec",
+            return_value=SimpleNamespace(
+                graph=SimpleNamespace(tpu_compile_tracer="direct")
+            ),
+        ),
+    ):
+        yield
 
 
 @compiled_op()
@@ -67,22 +87,53 @@ def test_compiled_accept_and_shard_argmax_match_eager_argmax(bs):
     seq_lens = torch.randint(1, 10_000, (bs,), generator=gen)
     live = torch.arange(bs) < max(bs - 1, 1)
     inputs = [t.to("tpu") for t in (logits, drafts, forced, num_verify, seq_lens, live)]
-    with (
-        torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER),
-        envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
-        patch.object(
-            compiled_op_module,
-            "get_exec",
-            return_value=SimpleNamespace(
-                graph=SimpleNamespace(tpu_compile_tracer="direct")
-            ),
-        ),
-    ):
+    with _direct_compile():
         expected = _eager_reference(*inputs)
         _assert_same(accept_real_draft_step(*inputs), expected)
         _, ids = _shard_argmax(inputs[0], _TP)
         assert torch.equal(ids[:, 0].cpu().long(), logits.argmax(-1))
         _assert_same(accept_real_draft_top_k_step(ids, *inputs[1:]), expected)
+
+
+@pytest.mark.parametrize("sampled_draft", [True, False])
+def test_top_p_only_accept_matches_the_full_filter(sampled_draft):
+    """The program without the top-k count accepts the same drafts and draws the
+    same bonus, on tied, unrestricted (top_p = 1) and greedy (top_k = 1) rows."""
+    gen = torch.Generator().manual_seed(0)
+    bs, n, vocab = 8, 3, _TP * _SHARD
+    logits = 3 * torch.randn(bs * (n + 1), vocab, generator=gen)
+    logits = logits.to(torch.bfloat16).float()
+    noise = torch.randn(bs, n, vocab, generator=gen)
+    draft_logits = logits.view(bs, n + 1, vocab)[:, :n] + noise
+    logits, draft_logits, drafts, num_verify, *params, seq_lens, live, rng_step = [
+        t.to("tpu")
+        for t in (
+            logits,
+            draft_logits,
+            draft_logits.argmax(-1),
+            torch.full((bs,), n, dtype=torch.int32),
+            torch.tensor([0.7, 1.0, 1.3, 1.0]).repeat(2),
+            torch.tensor([TOP_K_ALL, TOP_K_ALL, 1, 1], dtype=torch.int32).repeat(2),
+            torch.tensor([0.9, 1.0, 0.5, 1.0]).repeat(2),
+            torch.zeros(bs),
+            torch.zeros(bs, dtype=torch.int64),
+            torch.ones(bs, dtype=torch.bool),
+            torch.zeros(1, dtype=torch.int64),
+        )
+    ]
+    tail = (seq_lens, live, rng_step)
+
+    def accept(top_p_only):
+        if sampled_draft:
+            return accept_sampled_filtered_step(
+                logits, drafts, num_verify, draft_logits, *params, *tail, top_p_only
+            )[0]
+        return accept_target_only_step(
+            logits, drafts, num_verify, *params, 1.0, 1.0, *tail, top_p_only
+        )[0]
+
+    with _direct_compile():
+        _assert_same(accept(True), accept(False))
 
 
 def _run_and_exit() -> None:

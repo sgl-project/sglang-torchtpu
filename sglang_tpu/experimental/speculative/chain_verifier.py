@@ -137,6 +137,7 @@ class ChainVerifier(msgspec.Struct, frozen=True):
                 state.seq_lens,
                 bucket.live_mask,
                 rng_step,
+                bucket.top_p_only,
             )
         if bucket.need_filters:
             return ops.accept_sampled_filtered_step(
@@ -151,6 +152,7 @@ class ChainVerifier(msgspec.Struct, frozen=True):
                 state.seq_lens,
                 bucket.live_mask,
                 rng_step,
+                bucket.top_p_only,
             )
         return ops.accept_sampled_step(
             target_logits,
