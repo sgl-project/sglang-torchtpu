@@ -341,8 +341,8 @@ def _dividing_tile_k(base_tile_info):
 
     ``calculate_tiling`` enforces the quant-block constraint itself, but a
     pinned ``TileSizes`` (compact block-FP8 GMM1) or a tuned-lookup one
-    (``_lookup_tile_info``, which every NVFP4 call reaches because
-    ``TUNED_BLOCK_SIZES`` carries no fp4 entries) bypasses it. A straddling
+    (``_lookup_tile_info``, whose default ignores the block size on a
+    ``TUNED_BLOCK_SIZES`` miss) bypasses it. A straddling
     tile_k does not fail -- it silently loads the wrong per-block scales -- so
     re-apply the constraint here, on whatever tile_k the caller ended up with.
 
