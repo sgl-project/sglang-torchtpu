@@ -171,14 +171,18 @@ def _store_step(
 _BLOCK_UNION_MIN_TOKENS = 256
 
 
-def _block_union_plan(rows, page_indices, cu_q_lens, distribution, *, page_size):
+def _block_union_plan(
+    rows, page_indices, cu_q_lens, distribution, *, page_size, heads: int
+):
     """mla_sparse/block_union.py's plan for these rows, or None."""
     from sglang_tpu.attention.pallas.mla_sparse import block_union
 
     num_tokens, topk = rows.shape
     pages_per_seq = page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
-    if num_tokens < _BLOCK_UNION_MIN_TOKENS or not block_union.union_supported(
-        num_tokens, pages_per_seq * page_size, topk
+    if (
+        num_tokens < _BLOCK_UNION_MIN_TOKENS
+        or block_union._resolve_fp8(3, heads) != 3
+        or not block_union.union_supported(num_tokens, pages_per_seq * page_size, topk)
     ):
         return None
     return block_union.union_plan(
@@ -309,6 +313,7 @@ def _heads_fused(
             cu_q_lens,
             distribution,
             page_size=cache_nope.shape[1],
+            heads=q.shape[0],
         )
     if plan is None:
         out, cache_nope, cache_rope = sparse_mla_attention_fused(
@@ -480,6 +485,7 @@ def sparse_mla_attention_fused(
             cu_q_lens,
             distribution,
             page_size=cache_nope.shape[1],
+            heads=ql_nope.shape[1],
         )
         if plan is not None:
             out = _attend_rows(
@@ -578,6 +584,7 @@ def sparse_mla_prefill_window(
         window_cu_q_lens,
         distribution,
         page_size=cache_nope.shape[1],
+        heads=ql_nope.shape[1],
     )
     chunk = min(DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, ql_nope.shape[0]))
     out = _attend_rows(
@@ -976,6 +983,7 @@ def sparse_mla_loop_dual_bank(
         cu_q_lens,
         distribution,
         page_size=cache_nope.shape[1],
+        heads=ql_nope.shape[0] if head_major else ql_nope.shape[1],
     )
     if head_major and plan is None:
         out, cache_nope, cache_rope = sparse_mla_loop_dual_bank(
@@ -1125,6 +1133,7 @@ def sparse_mla_loop_dual_bank_window(
         window_cu_q_lens,
         distribution,
         page_size=cache_nope.shape[1],
+        heads=ql_nope.shape[1],
     )
     chunk = min(DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, ql_nope.shape[0]))
     out_p, lse_p = _attend_rows(
