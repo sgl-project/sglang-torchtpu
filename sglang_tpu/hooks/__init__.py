@@ -67,6 +67,12 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.glm_loop_prefill_sp import (
+    build_glm_loop_prefill_sp,
+    build_glm_loop_token_local_moe,
+    load_glm_loop_weights,
+    rebind_glm_loop_replicated_mla,
+)
 from sglang_tpu.hooks.hicache_runtime_attach import guard_runtime_attach
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
@@ -345,6 +351,26 @@ HOOKS: list[tuple] = [
         "sglang.srt.layers.layer_boundary.adapters.attention."
         "_device_supports_input_scattered",
         device_supports_input_scattered,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.build_glm_loop_prefill_sp",
+        build_glm_loop_prefill_sp,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.build_glm_loop_token_local_moe",
+        build_glm_loop_token_local_moe,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.GlmLoopForConditionalGeneration.load_weights",
+        load_glm_loop_weights,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.GlmLoopSharedSlots.rebind",
+        rebind_glm_loop_replicated_mla,
         HookType.AROUND,
     ),
     (

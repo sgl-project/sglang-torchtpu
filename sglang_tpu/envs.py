@@ -1013,6 +1013,10 @@ class TpuEnvs:
     SGLANG_TPU_FUSED_EP_MOE_DISPATCH_INT4 = EnvInt(0)
     # GLM LoopLM fused EP MoE shared-expert placement ("tp" or "replicated").
     SGLANG_TPU_GLM_LOOP_PREFILL_FUSED_MOE_SHARED = EnvStr("tp")
+    # GLM LoopLM prefill SP: opt-in FP8 packed FFN all-gather + replicated shared experts.
+    SGLANG_TPU_PREFILL_SP_FP8_FFN_AG = EnvBool(False)
+    # GLM LoopLM prefill SP: opt-in replicated attention weights for zero attn all-to-all.
+    SGLANG_TPU_PREFILL_SP_LOCAL_ATTN = EnvBool(False)
 
 
 envs = TpuEnvs()
