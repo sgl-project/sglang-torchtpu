@@ -14,6 +14,7 @@ from sglang.srt.layers.attn_residual import (
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.platforms import current_platform
+from sglang.srt.platforms.interface import PlatformCapabilities
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import enter_scope
 
@@ -29,8 +30,8 @@ class TestAttnResidual(unittest.TestCase):
         self.assertFalse(_supports_attn_res_tma((12, 0)))
         self.assertTrue(_supports_attn_res_tma((13, 0)))
 
-    def test_aggregate_on_tpu_matches_reference(self):
-        """TPU uses the eager reference."""
+    def test_aggregate_without_triton_matches_reference(self):
+        """Platforms without Triton use the eager reference."""
         torch.manual_seed(0)
         T, H, nvb = 3, 1024, 2
         score_proj = ReplicatedLinear(H, 1, bias=False)
@@ -38,12 +39,39 @@ class TestAttnResidual(unittest.TestCase):
         with torch.no_grad():
             score_proj.weight.normal_()
         prefix_sum, bank = torch.randn(T, H), torch.randn(T, nvb + 1, H)
-        with patch.object(attn_residual, "_is_tpu", True):
+        with (
+            patch.object(
+                current_platform,
+                "capabilities",
+                PlatformCapabilities(supports_triton=False),
+            ),
+            patch.object(attn_residual, "is_npu", return_value=False),
+        ):
             out = _aggregate(prefix_sum, bank, nvb, score_proj, score_norm, out_norm)
         expected = out_norm(
             aggregate_stream_torch(prefix_sum, bank, nvb, score_proj, score_norm)
         )
         torch.testing.assert_close(out, expected)
+
+    def test_triton_dispatch_on_other_platforms(self):
+        prefix = torch.zeros(1, 1024)
+        bank = torch.zeros(1, 2, 1024)
+        with (
+            patch.object(
+                current_platform,
+                "capabilities",
+                PlatformCapabilities(supports_triton=True),
+            ),
+            patch.object(attn_residual, "is_npu", return_value=False),
+            patch.object(attn_residual, "is_cuda", return_value=False),
+            patch.object(attn_residual, "is_hip", return_value=False),
+            patch.object(attn_residual, "get_cw"),
+            patch.object(attn_residual, "_score_kernel") as score,
+            patch.object(attn_residual, "_combine_kernel") as combine,
+        ):
+            attn_residual._mix_fused(prefix, bank, 1, None, RMSNorm(1024))
+        score.__getitem__.return_value.assert_called_once()
+        combine.__getitem__.return_value.assert_called_once()
 
 
 def _constant_impl(prefix_a, prefix_b, bank, nvb, score_proj, score_norm, out_norm):
@@ -57,7 +85,15 @@ class TestAggregateRegistry(unittest.TestCase):
 
     def setUp(self):
         enter_scope(self, patch.object(attn_residual, "_AGGREGATE_IMPLS", {}))
-        enter_scope(self, patch.object(attn_residual, "_is_tpu", True))
+        enter_scope(
+            self,
+            patch.object(
+                current_platform,
+                "capabilities",
+                PlatformCapabilities(supports_triton=False),
+            ),
+        )
+        enter_scope(self, patch.object(attn_residual, "is_npu", return_value=False))
         # Only the dispatch key: layers resolve their forward method through
         # the rest of the platform.
         enter_scope(

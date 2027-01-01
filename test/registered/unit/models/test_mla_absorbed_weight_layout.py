@@ -7,7 +7,6 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
-from sglang.srt.models import kimi_k3
 from sglang.srt.models.deepseek_common import deepseek_weight_loader
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     mla_absorbed_weight_layout,
@@ -145,10 +144,9 @@ class TestKimiK3MlaAbsorbedWeights(CustomTestCase):
         override = get_context().override_server_args(tp_size=1, device="cpu")
         override.install()
         cls.addClassCleanup(override.restore)
-        for module in (kimi_k3, deepseek_weight_loader):
-            tpu_flag = patch.object(module, "_is_tpu", True)
-            tpu_flag.start()
-            cls.addClassCleanup(tpu_flag.stop)
+        tpu_flag = patch.object(deepseek_weight_loader, "_is_tpu", True)
+        tpu_flag.start()
+        cls.addClassCleanup(tpu_flag.stop)
 
     def test_k3_post_load(self):
         config = _k3_tiny_config()

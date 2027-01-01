@@ -86,7 +86,7 @@ from sglang_tpu.hooks.kda_weights import (
 from sglang_tpu.hooks.kimi_k3_latent_up import kimi_k3_latent_up_tail_add3
 from sglang_tpu.hooks.kimi_k3_vision import (
     attach_k3_vision_runner,
-    bind_k3_vision_runner,
+    configure_k3_vl_model,
     encode_with_k3_vision_runner,
     pass_through_projected_features,
 )
@@ -319,7 +319,7 @@ HOOKS: list[tuple] = [
     ),
     (
         "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration.__init__",
-        bind_k3_vision_runner,
+        configure_k3_vl_model,
         HookType.AFTER,
     ),
     (

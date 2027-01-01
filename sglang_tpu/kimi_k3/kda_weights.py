@@ -5,7 +5,7 @@ The kernel reads conv weight, dt_bias and A_log as one packed f32 operand
 (``kda_layout``), because XLA stages every small kernel operand with its own
 copy. The platform's ``process_model_after_loading`` binds it at the end of
 ``KimiK3LinearForCausalLM.post_load_weights``, from the weights
-``KimiK3DeltaAttention._bind_tpu_attn_weights`` bound earlier in that call.
+``bind_tpu_post_load`` bound earlier in that call.
 """
 
 from __future__ import annotations

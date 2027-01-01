@@ -119,9 +119,6 @@ class TestAttnResidualHookRouting(CustomTestCase):
     T, H, NB, NVB = 4, 1024, 3, 2
 
     def setUp(self):
-        tpu = patch.object(attn_residual, "_is_tpu", True)
-        tpu.start()
-        self.addCleanup(tpu.stop)
         torch.manual_seed(0)
         self.score_proj = ReplicatedLinear(self.H, 1, bias=False)
         self.score_norm = RMSNorm(self.H)
@@ -262,10 +259,6 @@ class TestKimiK3AttnResHookModelSetup(CustomTestCase):
         override = get_context().override_server_args(tp_size=1, device="cpu")
         override.install()
         cls.addClassCleanup(override.restore)
-        # The model's TPU construction path; off TPU it builds CUDA streams.
-        tpu = patch.object(kimi_k3, "_is_tpu", True)
-        tpu.start()
-        cls.addClassCleanup(tpu.stop)
 
     def _build(self, flag: bool, kernel):
         """Construct and post-load the model with the hooks applied. Returns the
