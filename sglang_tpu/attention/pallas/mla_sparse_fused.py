@@ -46,6 +46,7 @@ from sglang_tpu.attention.pallas.mla_sparse_qblock import (
 from sglang_tpu.attention.pallas.mla_sparse_qblock_tokens import (
     sparse_mla_prefill_qblock_tokens,
 )
+from sglang_tpu.envs import envs
 
 # Query tokens per sparse-attention gather chunk under the q-block opt-in. The
 # kernel unrolls its chunk loop at trace time, one SparseCore gather program per
@@ -444,3 +445,434 @@ def sparse_mla_prefill_fused_tokens(
         k_scale=k_scale,
     )
     return out.transpose(1, 0, 2), cache_nope, cache_rope
+
+
+def merge_two_partials(
+    out_a: jax.Array, lse_a: jax.Array, out_b: jax.Array, lse_b: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """One softmax over two disjoint key sets from their normalized outputs and LSEs."""
+    lse_max = jnp.maximum(lse_a, lse_b)[..., None]
+    w_a = jnp.exp(lse_a[..., None] - lse_max)
+    w_b = jnp.exp(lse_b[..., None] - lse_max)
+    total = w_a + w_b
+    out = (out_a.astype(jnp.float32) * w_a + out_b.astype(jnp.float32) * w_b) / total
+    return out, (lse_max + jnp.log(total))[..., 0]
+
+
+def merge_two_partials_lane_dense(
+    out_a: jax.Array, lse_a: jax.Array, out_b: jax.Array, lse_b: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """``merge_two_partials`` with lane-dense LSE weights behind a barrier."""
+    lse_max = jnp.maximum(lse_a, lse_b)
+    w_a = jnp.exp(lse_a - lse_max)
+    w_b = jnp.exp(lse_b - lse_max)
+    total = w_a + w_b
+    w_a, w_b = jax.lax.optimization_barrier((w_a / total, w_b / total))
+    out = (
+        out_a.astype(jnp.float32) * w_a[..., None]
+        + out_b.astype(jnp.float32) * w_b[..., None]
+    )
+    return out, lse_max + jnp.log(total)
+
+
+def _merge_banks(prefix, current):
+    (out_p, lse_p), (out_c, lse_c) = prefix, current
+    out_p, lse_p, out_c, lse_c = jax.lax.optimization_barrier(
+        (out_p, lse_p, out_c, lse_c)
+    )
+    return merge_two_partials_lane_dense(
+        out_p[..., :NOPE_DIM], lse_p, out_c[..., :NOPE_DIM], lse_c
+    )
+
+
+def _lse_merge(out_a, lse_a, out_b, lse_b):
+    return merge_two_partials(out_a, lse_a, out_b, lse_b)[0]
+
+
+def _attend_lse(
+    q, nope, rope, rows, page_indices, cu_q_lens, distribution, *, sm_scale, k_scale
+):
+    out, lse = sparse_ragged_paged_attention(
+        q,
+        nope,
+        rope,
+        rows,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        cache_layout=TENSORCORE_CACHE_LAYOUT,
+        gather_and_attention_chunk_size=min(
+            DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE, max(64, q.shape[0])
+        ),
+        return_lse=True,
+    )
+    return out[..., :NOPE_DIM], lse
+
+
+def _tc_window_decode_merge(
+    prefix,
+    q,
+    cache_nope,
+    cache_rope,
+    kv_lens,
+    page_indices,
+    cu_q_lens,
+    distribution,
+    *,
+    window: int,
+    sm_scale: float,
+    k_scale: float,
+):
+    out_p, lse_p = prefix
+    num_tokens = q.shape[0]
+    num_s = kv_lens.shape[0]
+    pps = page_indices.shape[0] // num_s
+    pages = page_indices.reshape(num_s, pps)
+    active_cu = jnp.minimum(cu_q_lens, cu_q_lens[distribution[2]])
+    tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq = jnp.minimum(
+        jnp.searchsorted(active_cu[1:], tok, side="right").astype(jnp.int32),
+        num_s - 1,
+    )
+    q_len = active_cu[seq + 1] - active_cu[seq]
+    qpos = kv_lens[seq] - q_len + (tok - active_cu[seq])
+    valid_tok = tok < active_cu[-1]
+
+    p_hi = jnp.clip((kv_lens - 1) // 128, 0, pps - 1)
+    p_mid = jnp.maximum(p_hi - 1, 0)
+    p_lo = jnp.maximum(p_hi - 2, 0)
+    s_idx = jnp.arange(num_s, dtype=jnp.int32)
+    phys = jnp.stack(
+        [pages[s_idx, p_lo], pages[s_idx, p_mid], pages[s_idx, p_hi]], axis=1
+    )
+    nope_u8 = cache_nope[phys]
+    rope_u8 = cache_rope[phys]
+    nope_k = (
+        jax.lax.bitcast_convert_type(nope_u8, jnp.float8_e4m3fn)
+        .reshape(num_s, 384, 512)
+        .astype(jnp.bfloat16)
+    )
+    rope_k = (
+        jax.lax.bitcast_convert_type(rope_u8, jnp.float8_e4m3fn)
+        .reshape(num_s, 384, 128)[:, :, :64]
+        .astype(jnp.bfloat16)
+    )
+    k = jnp.concatenate([nope_k, rope_k], axis=-1)
+    k_seq = k[seq]
+    p_hi_t = jnp.maximum((kv_lens[seq] - 1) // 128, 0)
+    kpos = (p_hi_t[:, None] - 2) * 128 + jnp.arange(384, dtype=jnp.int32)[None, :]
+    in_req = (kpos >= 0) & (kpos < kv_lens[seq][:, None])
+    k_seq = jnp.where(in_req[:, :, None], k_seq, jnp.bfloat16(0.0))
+    v_seq = k_seq[:, :, :512]
+    mask = (
+        (kpos <= qpos[:, None])
+        & (kpos > qpos[:, None] - window)
+        & in_req
+        & valid_tok[:, None]
+    )
+    scores = jnp.einsum(
+        "thd,tkd->thk", q.astype(jnp.float32), k_seq.astype(jnp.float32)
+    ) * (sm_scale * k_scale)
+    scores = jnp.where(mask[:, None, :], scores, -1e30)
+    m_w = jnp.max(scores, axis=-1)
+    p_w = jnp.exp(scores - m_w[..., None]) * mask[:, None, :]
+    l_w = jnp.sum(p_w, axis=-1)
+    lse_w = jnp.where(l_w > 0, m_w + jnp.log(jnp.maximum(l_w, 1e-30)), -1e30)
+    out_w = jnp.einsum("thk,tkd->thd", p_w, v_seq.astype(jnp.float32)) / jnp.maximum(
+        l_w[..., None], 1e-30
+    )
+    hi = jnp.maximum(lse_p, lse_w)
+    wp = jnp.exp(lse_p - hi)
+    ww = jnp.exp(lse_w - hi)
+    denom = jnp.maximum(wp + ww, 1e-30)
+    out = (wp[..., None] * out_p.astype(jnp.float32) + ww[..., None] * out_w) / denom[
+        ..., None
+    ]
+    return out.astype(q.dtype)
+
+
+def _window_bank(
+    q,
+    nope,
+    rope,
+    rows,
+    kv_lens,
+    page_indices,
+    cu_q_lens,
+    distribution,
+    *,
+    sm_scale,
+    k_scale,
+    chunk,
+):
+    from sglang_tpu.attention.pallas.mla_sparse import window_band
+
+    if envs.SGLANG_TPU_DSA_WINDOW_BAND.get() and window_band.band_supported(
+        q.shape[0], nope.shape[1], window_band.BLOCK
+    ):
+        return window_band.band_attention(
+            q,
+            nope,
+            rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            window=rows.shape[1],
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
+    return sparse_ragged_paged_attention(
+        q,
+        nope,
+        rope,
+        rows,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        cache_layout=TENSORCORE_CACHE_LAYOUT,
+        gather_and_attention_chunk_size=chunk,
+        return_lse=True,
+    )
+
+
+def _merged_window_bank(
+    prefix,
+    q,
+    nope,
+    rope,
+    rows,
+    kv_lens,
+    page_indices,
+    cu_q_lens,
+    distribution,
+    *,
+    sm_scale,
+    k_scale,
+    chunk,
+    head_major=False,
+):
+    from sglang_tpu.attention.pallas.mla_sparse import window_band
+
+    if (
+        not head_major
+        and rows.shape[0] <= 16
+        and nope.shape[1] == 128
+        and rows.shape[1] == 128
+    ):
+        return _tc_window_decode_merge(
+            prefix,
+            q,
+            nope,
+            rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            window=rows.shape[1],
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        )
+    if envs.SGLANG_TPU_DSA_WINDOW_BAND.get() and window_band.band_supported(
+        rows.shape[0], nope.shape[1], window_band.BLOCK
+    ):
+        return window_band.band_attention(
+            q,
+            nope,
+            rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            window=rows.shape[1],
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            prior=prefix,
+            head_major=head_major,
+        )[0]
+    if head_major:
+        out = _merged_window_bank(
+            (jnp.swapaxes(prefix[0], 0, 1), prefix[1]),
+            jnp.swapaxes(q, 0, 1),
+            nope,
+            rope,
+            rows,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            chunk=chunk,
+        )
+        return jnp.swapaxes(out, 0, 1)
+    own = _window_bank(
+        q,
+        nope,
+        rope,
+        rows,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        chunk=chunk,
+    )
+    return _merge_banks(prefix, own)[0]
+
+
+def sparse_mla_loop_dual_bank(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    new_kv_c: jax.Array,
+    new_k_pe: jax.Array,
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    prefix_nope: jax.Array,
+    prefix_rope: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    prefix_topk: jax.Array,
+    window_topk: jax.Array,
+    *,
+    sm_scale: float,
+    k_scale: float,
+    gather_chunk_tokens: int = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
+    head_major: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """GLM LoopLM later cycle: one softmax over prefix and window banks."""
+    if head_major:
+        out, cache_nope, cache_rope = sparse_mla_loop_dual_bank(
+            jnp.swapaxes(ql_nope, 0, 1),
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            prefix_nope,
+            prefix_rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            prefix_topk,
+            window_topk,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            gather_chunk_tokens=gather_chunk_tokens,
+        )
+        return jnp.swapaxes(out, 0, 1), cache_nope, cache_rope
+    num_tokens = ql_nope.shape[0]
+    if num_tokens > 16:
+        new_kv_c, prefix_nope, prefix_rope, prefix_topk = jax.lax.optimization_barrier(
+            (new_kv_c, prefix_nope, prefix_rope, prefix_topk)
+        )
+    cache_nope, cache_rope = _store_step(
+        cache_nope,
+        cache_rope,
+        new_kv_c,
+        new_k_pe,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+    )
+    q = _kernel_query(ql_nope, q_pe)
+    chunk = min(gather_chunk_tokens, max(64, num_tokens))
+    out_p, lse_p = sparse_ragged_paged_attention(
+        q,
+        prefix_nope,
+        prefix_rope,
+        prefix_topk,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        cache_layout=TENSORCORE_CACHE_LAYOUT,
+        gather_and_attention_chunk_size=chunk,
+        return_lse=True,
+    )
+    out = _merged_window_bank(
+        (out_p[..., :NOPE_DIM], lse_p),
+        q,
+        cache_nope,
+        cache_rope,
+        window_topk,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+        chunk=chunk,
+    )
+    return out.astype(ql_nope.dtype), cache_nope, cache_rope
+
+
+def sparse_mla_loop_dual_bank_window(
+    ql_nope: jax.Array,
+    q_pe: jax.Array,
+    new_kv_c: jax.Array,
+    new_k_pe: jax.Array,
+    cache_nope: jax.Array,
+    cache_rope: jax.Array,
+    prefix_nope: jax.Array,
+    prefix_rope: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    window_cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    prefix_topk: jax.Array,
+    window_topk: jax.Array,
+    *,
+    sm_scale: float,
+    k_scale: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``sparse_mla_loop_dual_bank`` under the attention token split."""
+    cache_nope, cache_rope = _store_step(
+        cache_nope,
+        cache_rope,
+        new_kv_c,
+        new_k_pe,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+    )
+    q = _kernel_query(ql_nope, q_pe)
+    q, prefix_nope, prefix_rope, prefix_topk = jax.lax.optimization_barrier(
+        (q, prefix_nope, prefix_rope, prefix_topk)
+    )
+    out_p, lse_p = _attend_lse(
+        q,
+        prefix_nope,
+        prefix_rope,
+        prefix_topk,
+        page_indices,
+        window_cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+    )
+    out_c, lse_c = _attend_lse(
+        q,
+        cache_nope,
+        cache_rope,
+        window_topk,
+        page_indices,
+        window_cu_q_lens,
+        distribution,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+    )
+    out = _lse_merge(out_p, lse_p, out_c, lse_c)
+    return out.astype(ql_nope.dtype), cache_nope, cache_rope

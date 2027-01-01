@@ -1021,6 +1021,17 @@ class TpuEnvs:
     # concat and pad (0: off).
     SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS = EnvInt(0)
 
+    # Dual bank's window bank (each query's last `window` positions of its own cache)
+    # as band attention: one contiguous key band per 64-token block, read by TensorCore
+    # DMAs instead of a per-query gather. Not bit-equal. Off by default.
+    SGLANG_TPU_DSA_WINDOW_BAND = EnvBool(False)
+    # With the attention token split: move queries and outputs with one XLA
+    # all-to-all each whose split / concat axes do the window <-> head relayout
+    # ([T, heads, 576] -> [rows, world * heads, 576] and back), instead of the
+    # one-shot Pallas all-to-all plus view / transpose copies. Same bits. Measured
+    # only at TP16 on a 2x2x2 slice (GLM LoopLM: -4.7% uncached prefill time).
+    SGLANG_TPU_DSA_TOKEN_SPLIT_XLA_A2A = EnvBool(False)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
