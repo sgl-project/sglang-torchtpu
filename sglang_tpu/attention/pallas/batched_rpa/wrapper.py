@@ -731,6 +731,7 @@ def calculate_block_sizes(
         "attention_scope",
         "rpa_cases",
         "mask_invalid_v",
+        "out_head_norm_eps",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache"),
 )
@@ -771,6 +772,7 @@ def ragged_paged_attention(
     attention_scope: configs.AttentionScope | int = configs.AttentionScope.FULL,
     rpa_cases: tuple[configs.RpaCase, ...] | configs.RpaCase | None = None,
     mask_invalid_v: bool | None = None,
+    out_head_norm_eps: float | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -841,6 +843,8 @@ def ragged_paged_attention(
             global lengths and this rank's stripe table).
         rpa_cases: Which of the DECODE / MIXED launches to run (both when
             None); a case whose ``distribution`` range is empty can be skipped.
+        out_head_norm_eps: When set, each head's output is stored RMS-normalized
+            (weightless, this eps) after rounding to out_dtype.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -902,6 +906,10 @@ def ragged_paged_attention(
     if cache_only:
         attention_scope = configs.AttentionScope.CACHE_ONLY
 
+    # The sink term and the LSE read the running max.
+    no_max = (
+        envs.SGLANG_TPU_RPA_NO_MAX.get() and attention_sink is None and not return_lse
+    )
     serve_cfgs = configs.ServingConfigs(
         num_seqs=max_num_seqs,
         num_page_indices=num_page_indices,
@@ -948,6 +956,10 @@ def ragged_paged_attention(
             and cp_group_size is None
         ),
         mask_invalid_v=mask_invalid_v,
+        no_max=no_max,
+        skip_pad_q=no_max and envs.SGLANG_TPU_RPA_SKIP_PAD_Q.get(),
+        skip_pad_q_group=envs.SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP.get(),
+        out_head_norm_eps=out_head_norm_eps,
     )
 
     q_hbm, new_kv_hbm = prepare_inputs(
@@ -971,6 +983,19 @@ def ragged_paged_attention(
     if decode_block_sizes is None or prefill_block_sizes is None:
         default_decode, default_prefill = calculate_block_sizes(
             model_cfgs, serve_cfgs, vmem_limit_bytes
+        )
+    blocks_env = (
+        envs.SGLANG_TPU_RPA_PREFILL_BLOCKS
+        if sliding_window is None
+        else envs.SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS
+    ).get()
+    if prefill_block_sizes is None and blocks_env:
+        bq_sz, bkv_sz = (int(x) for x in blocks_env.split(":"))
+        prefill_block_sizes = dataclasses.replace(
+            default_prefill,
+            bq_sz=bq_sz,
+            bq_c_sz=math.gcd(bq_sz, default_prefill.bq_c_sz),
+            bkv_sz=bkv_sz,
         )
 
     num_q_heads_per_kv_head = num_q_heads // num_kv_heads
