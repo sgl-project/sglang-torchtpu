@@ -162,6 +162,37 @@ class TestPrequantGmm(unittest.TestCase):
     def test_unfused(self):
         self._check(1024, 512, [16, 0, 400, 3, 97, 0, 0, 508], None, 2)
 
+    def test_pinned_tiles_same_values(self):
+        """GLM-5.3-Flash's EP1 prefill pins (row bodies every 32 or 64 rows) against
+        calculate_tiling: empty and short groups, groups that end at a step, one
+        over two tiles. Only the sign of a zero may differ."""
+        from sglang_tpu.moe.pallas import gmm_v2 as g
+        from sglang_tpu.moe.pallas.fused_moe_op import _lookup_tile_info
+
+        sizes = [0, 1, 63, 64, 65, 512, 513, 46]
+        m, bf16 = sum(sizes), jnp.bfloat16
+        # routed rows of a 1024 / 2048 / 3072 / 4096-token chunk -> (tile_m, row_level)
+        pins = {8192: (128, 64), 16384: (256, 32), 24576: (256, 32), 32768: (256, 32)}
+        for k, n, act in ((4096, 512, "silu_and_mul_clamp:10.0"), (256, 4096, None)):
+            kx, kw = jax.random.split(jax.random.PRNGKey(k))
+            x = _activations(kx, m, k)
+            w, s = _fp8_weights(kw, len(sizes), k, n)
+            experts = jax.ShapeDtypeStruct((288, k, n), w.dtype)
+            ref = g.gmm_v2(
+                x, w, _group_sizes(sizes), s, tile_info=g.calculate_tiling,
+                preferred_element_type=bf16, fuse_act=act,
+            )  # fmt: skip
+            for num_rows, (tile_m, row_level) in pins.items():
+                rows = jax.ShapeDtypeStruct((num_rows, k), bf16)
+                tiles = _lookup_tile_info(rows, experts, s, 288, gmm_v2_only=True)
+                with self.subTest(k=k, n=n, rows=num_rows):
+                    self.assertEqual(tiles, g.TileSizes(tile_m, k, n, row_level))
+                    pinned = g.gmm_v2(
+                        x, w, _group_sizes(sizes), s, tile_info=tiles,
+                        preferred_element_type=bf16, fuse_act=act,
+                    )  # fmt: skip
+                    self.assertTrue(bool(jnp.all(pinned == ref)))
+
     def test_prequant_supported(self):
         from sglang_tpu.moe.pallas import gmm_v2 as g
 
