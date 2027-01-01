@@ -495,6 +495,9 @@ class TpuEnvs:
     # expert bytes from the KV pool. 0 keeps only the EP weights.
     SGLANG_TPU_MOE_EXPERT_TP_COPY_LAYERS = EnvInt(0)
     SGLANG_TPU_MOE_EXPERT_TP_COPY_MAX_TOKENS = EnvInt(256)
+    # The next M MoE layers loaded after those keep only the expert-TP weights
+    # (EP weights freed) and run every call on them, prefill included.
+    SGLANG_TPU_MOE_EXPERT_TP_ONLY_LAYERS = EnvInt(0)
 
     # DSA indexer, decode-sized batches: quantize and store the index keys with
     # one Pallas kernel (attention/pallas/dsa_key_store.py, same bytes as the

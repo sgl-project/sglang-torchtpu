@@ -13,6 +13,9 @@ loaded (the target's, then the MTP draft's), such a copy next to the EP weights.
 Calls of at most ``SGLANG_TPU_MOE_EXPERT_TP_COPY_MAX_TOKENS`` tokens (decode,
 verify, draft steps) run on the copy; larger ones (prefill) keep the EP weights,
 where each rank's slice of every expert would multiply the rows per rank by ep.
+``SGLANG_TPU_MOE_EXPERT_TP_ONLY_LAYERS=M`` turns the next M MoE layers loaded to
+expert-TP only: their EP weights are freed and every call, prefill included, runs
+on the expert-TP weights, for no extra memory.
 The copy's output is this rank's partial sum over its intermediate slice, which
 the layer's existing reduction over the EP (= TP) group completes, as it
 completes the EP partial sums. It costs one layer's EP share of routed-expert
@@ -32,7 +35,7 @@ from typing import Callable, NamedTuple
 
 import torch
 
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang_tpu._logging import get_logger
 from sglang_tpu.envs import envs
 
@@ -45,8 +48,8 @@ _COPY_ATTRS = (
     "w2_weight_scale_expert_tp",
 )
 
-# MoE layers that got a copy in this process, in load order.
-_copied_layers = 0
+# MoE layers that reached maybe_add_expert_tp_copy in this process, in load order.
+_layers_seen = 0
 
 
 class ExpertTpWeights(NamedTuple):
@@ -72,8 +75,12 @@ def slice_down(w2: torch.Tensor, rank: int, world: int) -> torch.Tensor:
     return w2[:, rank * s : (rank + 1) * s, :].contiguous()
 
 
-def requested_layers() -> int:
-    return int(envs.SGLANG_TPU_MOE_EXPERT_TP_COPY_LAYERS.get())
+def requested_layers() -> tuple[int, int]:
+    """(layers with both weight sets, layers after them with expert-TP only)."""
+    return (
+        int(envs.SGLANG_TPU_MOE_EXPERT_TP_COPY_LAYERS.get()),
+        int(envs.SGLANG_TPU_MOE_EXPERT_TP_ONLY_LAYERS.get()),
+    )
 
 
 def _check_supported(layer: torch.nn.Module, runs_apply_tpu_fp8_moe: bool) -> None:
@@ -93,6 +100,11 @@ def _check_supported(layer: torch.nn.Module, runs_apply_tpu_fp8_moe: bool) -> No
         )
     if not get_moe_a2a_backend().is_none():
         reasons.append("a MoE all-to-all backend (ranks see different tokens)")
+    moe_args = get_exec().moe
+    if moe_args.enable_eplb or moe_args.elastic_ep_backend is not None:
+        reasons.append(
+            "runtime expert rebalancing (EPLB / elastic EP) moves EP weights"
+        )
     if parallel.pp_size > 1:
         reasons.append("pipeline parallelism")
     if getattr(layer, "weight_block_size", None) is not None:
@@ -108,7 +120,7 @@ def _check_supported(layer: torch.nn.Module, runs_apply_tpu_fp8_moe: bool) -> No
         )
     if reasons:
         raise ValueError(
-            "SGLANG_TPU_MOE_EXPERT_TP_COPY_LAYERS is set but layer "
+            "SGLANG_TPU_MOE_EXPERT_TP_{COPY,ONLY}_LAYERS is set but layer "
             f"{getattr(layer, 'layer_id', '?')} cannot take an expert-TP copy: "
             + "; ".join(reasons)
         )
@@ -198,18 +210,39 @@ def build_expert_tp_copy(
     return ExpertTpWeights(*parts)
 
 
+def _free_ep_weights(layer: torch.nn.Module) -> None:
+    from sglang_tpu.fp8_moe import _free_replaced_storage
+
+    for name in _EP_NAMES:
+        param = getattr(layer, name)
+        old = param.data
+        param.data = torch.empty(0, dtype=old.dtype, device=old.device)
+        _free_replaced_storage(old, param.data)
+    layer.tpu_expert_tp_only = True
+
+
 def maybe_add_expert_tp_copy(
     layer: torch.nn.Module, *, runs_apply_tpu_fp8_moe: bool
 ) -> None:
-    """Give ``layer`` its expert-TP copy while fewer than the requested number of
-    MoE layers have one, and refresh the copy of a layer that has one (a weight
+    """Give ``layer`` its expert-TP weights if its place in the load order asks for
+    them (requested_layers), and refresh those of a layer that has them (a weight
     reload). Call after the EP weights are in their runtime layout;
     ``runs_apply_tpu_fp8_moe`` says whether the layer's forward is
     ``apply_tpu_fp8_moe``, the only caller of the copy."""
-    global _copied_layers
+    global _layers_seen
     refresh = hasattr(layer, _COPY_ATTRS[0])
-    if not refresh and _copied_layers >= requested_layers():
-        return
+    if refresh and getattr(layer, "tpu_expert_tp_only", False):
+        raise RuntimeError(
+            f"MoE layer {getattr(layer, 'layer_id', '?')} keeps only expert-TP "
+            "weights (SGLANG_TPU_MOE_EXPERT_TP_ONLY_LAYERS), which a weight "
+            "reload cannot refresh"
+        )
+    n_copy, n_only = requested_layers()
+    index = _layers_seen
+    if not refresh:
+        _layers_seen += 1
+        if index >= n_copy + n_only:
+            return
     _check_supported(layer, runs_apply_tpu_fp8_moe)
     group = get_parallel().tp_group
     rank, world = group.rank_in_group, group.world_size
@@ -221,20 +254,29 @@ def maybe_add_expert_tp_copy(
 
     from sglang_tpu.fp8_moe import _free_replaced_storage, _own_storage
 
-    # Device-built buffers here ran out of HBM in warmup: a 576 MiB buffer (one
-    # w13, EP or copy) allocated per compiled program, the relayout
-    # _own_storage explains. So every copy tensor, and the EP weights the
-    # gathers read, are re-owned through the host.
+    # The copy derives from uint8 views (the gather), and torch_tpu keeps a
+    # tensor derived from a dtype view bound to it, bitcasting it with an
+    # as_strided program before every compiled call (576 MiB per w13 in warmup:
+    # out of HBM). A buffer moved from the host is free of that (_own_storage),
+    # so every copy tensor, and the EP weights the gathers read, are re-owned
+    # through the host.
     copy = ExpertTpWeights(
         *(_own_storage(t) for t in build_expert_tp_copy(layer, gather, rank, world))
     )
-    for name in _EP_NAMES:
-        param = getattr(layer, name)
-        old = param.data
-        param.data = _own_storage(old)
-        _free_replaced_storage(old, param.data)
+    only = not refresh and index >= n_copy
+    if only:
+        _free_ep_weights(layer)
+    else:
+        # Rebound like prepare_tpu_fp8_moe_weights rebinds them on a reload: the
+        # runner refreshes its compiled programs' parameter inputs after loading.
+        for name in _EP_NAMES:
+            param = getattr(layer, name)
+            old = param.data
+            param.data = _own_storage(old)
+            _free_replaced_storage(old, param.data)
     if refresh:
-        # In place: compiled programs hold these buffers as inputs.
+        # Written in place: the buffers' identity is what the compiled
+        # programs were traced with.
         for name, tensor in zip(_COPY_ATTRS, copy):
             getattr(layer, name).copy_(tensor)
         return
@@ -242,14 +284,13 @@ def maybe_add_expert_tp_copy(
         # A buffer, so compiled programs take it as an input; not persistent, so
         # checkpoint loading and state_dict never see it.
         layer.register_buffer(name, tensor, persistent=False)
-    _copied_layers += 1
     if rank == 0:
         gib = sum(t.numel() * t.element_size() for t in copy) / 1024**3
         logger.info(
-            "MoE expert-TP copy %d/%d (layer %s): w13 %s, w2 %s, %.3f GiB per rank",
-            _copied_layers,
-            requested_layers(),
+            "MoE layer %s (%d in load order): %s, w13 %s, w2 %s, %.3f GiB per rank",
             getattr(layer, "layer_id", "?"),
+            index,
+            "expert-TP only" if only else "expert-TP copy beside EP",
             tuple(copy.w13.shape),
             tuple(copy.w2.shape),
             gib,
@@ -259,9 +300,13 @@ def maybe_add_expert_tp_copy(
 def expert_tp_weights_for(
     layer: torch.nn.Module, num_tokens: int
 ) -> ExpertTpWeights | None:
-    """The copy when ``layer`` has one and the call is small enough, else None."""
+    """The expert-TP weights when ``layer`` has them and either has nothing else or
+    the call is small enough, else None (run on the EP weights)."""
     if not hasattr(layer, _COPY_ATTRS[0]):
         return None
-    if num_tokens > envs.SGLANG_TPU_MOE_EXPERT_TP_COPY_MAX_TOKENS.get():
+    if (
+        not getattr(layer, "tpu_expert_tp_only", False)
+        and num_tokens > envs.SGLANG_TPU_MOE_EXPERT_TP_COPY_MAX_TOKENS.get()
+    ):
         return None
     return ExpertTpWeights(*(getattr(layer, name) for name in _COPY_ATTRS))

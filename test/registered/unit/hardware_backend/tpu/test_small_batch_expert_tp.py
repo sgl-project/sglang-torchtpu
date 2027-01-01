@@ -192,6 +192,13 @@ class TestSelection(CustomTestCase):
         self.assertIsNone(etp.expert_tp_weights_for(layer, limit + 1))
         self.assertNotIn(etp._COPY_ATTRS[0], layer.state_dict())
 
+    def test_expert_tp_only_layers_take_it_for_every_call(self):
+        layer = torch.nn.Module()
+        for name in etp._COPY_ATTRS:
+            layer.register_buffer(name, torch.zeros(1), persistent=False)
+        layer.tpu_expert_tp_only = True
+        self.assertIsNotNone(etp.expert_tp_weights_for(layer, 1 << 20))
+
 
 if __name__ == "__main__":
     unittest.main()
