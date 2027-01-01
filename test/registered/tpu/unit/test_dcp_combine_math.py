@@ -280,6 +280,48 @@ class TestCpLseAgOutRsMha(CustomTestCase):
                 lse, ref_lse[:, head_slice], atol=1e-5, rtol=1e-5
             )
 
+    def test_lse_all_gather_hook_replaces_the_group_gather(self):
+        # A gather callable returning [world, T, H] in rank order gives the
+        # same merge as the group's all-gather.
+        cp, num_tokens, num_keys = 4, 5, 17
+        heads = self.HEADS_PER_RANK * cp
+        scores, values = _random_problem(
+            num_tokens, heads, num_keys, self.HEAD_DIM, seed=31
+        )
+        key_rank = torch.arange(num_keys) % cp
+        partial_outs, partial_lses = [], []
+        for rank in range(cp):
+            owned = (key_rank == rank).view(1, 1, num_keys).expand_as(scores)
+            out, lse = _softmax_over(scores, values, owned)
+            partial_outs.append(out)
+            partial_lses.append(lse)
+        stacked = torch.stack(partial_lses)
+        gathered = []
+
+        def gather(lse):
+            gathered.append(tuple(lse.shape))
+            return stacked.clone()
+
+        with_hook = _simulate_group(
+            cp,
+            lambda group: cp_lse_ag_out_rs(
+                partial_outs[group.rank_in_group].clone(),
+                partial_lses[group.rank_in_group].clone(),
+                group,
+                group.world_size,
+                _rank_tensor(group.rank_in_group),
+                rs_dtype=torch.float32,
+                lse_all_gather=gather,
+            ),
+        )
+        self.assertTrue(gathered)
+        self.assertTrue(all(shape == (num_tokens, heads) for shape in gathered))
+        for (got, got_lse), (want, want_lse) in zip(
+            with_hook, _run_cp_merge(partial_outs, partial_lses)
+        ):
+            torch.testing.assert_close(got, want)
+            torch.testing.assert_close(got_lse, want_lse)
+
     def test_rs_dtype_env_defaults_to_bfloat16_and_supports_override(self):
         cp, num_tokens, num_keys = 4, 5, 31
         scores, values = _random_problem(

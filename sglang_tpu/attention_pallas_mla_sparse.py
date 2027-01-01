@@ -19,6 +19,7 @@ layout the sparse kernels read.
 # NOTE: do *not* add ``from __future__ import annotations`` here — see the
 # annotation-introspection note in attention_pallas_rpa_v3.py.
 
+import functools
 import logging
 from typing import TYPE_CHECKING, Optional
 
@@ -407,6 +408,21 @@ def _topk_rows_leave_layer(forward_batch: ForwardBatch) -> bool:
     )
 
 
+# The one-shot all-gather stages its whole input in VMEM.
+_ONESHOT_LSE_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _oneshot_gather_lse(
+    lse: torch.Tensor, *, rank: torch.Tensor, world_size: int
+) -> torch.Tensor:
+    """``[T, heads]`` of every DCP rank as ``[world_size, T, heads]``: XLA's
+    all-gather of this small block is latency-bound."""
+    from sglang_tpu.oneshot_collectives import oneshot_all_gather
+
+    out = oneshot_all_gather(lse, rank_input=rank, world_size=world_size)
+    return out.view(world_size, *lse.shape)
+
+
 def _split_pool(pool):
     """The TPU split MLA pool behind a hybrid linear-attention model's pool."""
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -461,6 +477,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._dcp_replicate_q_proj = bool(get_parallel().dcp_replicate_q_proj)
         if self._dcp == 1:
             return
+        self._dcp_group_is_world = self._init_dcp_group_is_world()
         if self._prefill_op is not None:
             # TODO(RFC #2441): Supports SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL with DCP
             logger.info(
@@ -508,6 +525,22 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         )
         self._topk_merge_dcp_op = build_dsa_topk_merge_dcp_op()
         self._topk_threshold_merge_dcp_op = build_dsa_topk_threshold_merge_dcp_op()
+
+    def _init_dcp_group_is_world(self) -> bool:
+        """Whether the DCP group is the whole world in rank order, so one-shot
+        collectives (which address peers by mesh position) serve it."""
+        import torch.distributed as dist
+
+        if (
+            not dist.is_initialized()
+            or dist.get_world_size() != self._dcp
+            or self._dcp_rank != dist.get_rank()
+        ):
+            return False
+        from sglang_tpu.oneshot_collectives import get_oneshot_all_gather_op
+
+        get_oneshot_all_gather_op(self._dcp)  # build before torch.compile traces
+        return True
 
     def _init_dcp_kpool_row_split(self) -> bool:
         """Whether prefill exchanges row slices via one-shot all-to-all:
@@ -1440,6 +1473,14 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._dcp,
             md.dcp_rank,
             value_proj=dcp_v_weights,
+            lse_all_gather=(
+                functools.partial(
+                    _oneshot_gather_lse, rank=md.dcp_rank, world_size=self._dcp
+                )
+                if getattr(self, "_dcp_group_is_world", False)
+                and lse.numel() * 4 <= _ONESHOT_LSE_MAX_BYTES
+                else None
+            ),
         )
         return out.to(ql_nope.dtype).reshape(q.shape[0], -1)
 

@@ -387,6 +387,7 @@ def cp_lse_ag_out_rs(
     scatter_heads: bool = True,
     rs_dtype: torch.dtype | None = None,
     value_proj: torch.Tensor | None = None,
+    lse_all_gather=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge one partial ``(out [T, H, D], lse [T, H])`` per rank into the
     group-wide result.
@@ -401,7 +402,8 @@ def cp_lse_ag_out_rs(
     ``value_proj`` (``[H, D, V]``, every rank's heads) projects each head's
     rescaled partial before the reduce-scatter, which then moves ``V`` lanes per
     head instead of ``D`` and returns ``[T, H / world_size, V]``: a head's linear
-    projection commutes with the sum over ranks.
+    projection commutes with the sum over ranks. ``lse_all_gather`` (``[T, H] -> [world_size, T, H]`` in rank order)
+    replaces the group's all-gather of the LSEs.
     """
     if world_size == 1:
         assert value_proj is None, "value_proj needs a DCP group"
@@ -409,7 +411,9 @@ def cp_lse_ag_out_rs(
     if rs_dtype is None:
         rs_dtype = _resolve_rs_dtype()
     lse = lse.to(torch.float32).contiguous()
-    if _use_native_all_gather():
+    if lse_all_gather is not None:
+        lses = lse_all_gather(lse)
+    elif _use_native_all_gather():
         lses = group.all_gather(lse.unsqueeze(0), dim=0)
     else:
         lses = _all_reduce_gather(lse, group, world_size, dcp_rank, dim=0).view(
