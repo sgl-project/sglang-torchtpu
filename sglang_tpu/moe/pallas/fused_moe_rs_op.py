@@ -95,9 +95,15 @@ def prepare_fused_moe_rs(layer: torch.nn.Module) -> None:
         layer, "_tpu_fused_rs_group_offset", rank * layer.num_local_experts
     )
 
-    # Expert TP gathers each decode step's small output shard with the one-shot
-    # Pallas all-gather; larger shards still take XLA's (fused_moe_rs_gather).
-    if expert_tp:
+    # Enable Pallas one-shot all-gather for small shards (<= 256 KiB) under
+    # pure EP == TP > 1 (when TP and EP ranks align) as well as Expert TP;
+    # larger shards still fall back to XLA's all-gather in fused_moe_rs_gather.
+    ep_eq_tp = (
+        parallel.tp_size > 1
+        and parallel.moe_ep_size == parallel.tp_size
+        and parallel.moe_ep_rank == parallel.tp_rank
+    )
+    if expert_tp or ep_eq_tp:
         from sglang_tpu.oneshot_collectives import (
             get_oneshot_all_gather_op,
         )
