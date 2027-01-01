@@ -20,17 +20,9 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-# [1, VEC_WIDTH] f32 parameter row: hc_base in [0, mix), hc_scale in [mix, mix + 3).
-VEC_WIDTH = 128
 # Prefill token block; smaller batches run as one block.
 _MAX_BLOCK_TOKENS = 128
 _PREFILL_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
-
-
-def param_row(hc_base, hc_scale):
-    """The [1, VEC_WIDTH] row of one site's hc_base and hc_scale."""
-    row = jnp.concatenate([hc_base.astype(jnp.float32), hc_scale.astype(jnp.float32)])
-    return jnp.pad(row, (0, VEC_WIDTH - row.shape[0])).reshape(1, VEC_WIDTH)
 
 
 def _remix(x_ref, res_ref, post_ref, comb_ref, new_res_ref, *, hc, d):
@@ -53,7 +45,8 @@ def _remix(x_ref, res_ref, post_ref, comb_ref, new_res_ref, *, hc, d):
 def _gates_and_collapse(
     streams,
     fn_ref,
-    vec_ref,
+    base_ref,
+    scale_ref,
     norm_ref,
     layer_ref,
     post_ref,
@@ -88,13 +81,9 @@ def _gates_and_collapse(
         lo = (w - hi.astype(jnp.float32)).astype(jnp.bfloat16)
         terms += [project(s, hi), project(s, lo)]
     mixes = functools.reduce(jnp.add, terms) * rms
-    vec = vec_ref[...]
-    base = vec[:, :mix]
-    s0, s1, s2 = (
-        vec[:, mix : mix + 1],
-        vec[:, mix + 1 : mix + 2],
-        vec[:, mix + 2 : mix + 3],
-    )
+    base = base_ref[...].reshape(1, mix)
+    scale = scale_ref[...].reshape(1, 3)
+    s0, s1, s2 = scale[:, 0:1], scale[:, 1:2], scale[:, 2:3]
 
     pre = jax.nn.sigmoid(mixes[:, :hc] * s0 + base[:, :hc]) + hc_eps
     post_ref[...] = 2.0 * jax.nn.sigmoid(
@@ -131,7 +120,9 @@ def _gates_and_collapse(
         # Matches RMSNorm.forward_native on the bf16 collapse.
         x = layer.astype(jnp.float32)
         x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + norm_eps)
-        layer = (x * norm_ref[...]).astype(layer_ref.dtype)
+        layer = (x * norm_ref[...].astype(jnp.float32).reshape(1, -1)).astype(
+            layer_ref.dtype
+        )
     layer_ref[...] = layer
 
 
@@ -146,8 +137,8 @@ def _site_kernel(
         res_ref = refs.pop(0)
     norm_ref = None
     if has_pre:
-        fn_ref, vec_ref = refs[:2]
-        refs = refs[2:]
+        fn_ref, base_ref, scale_ref = refs[:3]
+        refs = refs[3:]
         if has_norm:
             norm_ref = refs.pop(0)
     outs = refs
@@ -165,7 +156,8 @@ def _site_kernel(
         _gates_and_collapse(
             streams,
             fn_ref,
-            vec_ref,
+            base_ref,
+            scale_ref,
             norm_ref,
             layer_ref,
             post_ref,
@@ -185,7 +177,8 @@ def mhc_site(
     post,
     comb,
     fn,
-    vec,
+    base,
+    scale,
     *,
     hc: int,
     iters: int,
@@ -194,8 +187,9 @@ def mhc_site(
     norm_weight=None,
     norm_eps: float = 0.0,
 ):
-    """One mHC site. x/post/comb are None for the first hc_pre; fn/vec are None
-    for the final hc_post. norm_weight ([d], the next sublayer's RMSNorm) makes
+    """One mHC site. x/post/comb are None for the first hc_pre; fn/base/scale
+    (hc_fn, hc_base, hc_scale) are None for the final hc_post. norm_weight ([d],
+    the next sublayer's RMSNorm, in its own dtype) makes
     layer_input the normalized sublayer input. Returns the outputs present among
     (new_res [T, hc*d], layer_input [T, d], post [T, hc], comb [T, hc*hc])."""
     has_post = x is not None
@@ -213,6 +207,9 @@ def mhc_site(
     def full_spec(shape):
         return pl.BlockSpec(shape, lambda t: (0, 0))
 
+    def vector_spec(n):
+        return pl.BlockSpec((n,), lambda t: (0,))
+
     operands, in_specs, out_shape, out_specs = [], [], [], []
     if has_post:
         operands += [x, res, post.astype(jnp.float32), comb.astype(jnp.float32)]
@@ -223,11 +220,17 @@ def mhc_site(
         operands.append(res)
         in_specs.append(rows_spec(width))
     if has_pre:
-        operands += [fn.astype(jnp.float32), vec]
-        in_specs += [full_spec((mix, width)), full_spec((1, VEC_WIDTH))]
+        # hc_base, hc_scale and the norm weight go in 1-D, the norm weight in
+        # its own dtype: packing them into f32 rows is an XLA op per call.
+        operands += [
+            fn.astype(jnp.float32),
+            base.astype(jnp.float32),
+            scale.astype(jnp.float32),
+        ]
+        in_specs += [full_spec((mix, width)), vector_spec(mix), vector_spec(3)]
         if norm_weight is not None:
-            operands.append(norm_weight.astype(jnp.float32).reshape(1, d))
-            in_specs.append(full_spec((1, d)))
+            operands.append(norm_weight)
+            in_specs.append(vector_spec(d))
         out_shape += [
             jax.ShapeDtypeStruct((tokens, d), res.dtype),
             jax.ShapeDtypeStruct((tokens, hc), jnp.float32),

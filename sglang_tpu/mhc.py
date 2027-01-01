@@ -66,7 +66,7 @@ def register_ops() -> None:
 
         import jax
 
-        from sglang_tpu.kernels.mhc import mhc_site, param_row
+        from sglang_tpu.kernels.mhc import mhc_site
         from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
         def _pre(
@@ -87,7 +87,8 @@ def register_ops() -> None:
                 None,
                 None,
                 fn,
-                param_row(base, scale),
+                base,
+                scale,
                 hc=hc,
                 iters=iters,
                 rms_eps=rms_eps,
@@ -117,7 +118,8 @@ def register_ops() -> None:
                 post,
                 comb,
                 fn,
-                param_row(base, scale),
+                base,
+                scale,
                 hc=hc,
                 iters=iters,
                 rms_eps=rms_eps,
@@ -138,6 +140,7 @@ def register_ops() -> None:
                 res,
                 post,
                 comb,
+                None,
                 None,
                 None,
                 hc=hc,
