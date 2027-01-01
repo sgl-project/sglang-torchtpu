@@ -265,6 +265,7 @@ def moe_gmm_local_rs_nodedup(
     allow_twolevel_rs: bool = False,
     group_sizes: jax.Array | None = None,
     fused_combine: bool = False,
+    skip_route_psum: bool = False,
 ) -> jax.Array:
     """Per-chip MoE using the nodedup gmm_fused_rs kernel.
 
@@ -309,7 +310,7 @@ def moe_gmm_local_rs_nodedup(
     # fixed at its root cause:
     # https://github.com/sgl-project/sglang-torchtpu/issues/308
     # https://github.com/google-pytorch/torch_tpu/issues/2794
-    if not sp_enabled and group_sizes is None:
+    if not sp_enabled and group_sizes is None and not skip_route_psum:
         route_source = my_id == 0
         id_range = num_local_experts if expert_tp else num_experts
         route_dtype = jnp.float32 if id_range > 256 else jnp.bfloat16
@@ -591,6 +592,7 @@ def expert_parallel_gmm_rs(
     fp8_direct_write: bool = False,
     expert_tp: bool = False,
     fp4_w4a16: bool = False,
+    skip_route_psum: bool = False,
 ) -> jax.Array:
     """EP MoE with ICI reduce-scatter fused in kernel.
 
@@ -662,6 +664,7 @@ def expert_parallel_gmm_rs(
             fp8_direct_write=fp8_direct_write,
             expert_tp=expert_tp,
             fp4_w4a16=fp4_w4a16,
+            skip_route_psum=skip_route_psum,
             allow_twolevel_rs=(
                 expert_tp
                 and tpu_envs.SGLANG_TPU_ENABLE_FUSED_RS_ETP_TWOLEVEL.get()
@@ -723,6 +726,7 @@ def expert_parallel_gmm_rs(
         "fp8_direct_write",
         "expert_tp",
         "fp4_w4a16",
+        "skip_route_psum",
     ),
     compiler_options={
         # "xla_enable_transpose_trace": True,
@@ -749,6 +753,7 @@ def fused_moe_func_rs(
     fp8_direct_write: bool = False,
     expert_tp: bool = False,
     fp4_w4a16: bool = False,
+    skip_route_psum: bool = False,
 ) -> jax.Array:
     """EP MoE with ICI reduce-scatter fused in kernel (gmm_fused_rs).
 
@@ -811,6 +816,7 @@ def fused_moe_func_rs(
         fp8_direct_write=fp8_direct_write,
         expert_tp=expert_tp,
         fp4_w4a16=fp4_w4a16,
+        skip_route_psum=skip_route_psum,
     )
 
     return result[:num_tokens, :hidden_size]

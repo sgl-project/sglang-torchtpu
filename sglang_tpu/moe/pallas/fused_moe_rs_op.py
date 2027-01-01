@@ -10,7 +10,13 @@ import torch
 from sglang_tpu.moe.expert_tp import is_fused_moe_rs_expert_tp
 
 _FUSED_MOE_RS_OP_NAME = "sglang_tpu_pallas::fused_moe_rs"
-_FUSED_MOE_RS_OP = None
+_FUSED_MOE_RS_OPS: dict[bool, object] = {}
+
+
+def _skip_moe_route_psum() -> bool:
+    return os.environ.get("SGLANG_TPU_SKIP_MOE_ROUTE_PSUM", "0") == "1"
+
+
 _FUSED_RS_ROUTED_ROW_ALIGNMENT = 16
 # Mirrors fused_rs.fused_moe._FUSED_RS_MAX_SAFE_SIZE_M (kernel SMEM bound on
 # routed rows); kept here so the Torch wrapper need not import JAX.
@@ -115,10 +121,17 @@ def _get_mesh():
     return torch.tpu.pallas.get_pallas_mesh(("data", "model"), (1, world_size))
 
 
-def _build_fused_moe_rs_op():
-    global _FUSED_MOE_RS_OP
-    if _FUSED_MOE_RS_OP is not None:
-        return _FUSED_MOE_RS_OP
+def _build_fused_moe_rs_op(skip_route_psum: bool | None = None):
+    if skip_route_psum is None:
+        skip_route_psum = _skip_moe_route_psum()
+    cached = _FUSED_MOE_RS_OPS.get(skip_route_psum)
+    if cached is not None:
+        return cached
+    op_name = (
+        f"{_FUSED_MOE_RS_OP_NAME}_no_route_psum"
+        if skip_route_psum
+        else _FUSED_MOE_RS_OP_NAME
+    )
 
     import jax
     from jax.sharding import PartitionSpec as P
@@ -177,6 +190,7 @@ def _build_fused_moe_rs_op():
             fp8_direct_write=fp8_direct_write,
             expert_tp=expert_tp,
             fp4_w4a16=fp4_w4a16,
+            skip_route_psum=skip_route_psum,
         )
         if not has_post_expert_norm:
             result = result + post_expert_norm_weight[0].astype(result.dtype) * 0
@@ -186,7 +200,7 @@ def _build_fused_moe_rs_op():
     # shapes: the kernel already consumes local expert weights and returns a
     # local token shard.
     custom_op = torch.tpu.pallas.jax_op(
-        _FUSED_MOE_RS_OP_NAME,
+        op_name,
         _wrapped,
         mesh=mesh,
         input_partition_specs=(P(),) * 9 + (None,) * 6,
@@ -218,8 +232,8 @@ def _build_fused_moe_rs_op():
         return hidden_states.new_empty((shard_size, hidden_states.shape[1]))
 
     custom_op.register_fake(_fake_impl)
-    _FUSED_MOE_RS_OP = custom_op
-    return _FUSED_MOE_RS_OP
+    _FUSED_MOE_RS_OPS[skip_route_psum] = custom_op
+    return custom_op
 
 
 def fused_moe_rs_call(
