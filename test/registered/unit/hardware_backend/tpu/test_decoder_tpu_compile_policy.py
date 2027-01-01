@@ -1616,6 +1616,10 @@ def _idle_forward_batch(global_num_tokens, *, is_extend_in_batch=False):
         orig_seq_lens=torch.empty(0, dtype=torch.int32),
         req_pool_indices=empty(),
         req_pool_indices_cpu=empty(),
+        # The scheduler's idle batch carries no radix tracking plan.
+        mamba_track_indices=None,
+        mamba_track_mask=None,
+        mamba_track_seqlens=None,
     )
 
 
@@ -1699,6 +1703,98 @@ class TestDpIdleDecodeMaterializationScope(_SpecPolicyTestCase):
 
         self.assertEqual(batch.seq_lens.shape, (0,))
         self.assertEqual(batch.original_global_num_tokens_cpu, [1024, 0])
+
+
+_MAMBA_TRACK_FIELDS = ("mamba_track_indices", "mamba_track_mask", "mamba_track_seqlens")
+_IDLE_MODES = [("decode", ForwardMode.DECODE), ("extend", ForwardMode.EXTEND)]
+
+
+class TestDpIdleMambaTracking(_PolicyTestCase):
+    """An idle attention-DP rank runs the compiled graphs its peers run, and
+    those were traced with the warmup's mamba tracking plan when the pool is
+    hybrid with extra_buffer; a None field there fails the direct_compile
+    type guard at the first request."""
+
+    def _policy(self, *, extra_buffer=True, hybrid=True, draft=False):
+        self.publish_config(
+            tp_size=2,
+            attn_dp_size=2,
+            disable_radix_cache=False,
+            mamba_radix_cache_strategy="extra_buffer" if extra_buffer else "auto",
+        )
+        model_runner = _model_runner()
+        model_runner.is_draft_worker = draft
+        if hybrid:
+            model_runner.req_to_token_pool = _HybridReqPool(_cpu_mamba_pool(1))
+        return _make_policy(model_runner)
+
+    def _materialize_idle(self, policy, mode, batch=None):
+        """Build the idle rank 1 batch the way serving does, beside a busy rank 0."""
+        if mode.is_decode():
+            batch = batch or _idle_forward_batch([3, 0])
+            policy.model_runner.forward = lambda forward_batch: None
+            policy._install_dp_idle_as_decode()
+            rank = get_parallel().override(tp_rank=1, attn_tp_rank=0, attn_dp_rank=1)
+            with _dp_attention(True), rank:
+                policy.model_runner.forward(batch)
+        else:
+            batch = batch or _idle_forward_batch([16, 0], is_extend_in_batch=True)
+            # prepare_mlp_sync_batch relabels the rank before materializing it.
+            batch.forward_mode = ForwardMode.EXTEND
+            self.assertTrue(policy.materialize_dp_idle_extend(batch, 16))
+        self.assertGreater(batch.seq_lens.shape[0], 0)
+        return batch
+
+    def _tracking(self, batch):
+        fields = {name: getattr(batch, name) for name in _MAMBA_TRACK_FIELDS}
+        return {
+            name: None if value is None else (value.dtype, value.device.type)
+            for name, value in fields.items()
+        }
+
+    @parameterized.expand(_IDLE_MODES)
+    def test_idle_rank_gets_the_warmup_tracking_plan(self, _, mode):
+        policy = self._policy()
+        batch = self._materialize_idle(policy, mode)
+        warmup = policy._make_dummy_forward_batch(num_tokens=64, bs=4, mode=mode)
+
+        self.assertIsNotNone(warmup.mamba_track_indices)
+        self.assertEqual(self._tracking(batch), self._tracking(warmup))
+        rows = batch.seq_lens.shape[0]
+        self.assertEqual(batch.mamba_track_indices.shape, (rows,))
+        # An all-False mask takes no snapshot for the dummy rows.
+        self.assertEqual(batch.mamba_track_mask.tolist(), [False] * rows)
+
+    @parameterized.expand(
+        [
+            (f"{config_name}_{mode_name}", config, mode)
+            for config_name, config in (
+                ("no_extra_buffer", dict(extra_buffer=False)),
+                ("non_hybrid_pool", dict(hybrid=False)),
+                ("draft_worker", dict(draft=True)),
+            )
+            for mode_name, mode in _IDLE_MODES
+        ]
+    )
+    def test_no_tracking_plan_where_warmup_traced_none(self, _, config, mode):
+        policy = self._policy(**config)
+        batch = self._materialize_idle(policy, mode)
+
+        self.assertEqual(self._tracking(batch), dict.fromkeys(_MAMBA_TRACK_FIELDS))
+
+    @parameterized.expand(_IDLE_MODES)
+    def test_existing_tracking_plan_is_kept(self, _, mode):
+        policy = self._policy()
+        batch = _idle_forward_batch([3, 0], is_extend_in_batch=mode.is_extend())
+        rows = 1 if mode.is_extend() else 3
+        indices = torch.zeros(rows, dtype=torch.int64)
+        mask = torch.ones(rows, dtype=torch.bool)
+        batch.mamba_track_indices, batch.mamba_track_mask = indices, mask
+        self._materialize_idle(policy, mode, batch)
+
+        self.assertIs(batch.mamba_track_indices, indices)
+        self.assertIs(batch.mamba_track_mask, mask)
+        self.assertIsNone(batch.mamba_track_seqlens)
 
 
 _CP_STRATEGY_PATH = "sglang_tpu.compilation.decoder_compile_policy.get_cp_strategy"
