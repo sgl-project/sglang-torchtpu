@@ -25,7 +25,7 @@ class TestEligibility(CustomTestCase):
 
     def test_rejects_others(self):
         for t in (
-            torch.zeros(4, 7168, dtype=torch.bfloat16),  # more than one token
+            torch.zeros(tl._MAX_ROWS + 1, 7168, dtype=torch.bfloat16),  # over row cap
             torch.zeros(1, 7168, dtype=torch.float32),
             torch.zeros(1, 7100, dtype=torch.bfloat16),  # not a 128 multiple
             torch.zeros(7168, dtype=torch.bfloat16),
@@ -159,17 +159,6 @@ class TestRegistration(CustomTestCase):
             with self.subTest(enabled=enabled):
                 with self.assertRaisesRegex(RuntimeError, "same on every rank"):
                     self._register(enabled, seen=seen)
-
-    def test_row_bounds_must_agree_only_when_enabled(self):
-        def rows_differ(out, value, group=None):
-            # Ranks agree on the switch and the barrier, not on the row bounds.
-            out[:] = [value] * len(out)
-            if isinstance(value, tuple):
-                out[-1] = (value[0], value[1] + 8)
-
-        with self.assertRaisesRegex(RuntimeError, "differ between ranks"):
-            self._register(True, gather=rows_differ)
-        self._register(False, gather=rows_differ).assert_not_called()
 
     def test_warns_without_a_bs1_compile_bucket(self):
         with self.assertLogs(tl.logger, "WARNING") as logs:

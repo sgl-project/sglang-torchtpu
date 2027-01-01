@@ -561,15 +561,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._dcp_cut_indices_op = build_dsa_cut_indices_dcp_op()
         return True
 
+    _PREFILL_FUSED_QUERY_MIN_TOKENS = 1024
+
     def _init_prefill_fused_query(self) -> None:
-        """SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS: prefill fused query op."""
-        min_rows = tpu_envs.SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS.get()
-        if not min_rows:
+        """Build the unsharded prefill fused query op for >= 1024-token batches."""
+        if (
+            self._prefill_op is not None
+            or self._zero_rope
+            or self._attn_split_world > 0
+            or self._dcp > 1
+        ):
             return
-        if self._prefill_op is not None or self._zero_rope:
-            raise ValueError(
-                "SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS needs rope and no q-block prefill op"
-            )
         from sglang_tpu.attention.pallas.mla_sparse.query_prep_ops import (
             build_padded_query_op,
         )
@@ -578,9 +580,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._padded_query_op = build_padded_query_op(
                 head_major=True, token_major=True
             )
-        self._fused_q_min_rows = min_rows
-        if tpu_envs.SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS.get() > 0:
-            self._head_major_op = _build_pallas_sparse_mla_kernel_op(head_major=True)
+        self._fused_q_min_rows = self._PREFILL_FUSED_QUERY_MIN_TOKENS
+        self._head_major_op = _build_pallas_sparse_mla_kernel_op(head_major=True)
 
     def padded_query_eligible(
         self, forward_batch: ForwardBatch, num_tokens: int, rotary_emb

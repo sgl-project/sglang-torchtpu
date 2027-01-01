@@ -7,8 +7,6 @@ from typing import Callable
 
 import torch
 
-from sglang_tpu.envs import envs as tpu_envs
-
 _OPS: dict = {}
 # f32 working set of one call (x, its square, residual, outputs); larger keeps XLA.
 _VMEM_BUDGET = 8 * 1024 * 1024
@@ -66,8 +64,12 @@ def _op(with_residual: bool, cast_x_before_out_mul: bool):
     return op
 
 
+_RMSNORM_SMALL_M_MAX_ROWS = 64
+_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = 1024
+
+
 def _eligible(norm, x, residual, post_residual_addition, quant_linear) -> bool:
-    max_rows = tpu_envs.SGLANG_TPU_RMSNORM_SMALL_M_MAX_ROWS.get()
+    max_rows = _RMSNORM_SMALL_M_MAX_ROWS
     if max_rows <= 0 or x.dim() != 2 or x.dtype != torch.bfloat16:
         return False
     if post_residual_addition is not None or quant_linear is not None:
@@ -88,9 +90,8 @@ def _eligible(norm, x, residual, post_residual_addition, quant_linear) -> bool:
 
 
 def _rounded_residual_applies(norm, x, residual) -> bool:
-    min_tokens = tpu_envs.SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS.get()
     return (
-        0 < min_tokens <= x.shape[0]
+        x.shape[0] >= _RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS
         and residual is not None
         and x.dim() == 2
         and residual.dtype == x.dtype
