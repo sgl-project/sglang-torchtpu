@@ -386,6 +386,52 @@ class TpuFusedMHATokenToKVPoolHost(HostKVCache):
         self.kv_buffer[self._page_id(index)] = data_page.reshape(self._page_dims())
 
 
+def _should_compress_tpu_dma_pool(io_backend: str, pool_label: str) -> bool:
+    """Return True when lossless host KV compression applies to this DMA pool."""
+    if not tpu_envs.SGLANG_TPU_HICACHE_COMPRESS.get():
+        return False
+    if canonical_tpu_dma_hicache_backend(io_backend) != TPU_HICACHE_IO_BACKEND:
+        return False
+    # Recurrent Mamba/GDN/KDA state pools are small non-FP8 state tensors.
+    return pool_label != "mamba"
+
+
+def _validated_compress_slot_ratio() -> float:
+    """Read and validate ``SGLANG_TPU_HICACHE_COMPRESS_SLOT_RATIO`` in ``(0, 1]``."""
+    ratio = float(tpu_envs.SGLANG_TPU_HICACHE_COMPRESS_SLOT_RATIO.get())
+    if not (0.0 < ratio <= 1.0):
+        raise ValueError(
+            "SGLANG_TPU_HICACHE_COMPRESS_SLOT_RATIO must be in (0.0, 1.0], "
+            f"got {ratio!r}."
+        )
+    return ratio
+
+
+def _compressed_pool_physical_budget(
+    page_num: int, raw_page_bytes: int, effective_page_bytes: int
+) -> int:
+    """Physical host RAM budget (bytes) for a compressed DMA host pool.
+
+    ``compressed_staging_pages(page_num)`` already caps the DMA staging ring
+    at ``max(1, page_num // 4)`` pages, so the
+    ``max(page_num * effective_page_bytes, staging_bytes)`` floor only exceeds
+    the nominal compressed budget for tiny pools (``page_num < 4``) or extreme
+    ratios (``slot_ratio < 0.25``).
+
+    Args:
+        page_num: Logical host-page capacity of the pool.
+        raw_page_bytes: Uncompressed byte size of one page across all layers.
+        effective_page_bytes: Target compressed byte size of one page
+            (``effective_size_per_token * page_size``).
+    """
+    if page_num <= 0 or raw_page_bytes <= 0:
+        return 0
+    from sglang_tpu.compressed_raiden_transfer import compressed_staging_pages
+
+    staging_bytes = compressed_staging_pages(page_num) * raw_page_bytes
+    return max(page_num * effective_page_bytes, staging_bytes)
+
+
 class TpuDMAHostKVPool(HostKVCache):
     """Page-granular host KV pool whose storage + transfer live in an engine.
 
@@ -514,12 +560,21 @@ class TpuDMAHostKVPool(HostKVCache):
         self.device = device
 
         self.size_per_token = self.get_size_per_token()
+        use_compress = _should_compress_tpu_dma_pool(self.io_backend, pool_label)
+        slot_ratio = _validated_compress_slot_ratio() if use_compress else 1.0
+        if use_compress and self.size_per_token > 0:
+            self.effective_size_per_token = max(
+                1, int(self.size_per_token * slot_ratio)
+            )
+        else:
+            self.effective_size_per_token = self.size_per_token
+
         # Controller (widened) tokens the device pool holds.
         device_tokens = device_pool.size * self._dcp_pages
         if host_size > 0 or sync_fixed_size:
             local_tokens = (
-                int(host_size * 1e9 // self.size_per_token)
-                if self.size_per_token > 0 and host_size > 0
+                int(host_size * 1e9 // self.effective_size_per_token)
+                if self.effective_size_per_token > 0 and host_size > 0
                 else sys.maxsize
             )
             synced = sync_fixed_hicache_size(local_tokens, max(host_size, 1))
@@ -545,7 +600,14 @@ class TpuDMAHostKVPool(HostKVCache):
                 device_tokens,
             )
 
-        requested_bytes = self.size * self.size_per_token
+        if use_compress and self.size_per_token > 0:
+            requested_bytes = _compressed_pool_physical_budget(
+                self.page_num,
+                self.size_per_token * self.page_size,
+                self.effective_size_per_token * self.page_size,
+            )
+        else:
+            requested_bytes = self.size * self.size_per_token
         _, available_bytes = host_memory_preflight([requested_bytes])
         if requested_bytes > available_bytes:
             raise ValueError(
@@ -554,33 +616,90 @@ class TpuDMAHostKVPool(HostKVCache):
                 f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
                 f"size of the hierarchical cache."
             )
-        logger.info(
-            "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory.",
-            pool_label,
-            self.size,
-            requested_bytes / 1e9,
-        )
+        if use_compress:
+            logger.info(
+                "Allocating compressed %s hierarchical KV host pool: %d tokens "
+                "(%d logical pages, %.2f GB raw equiv), %.2f GB physical host "
+                "budget (slot_ratio=%.3f).",
+                pool_label,
+                self.size,
+                self.page_num,
+                (self.size * self.size_per_token) / 1e9,
+                requested_bytes / 1e9,
+                slot_ratio,
+            )
+        else:
+            logger.info(
+                "Allocating %s hierarchical KV host pool: %d tokens, %.2f GB host memory.",
+                pool_label,
+                self.size,
+                requested_bytes / 1e9,
+            )
 
         sharded_drafts, unsharded_drafts = self._partition_draft_pools(device_pool)
         self.draft_transfer = None
-        if unsharded_drafts:
-            # An unsharded draft page is not the target's widened page: give it
-            # an engine of its own over dcp_size host pages per target host page.
-            self.draft_transfer = create_tpu_dma_kv_transfer(
-                self.io_backend,
-                unsharded_drafts[0],
-                self.page_num * self._dcp_pages,
-                draft_pools=unsharded_drafts[1:],
+        if use_compress:
+
+            def _raw_page_bytes(pool) -> int:
+                return sum(
+                    int(np.prod(t.shape[1:])) * t.element_size()
+                    for t in page_major_tensors(pool)
+                )
+
+            target_raw = _raw_page_bytes(device_pool) + sum(
+                _raw_page_bytes(p) for p in sharded_drafts
             )
-        self.transfer = create_tpu_dma_kv_transfer(
-            self.io_backend,
-            device_pool,
-            self.page_num,
-            draft_pools=sharded_drafts,
-        )
+            draft_raw = self._dcp_pages * sum(
+                _raw_page_bytes(p) for p in unsharded_drafts
+            )
+            total_raw = target_raw + draft_raw
+            if unsharded_drafts and total_raw > 0:
+                draft_budget = int(requested_bytes * (draft_raw / total_raw))
+                target_budget = max(0, requested_bytes - draft_budget)
+            else:
+                draft_budget = 0
+                target_budget = requested_bytes
+
+            if unsharded_drafts:
+                self.draft_transfer = create_tpu_dma_kv_transfer(
+                    self.io_backend,
+                    unsharded_drafts[0],
+                    self.page_num * self._dcp_pages,
+                    draft_pools=unsharded_drafts[1:],
+                    compress=True,
+                    physical_budget_bytes=draft_budget,
+                    pool_label=f"{pool_label}_draft",
+                )
+            self.transfer = create_tpu_dma_kv_transfer(
+                self.io_backend,
+                device_pool,
+                self.page_num,
+                draft_pools=sharded_drafts,
+                compress=True,
+                physical_budget_bytes=target_budget,
+                pool_label=pool_label,
+            )
+        else:
+            if unsharded_drafts:
+                # An unsharded draft page is not the target's widened page: give it
+                # an engine of its own over dcp_size host pages per target host page.
+                self.draft_transfer = create_tpu_dma_kv_transfer(
+                    self.io_backend,
+                    unsharded_drafts[0],
+                    self.page_num * self._dcp_pages,
+                    draft_pools=unsharded_drafts[1:],
+                    compress=False,
+                )
+            self.transfer = create_tpu_dma_kv_transfer(
+                self.io_backend,
+                device_pool,
+                self.page_num,
+                draft_pools=sharded_drafts,
+                compress=False,
+            )
 
         self.lock = threading.RLock()
-        self.clear()
+        self.clear(_reset_transfer=False)
 
     def set_page_translators(
         self,
@@ -628,11 +747,18 @@ class TpuDMAHostKVPool(HostKVCache):
     # Page-granular allocation (token-addressed interface)
     # ------------------------------------------------------------------ #
 
-    def clear(self) -> None:
+    def clear(self, *, _reset_transfer: bool = True) -> None:
         with self.lock:
             discard_host_page_metadata(self)
             # Free list of host *pages*. Page 0..page_num-1.
             self.free_pages = deque(range(self.page_num))
+            if _reset_transfer:
+                for attr in ("transfer", "draft_transfer"):
+                    engine = getattr(self, attr, None)
+                    if engine is not None:
+                        clear_fn = getattr(engine, "clear", None)
+                        if clear_fn is not None:
+                            clear_fn()
 
     def available_size(self) -> int:
         return len(self.free_pages) * self.page_size
@@ -661,8 +787,34 @@ class TpuDMAHostKVPool(HostKVCache):
         page_ids = torch.unique(indices.cpu() // self.page_size).tolist()
         with self.lock:
             discard_host_page_metadata(self, page_ids)
+            transfer = getattr(self, "transfer", None)
+            draft_transfer = getattr(self, "draft_transfer", None)
+            if transfer is not None or draft_transfer is not None:
+                host_pages = (
+                    self._host_page_translator(page_ids)
+                    if self._host_page_translator is not None
+                    else page_ids
+                )
+                if transfer is not None:
+                    free_fn = getattr(transfer, "free", None)
+                    if free_fn is not None:
+                        free_fn(host_pages)
+                if draft_transfer is not None:
+                    free_fn = getattr(draft_transfer, "free", None)
+                    if free_fn is not None:
+                        free_fn(self._draft_pages(host_pages))
             self.free_pages.extend(page_ids)
         return len(indices)
+
+    def destroy(self) -> None:
+        if not getattr(self, "_destroyed", False):
+            for attr in ("transfer", "draft_transfer"):
+                engine = getattr(self, attr, None)
+                if engine is not None:
+                    destroy_fn = getattr(engine, "destroy", None)
+                    if destroy_fn is not None:
+                        destroy_fn()
+        super().destroy()
 
     # ------------------------------------------------------------------ #
     # Transfer (token indices -> engine page ids)
@@ -859,10 +1011,20 @@ class _SharedUnifiedDMAHostState:
                 f"divisible by page_size ({page_size})."
             )
         self.full_size_per_token = self.bytes_per_page // page_size
+        use_compress = _should_compress_tpu_dma_pool(io_backend, "unified")
+        slot_ratio = _validated_compress_slot_ratio() if use_compress else 1.0
+        if use_compress and self.full_size_per_token > 0:
+            effective_full_size_per_token = max(
+                1, int(self.full_size_per_token * slot_ratio)
+            )
+            effective_bytes_per_page = effective_full_size_per_token * page_size
+        else:
+            effective_full_size_per_token = self.full_size_per_token
+            effective_bytes_per_page = self.bytes_per_page
 
         if host_size > 0:
             tokens = sync_fixed_hicache_size(
-                int(host_size * 1e9 // self.full_size_per_token), host_size
+                int(host_size * 1e9 // effective_full_size_per_token), host_size
             )
         else:
             tokens = int(unified_pool.size * host_to_device_ratio)
@@ -884,7 +1046,12 @@ class _SharedUnifiedDMAHostState:
                 unified_pool.size,
             )
 
-        requested_bytes = self.page_num * self.bytes_per_page
+        if use_compress and self.bytes_per_page > 0:
+            requested_bytes = _compressed_pool_physical_budget(
+                self.page_num, self.bytes_per_page, effective_bytes_per_page
+            )
+        else:
+            requested_bytes = self.page_num * self.bytes_per_page
         _, available_bytes = host_memory_preflight([requested_bytes])
         if requested_bytes > available_bytes:
             raise ValueError(
@@ -893,16 +1060,38 @@ class _SharedUnifiedDMAHostState:
                 f"{available_bytes / 1e9:.2f} GB free. Please reduce the "
                 f"size of the hierarchical cache."
             )
-        logger.info(
-            "Allocating unified (%s) hierarchical KV host pool: %d physical pages "
-            "(%d full-equiv tokens), %.2f GB host memory.",
-            io_backend,
-            self.page_num,
-            full_tokens,
-            requested_bytes / 1e9,
-        )
-
-        self.transfer = create_tpu_dma_kv_transfer(io_backend, backing, self.page_num)
+        if use_compress:
+            logger.info(
+                "Allocating compressed unified (%s) hierarchical KV host pool: "
+                "%d physical pages (%d full-equiv tokens, %.2f GB raw equiv), "
+                "%.2f GB physical host budget (slot_ratio=%.3f).",
+                io_backend,
+                self.page_num,
+                full_tokens,
+                (self.page_num * self.bytes_per_page) / 1e9,
+                requested_bytes / 1e9,
+                slot_ratio,
+            )
+            self.transfer = create_tpu_dma_kv_transfer(
+                io_backend,
+                backing,
+                self.page_num,
+                compress=True,
+                physical_budget_bytes=requested_bytes,
+                pool_label="unified",
+            )
+        else:
+            logger.info(
+                "Allocating unified (%s) hierarchical KV host pool: %d physical pages "
+                "(%d full-equiv tokens), %.2f GB host memory.",
+                io_backend,
+                self.page_num,
+                full_tokens,
+                requested_bytes / 1e9,
+            )
+            self.transfer = create_tpu_dma_kv_transfer(
+                io_backend, backing, self.page_num, compress=False
+            )
         self.lock = threading.RLock()
         self.free_pages: deque[int] = deque(range(self.page_num))
         self._compact_swa_free: deque[int] = deque(
@@ -1045,35 +1234,49 @@ class _SharedUnifiedDMAHostState:
         page_ids = torch.unique(indices.cpu() // self.page_size).tolist()
         with self.lock:
             side = self.sides[label]
+            freed: list[int] = []
             for pid in page_ids:
                 side.live_pages.remove(pid)
-                self.free_pages.append(pid)
+                freed.append(pid)
                 if side.pages_per_logical > 1:
-                    self.free_pages.extend(self.swa_group_pages[:, pid].tolist())
+                    freed.extend(self.swa_group_pages[:, pid].tolist())
                     self.swa_group_pages[:, pid] = 0
                     cid = self._host_to_compact_swa.pop(pid, None)
                     if cid is not None:
                         self._compact_swa_free.append(cid)
+            free_fn = getattr(self.transfer, "free", None)
+            if free_fn is not None and freed:
+                free_fn(freed)
+            self.free_pages.extend(freed)
         return len(indices)
 
     def clear(self, label: str) -> None:
         with self.lock:
             side = self.sides[label]
+            freed: list[int] = []
             for pid in sorted(side.live_pages):
-                self.free_pages.append(pid)
+                freed.append(pid)
                 if side.pages_per_logical > 1:
-                    self.free_pages.extend(self.swa_group_pages[:, pid].tolist())
+                    freed.extend(self.swa_group_pages[:, pid].tolist())
                     self.swa_group_pages[:, pid] = 0
                     cid = self._host_to_compact_swa.pop(pid, None)
                     if cid is not None:
                         self._compact_swa_free.append(cid)
             side.live_pages.clear()
             if all(not s.live_pages for s in self.sides.values()):
+                clear_fn = getattr(self.transfer, "clear", None)
+                if clear_fn is not None:
+                    clear_fn()
                 self.free_pages = deque(range(self.page_num))
                 self._host_to_compact_swa.clear()
                 self._compact_swa_free = deque(
                     range(self.page_num // self.num_swa_groups)
                 )
+            elif freed:
+                free_fn = getattr(self.transfer, "free", None)
+                if free_fn is not None:
+                    free_fn(freed)
+                self.free_pages.extend(freed)
 
 
 class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
@@ -1174,7 +1377,7 @@ class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
         if not self._released:
             self._released = True
             self._state.release()
-        super().destroy()
+        HostKVCache.destroy(self)
 
     def bind_draft_swa_sidecar(self, draft_swa_host_pool: HostKVCache) -> None:
         if not self._is_swa:

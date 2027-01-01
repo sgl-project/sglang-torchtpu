@@ -47,7 +47,15 @@ _draft_ut = _load("test_tpu_unified_spec_draft.py")
 
 
 class _InMemoryDMA:
-    def __init__(self, io_backend: str, device_pool, page_num: int, *, draft_pools=()):
+    def __init__(
+        self,
+        io_backend: str,
+        device_pool,
+        page_num: int,
+        *,
+        draft_pools=(),
+        **_kwargs,
+    ):
         self.dev = [t for p in (device_pool, *draft_pools) for t in pm_tensors(p)]
         self.host = [
             torch.zeros((page_num, *t.shape[1:]), dtype=t.dtype) for t in self.dev

@@ -121,12 +121,22 @@ def tpu_dma_hicache_backends() -> list[str]:
 
 
 def create_tpu_dma_kv_transfer(
-    io_backend: str, device_pool, num_host_pages: int, *, draft_pools: tuple = ()
+    io_backend: str,
+    device_pool,
+    num_host_pages: int,
+    *,
+    draft_pools: tuple = (),
+    compress: bool | None = None,
+    physical_budget_bytes: int | None = None,
+    pool_label: str = "kv",
 ) -> TpuDMAKVTransfer:
     """Build ``io_backend``'s engine; raises ``ValueError`` if it is not registered.
 
     ``draft_pools`` are packed MTP draft pools on the target's page ids; an
     engine that copies them takes them as ``factory(..., draft_pools=...)``.
+    When ``compress`` is enabled (or ``SGLANG_TPU_HICACHE_COMPRESS=1`` on the
+    built-in ``tpu-sync`` backend), builds ``CompressedRaidenKVTransfer`` sized
+    to ``physical_budget_bytes``.
     """
     canonical = canonical_tpu_dma_hicache_backend(io_backend)
     if canonical not in _ENGINES:
@@ -134,9 +144,19 @@ def create_tpu_dma_kv_transfer(
             f"--hicache-io-backend {io_backend!r} is not one of "
             f"{', '.join(sorted(_ENGINES))}"
         )
+    factory = _ENGINES[canonical]
+    if factory is _raiden:
+        return _raiden(
+            device_pool,
+            num_host_pages,
+            draft_pools=draft_pools,
+            compress=compress,
+            physical_budget_bytes=physical_budget_bytes,
+            pool_label=pool_label,
+        )
     if draft_pools:
-        return _ENGINES[canonical](device_pool, num_host_pages, draft_pools=draft_pools)
-    return _ENGINES[canonical](device_pool, num_host_pages)
+        return factory(device_pool, num_host_pages, draft_pools=draft_pools)
+    return factory(device_pool, num_host_pages)
 
 
 # An already-complete event, for an empty copy and the unused ack start slot.
@@ -174,10 +194,31 @@ _ENGINES: dict[str, Callable[[Any, int], TpuDMAKVTransfer]] = {}
 
 
 def _raiden(
-    device_pool, num_host_pages: int, draft_pools: tuple = ()
+    device_pool,
+    num_host_pages: int,
+    draft_pools: tuple = (),
+    *,
+    compress: bool | None = None,
+    physical_budget_bytes: int | None = None,
+    pool_label: str = "kv",
 ) -> TpuDMAKVTransfer:
     # Looked up per call, so tpu-sync loads only when a raiden engine is built
-    # and tests can patch RaidenKVTransfer.
+    # and tests can patch RaidenKVTransfer / CompressedRaidenKVTransfer.
+    if compress is None:
+        from sglang_tpu.envs import envs
+
+        compress = envs.SGLANG_TPU_HICACHE_COMPRESS.get()
+    if compress:
+        from sglang_tpu import compressed_raiden_transfer
+
+        return compressed_raiden_transfer.CompressedRaidenKVTransfer(
+            device_pool,
+            num_host_pages,
+            draft_pools=draft_pools,
+            physical_budget_bytes=physical_budget_bytes,
+            pool_label=pool_label,
+        )
+
     from sglang_tpu import raiden_transfer
 
     return raiden_transfer.RaidenKVTransfer(
