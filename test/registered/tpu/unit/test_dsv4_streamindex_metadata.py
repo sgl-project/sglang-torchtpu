@@ -123,6 +123,28 @@ class MetadataTest(parameterized.TestCase):
 
         self.assertEqual(int(meta.num_steps[0]), 1)
 
+    def test_tile_without_compressed_kv_runs_no_step(self):
+        """A tile whose sequences have no compressed position (here 3 tokens at
+        compression 4) runs no step; the other tiles keep theirs."""
+        meta = metadata.compute_batched_seq_metadata(
+            seq_lens=jnp.array([512, 3, 256], dtype=jnp.int32),
+            cu_q_lens=jnp.array([0, 1, 2, 3], dtype=jnp.int32),
+            start_seq_idx=0,
+            end_seq_idx=3,
+            bq_sz=1,
+            bkv_sz=32,
+            pages_per_seq=4,
+            page_size=128,
+            max_num_tokens=3,
+            compression_ratio=4,
+            static_q_len=1,
+            seq_batch_size=1,
+        )
+        self.assertEqual(int(meta.num_steps[0]), 4 + 2)
+        np.testing.assert_array_equal(
+            np.array(meta.batch_tile_idx)[:6], [0, 0, 0, 0, 2, 2]
+        )
+
     def test_compute_batched_seq_metadata_decode(self):
         seq_lens = jnp.array([128, 256, 512, 64], dtype=jnp.int32)
         cu_q_lens = jnp.array([0, 1, 2, 3, 4], dtype=jnp.int32)

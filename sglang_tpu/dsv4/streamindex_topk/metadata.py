@@ -243,9 +243,11 @@ def compute_batched_seq_metadata(
             ).astype(jnp.int32)
         local_kv_lens_all = local_kv_lens.reshape(max_seq_tiles, seq_batch_size)
         max_kv_lens = jnp.max(local_kv_lens_all, axis=-1)
+        # A tile with no compressed KV runs no step: its rows see no position,
+        # so no score of theirs is read.
         s_num_bkv = jnp.where(
             is_valid_seq_tile,
-            jnp.maximum(1, pl.cdiv(max_kv_lens, bkv_sz)),
+            pl.cdiv(max_kv_lens, bkv_sz),
             0,
         ).astype(jnp.int32)
 
