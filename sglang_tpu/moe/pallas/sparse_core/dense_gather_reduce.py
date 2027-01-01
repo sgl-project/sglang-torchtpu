@@ -87,8 +87,8 @@ def _sc_gather_reduce(
       reduce_group_size: The number of gathered rows to sum per output row.
       single_sc: Whether to use a single SparseCore.
       col_chunk_size: The size of column chunks to process.
-      row_chunk_size: The size of row chunks for internal processing. Must be ``2
-        * reduce_group_size``.
+      row_chunk_size: The size of row chunks for internal processing; the input
+        is processed in waves of ``row_chunk_size`` rows per vector subcore.
       topk_wgt_zero_nan: If True, treat zero ``topk_weights`` as indicators of NaN
         during multiplication, resulting in zero output.
 
@@ -283,7 +283,18 @@ def dense_gather_reduce(
       topk_wgt_zero_nan: If True, treat zero weights as indicators of NaN during
         multiplication, resulting in zero output.
     """
-    if is_compatible(x, indices, reduce_group_size):
+    # A 256-row chunk halves the row wave (8192 rows on tpu7x), so 1024- and
+    # 3072-token prefills (8192 / 24576 rows at top-8) stay on SparseCore:
+    # measured 343 -> 89 us at 8192 x 4096 bf16 rows against the JAX fallback.
+    row_chunk_size = next(
+        (
+            size
+            for size in (512, 256)
+            if is_compatible(x, indices, reduce_group_size, row_chunk_size=size)
+        ),
+        None,
+    )
+    if row_chunk_size is not None:
         K = x.shape[-1]
         # The kernel slices the operand along the hidden (column) dimension,
         # which carries a 128-wide lane tile in the HBM layout
@@ -308,6 +319,7 @@ def dense_gather_reduce(
                 topk_weights.reshape(-1),
                 reduce_group_size=reduce_group_size,
                 col_chunk_size=col_chunk_size,
+                row_chunk_size=row_chunk_size,
                 topk_wgt_zero_nan=topk_wgt_zero_nan,
             )
     # Fallback to JAX baseline

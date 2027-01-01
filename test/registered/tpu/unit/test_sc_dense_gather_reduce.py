@@ -95,6 +95,15 @@ class DenseGatherReduceTest(jtu.JaxTestCase):
                 [10],
                 [False],
             ),
+            # Not a multiple of the 512-row chunk's wave (16384 rows on tpu7x):
+            # 1024- and 3072-token top-8 prefills take the 256-row chunk.
+            itertools.product(
+                [8192, 24576],
+                [4096],
+                [jnp.bfloat16],
+                [8],
+                [False, True],
+            ),
             # Hidden sizes that are not a multiple of the 128-wide lane tile.
             # gpt-oss uses hidden_size=2880, for which no tile-aligned column
             # chunk exists, so dense_gather_reduce must fall back to the JAX
@@ -290,6 +299,33 @@ class IsCompatibleTest(parameterized.TestCase):
             self.assertEqual(
                 is_compatible(op, idx, reduce_group_size=reduce_group_size), expected
             )
+
+    # (rows, expected row chunk; None = JAX fallback) on tpu7x's 2 x 16 subcores.
+    @parameterized.named_parameters(
+        ("wave_of_512_row_chunks", 16384, 512),
+        ("wave_of_256_row_chunks", 8192, 256),
+        ("three_waves_of_256_row_chunks", 24576, 256),
+        ("no_whole_wave", 4096, None),
+    )
+    def test_row_chunk_choice(self, rows, expected):
+        op = jnp.zeros((rows, 4096), jnp.bfloat16)
+        idx = jnp.zeros((rows,), jnp.int32)
+        weights = jnp.zeros((rows // 8, 8), jnp.bfloat16)
+        info = self._fake_tpu_info(num_lanes=16, num_cores=2, num_subcores=16)
+        # dense_gather_reduce is jitted: the stand-ins must return an array.
+        out = jnp.zeros((rows // 8, 4096), jnp.bfloat16)
+        with (
+            mock.patch.object(dgr_mod.pltpu, "get_tpu_info", return_value=info),
+            mock.patch.object(dgr_mod, "_sc_gather_reduce", return_value=out) as kernel,
+            mock.patch.object(dgr_mod, "_jax_fallback", return_value=out) as fallback,
+        ):
+            dense_gather_reduce(op, idx, weights, 8)
+        if expected is None:
+            kernel.assert_not_called()
+            fallback.assert_called_once()
+        else:
+            self.assertEqual(kernel.call_args.kwargs["row_chunk_size"], expected)
+            fallback.assert_not_called()
 
 
 if __name__ == "__main__":
