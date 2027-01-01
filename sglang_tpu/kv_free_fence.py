@@ -31,6 +31,12 @@ loops retire forwards by polling their launch events (``retire_completed``).
 Those frees never reach a pending PD send: a non-last send lists only pages
 below ``cache_protected_len``, after the checkpoint, and the SWA it sends is
 the final window, above every slot a checkpoint frees.
+
+Recurrent-state slots are not held: a freed slot goes straight back to its
+allocator. Instead the fence stamps each freed slot with the same tag a held
+page would get (``attach_state_slots``), and a HiCache load into state slots
+waits for the in-flight forwards only when one of its target slots was freed
+under a forward that has not finished (``state_slot_load_needs_sync``).
 """
 
 from __future__ import annotations
@@ -39,7 +45,17 @@ import logging
 import time
 from collections import deque
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Callable, Deque, Iterator, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Deque,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Tuple,
+)
 
 import msgspec
 import torch
@@ -65,6 +81,37 @@ class _AfterInFlight(msgspec.Struct, frozen=True):
     callback: Callable[[], None]
 
 
+class _PendingWriteBackup:
+    """A write-through HiCache backup retired from the tree's ack queue before
+    its local D2H DMA finished (e.g., on PP1..PP7 behind PP0).
+
+    Tracks the exact device and host page/slot sets this backup reads/writes so
+    any conflicting free/alloc/load/overwrite synchronizes only this backup
+    first, while non-conflicting operations never block.
+    """
+
+    __slots__ = (
+        "event",
+        "dev_kv_pages_by_alloc",
+        "dev_mamba_slots",
+        "host_pages_by_pool",
+        "done",
+    )
+
+    def __init__(
+        self,
+        event: object,
+        dev_kv_pages_by_alloc: Dict[int, frozenset[int]],
+        dev_mamba_slots: frozenset[int],
+        host_pages_by_pool: Dict[int, frozenset[int]],
+    ) -> None:
+        self.event = event
+        self.dev_kv_pages_by_alloc = dev_kv_pages_by_alloc
+        self.dev_mamba_slots = dev_mamba_slots
+        self.host_pages_by_pool = host_pages_by_pool
+        self.done = False
+
+
 class KVFreeFenceStats(msgspec.Struct):
     """Counts since the last stats line; page counts are summed over page pools.
     Device syncs per non-forward pool allocation rise if eviction frees stop
@@ -80,6 +127,10 @@ class KVFreeFenceStats(msgspec.Struct):
     max_device_sync_s: float = 0.0
     dma_reads_deferred: int = 0
     dma_reads_immediate: int = 0
+    state_slot_loads_synced: int = 0
+    state_slot_loads_unsynced: int = 0
+    deferred_write_acks_async: int = 0
+    deferred_write_acks_hazard_synced: int = 0
 
 
 class KVFreeFence:
@@ -104,6 +155,20 @@ class KVFreeFence:
         self._free_write_horizon: Optional[float] = None
         self._after: Deque[_AfterInFlight] = deque()
         self._allocators: List[TpuPagedTokenToKVPoolAllocator] = []
+        # The state slot allocator whose frees are stamped, and the tag of
+        # each slot freed while a forward was running (absent: freed idle or
+        # past the write horizon). Without exactly one stamped allocator a
+        # state-slot load always waits for the in-flight forwards.
+        self._state_slots = None
+        self._state_slots_stamped = False
+        self._state_slot_free_tags: Dict[int, int] = {}
+        # Write-through backups retired from ack_write_queue before their local
+        # D2H DMA landed, indexed by the device/host pages/slots they touch.
+        self._pending_writes: List[_PendingWriteBackup] = []
+        self._dev_kv_read_owners: Dict[int, Dict[int, List[_PendingWriteBackup]]] = {}
+        self._dev_mamba_read_owners: Dict[int, List[_PendingWriteBackup]] = {}
+        self._host_write_owners: Dict[int, Dict[int, List[_PendingWriteBackup]]] = {}
+        self._pruning_deferred_writes = False
         self.stats = KVFreeFenceStats()
         # Whether this stats window logged a sync before it started. A scheduler
         # hung in a sync stops printing the stats line, which retire_completed
@@ -116,27 +181,123 @@ class KVFreeFence:
         if allocator not in self._allocators:
             self._allocators.append(allocator)
 
+    def attach_state_slots(self, slots) -> None:
+        """Stamp the frees of the state slot allocator ``slots`` so state-slot
+        loads wait only when a target slot may still be written. A second,
+        different allocator would share the slot-id space, so it turns the
+        stamps off and every state-slot load waits again."""
+        if self._state_slots is slots:
+            return
+        slots.kv_free_fence = self
+        self._state_slots_stamped = self._state_slots is None
+        self._state_slots = slots
+        self._state_slot_free_tags.clear()
+        logger.info(
+            "KV free fence: state slot frees %s; state-slot loads %s",
+            "stamped" if self._state_slots_stamped else "unstamped (2 allocators)",
+            "sync only on a slot an unfinished forward may write"
+            if self._state_slots_stamped
+            else "always sync",
+        )
+
     @property
     def in_forward_write_target(self) -> bool:
         return self._forward_write_target
 
-    def hold_tag(self, *, num_pages: int) -> Optional[int]:
-        """Forward ``num_pages`` pages freed now must wait for, or None to free
-        them at once."""
+    def _free_tag(self) -> Tuple[Optional[int], str]:
+        """Forward a value freed now must wait for (None: none), and why."""
         oldest_running = next(
             (t for seq, t, _ in self._in_flight if seq > self._device_done), None
         )
         if oldest_running is None:
-            self.stats.pages_freed_idle += num_pages
-            return None
+            return None, "idle"
         if (
             self._free_write_horizon is not None
             and self._free_write_horizon < oldest_running
         ):
+            return None, "past_write_horizon"
+        return self._formed, "held"
+
+    def hold_tag(self, *, num_pages: int) -> Optional[int]:
+        """Forward ``num_pages`` pages freed now must wait for, or None to free
+        them at once."""
+        tag, why = self._free_tag()
+        if why == "idle":
+            self.stats.pages_freed_idle += num_pages
+        elif why == "past_write_horizon":
             self.stats.pages_freed_past_write_horizon += num_pages
-            return None
-        self.stats.pages_held += num_pages
+        else:
+            self.stats.pages_held += num_pages
+        return tag
+
+    def on_state_slots_freed(self, slot_ids: torch.Tensor) -> None:
+        """Stamp state slots just returned to their allocator with the forward
+        that may still write them (``hold_tag`` semantics)."""
+        tag, _ = self._free_tag()
+        tags = self._state_slot_free_tags
+        if tag is None:
+            if not tags:
+                return
+            for slot in slot_ids.reshape(-1).tolist():
+                tags.pop(slot, None)
+            return
+        for slot in slot_ids.reshape(-1).tolist():
+            tags[slot] = tag
+
+    def on_state_slots_cleared(self) -> None:
+        self._state_slot_free_tags.clear()
+
+    def _completed_through(self) -> int:
+        """Latest seq such that every forward formed up to it has finished,
+        polled without blocking or retiring anything. A formed batch not yet
+        launched, or a result without a pollable ``copy_done``, counts as
+        running."""
+        for seq, _, result in self._in_flight:
+            if seq <= self._device_done:
+                continue
+            copy_done = None if result is None else result.copy_done
+            query = getattr(copy_done, "query", None)
+            if query is None or not query():
+                return seq - 1
         return self._formed
+
+    def state_slot_load_needs_sync(
+        self, slot_ids: Iterable[Optional[torch.Tensor]]
+    ) -> bool:
+        """Whether a DMA into the state slots ``slot_ids`` must first wait for
+        the in-flight forwards: some slot was freed while a forward that has
+        not finished was running, so that forward may still write it."""
+        needs_sync = self._state_slot_load_needs_sync(slot_ids)
+        if needs_sync:
+            self.stats.state_slot_loads_synced += 1
+        else:
+            self.stats.state_slot_loads_unsynced += 1
+        return needs_sync
+
+    def _state_slot_load_needs_sync(
+        self, slot_ids: Iterable[Optional[torch.Tensor]]
+    ) -> bool:
+        if not self._state_slots_stamped:
+            return True
+        tags = self._state_slot_free_tags
+        slot_lists = []
+        for ids in slot_ids:
+            if ids is None:
+                return True
+            slot_lists.append(ids)
+        if not tags:
+            return False
+        completed = self._completed_through()
+        for ids in slot_lists:
+            for slot in ids.reshape(-1).tolist():
+                tag = tags.get(slot)
+                if tag is None:
+                    continue
+                if tag > completed:
+                    return True
+                # Completion only advances, so this slot is safe for good.
+                del tags[slot]
+        return False
 
     def on_batch_formed(self) -> None:
         """Call once the next batch's requests are fixed, before any result is
@@ -176,14 +337,23 @@ class KVFreeFence:
         before processing any result."""
         retired = False
         while self._in_flight:
-            _, _, result = self._in_flight[0]
-            if result is None or not result.copy_done.query():
+            seq, _, result = self._in_flight[0]
+            if seq <= self._device_done:
+                self._in_flight.popleft()
+                retired = True
+                continue
+            copy_done = None if result is None else result.copy_done
+            query = getattr(copy_done, "query", None)
+            if query is None or not query():
                 break
             self._in_flight.popleft()
             retired = True
         if retired:
             oldest = self._in_flight[0][0] if self._in_flight else self._formed + 1
-            self._release(oldest - 1)
+            self._device_done = max(self._device_done, oldest - 1)
+            self._release(self._device_done)
+        if self._pending_writes:
+            self.prune_deferred_writes()
         self._maybe_log_stats()
 
     def wait_for_in_flight(self) -> None:
@@ -225,6 +395,7 @@ class KVFreeFence:
         A device-wide wait also blocks on newer microbatches. Keep that
         fallback when a target has no recorded completion event.
         """
+        self.retire_completed()
         while self._in_flight and self._in_flight[0][0] <= seq:
             current, _, result = self._in_flight[0]
             if current <= self._device_done:
@@ -242,18 +413,210 @@ class KVFreeFence:
                 return
             result.copy_done.synchronize()
             self._in_flight.popleft()
-            self._release(current)
+            self._device_done = max(self._device_done, current)
+            self._release(self._device_done)
 
     def after_in_flight(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` once every forward formed so far has finished: now
         if none is running, else when that forward's result is processed or a
         device sync covers it. Callbacks run in registration order."""
+        self.retire_completed()
         if not self._after and all(
             seq <= self._device_done for seq, _, _ in self._in_flight
         ):
             callback()
             return
         self._after.append(_AfterInFlight(self._formed, callback))
+
+    # ----- deferred write-through backup hazard tracking ----------------------
+
+    @staticmethod
+    def _index_add(
+        owners_map: Dict[int, List[_PendingWriteBackup]],
+        ids: frozenset[int],
+        entry: _PendingWriteBackup,
+    ) -> None:
+        for idx in ids:
+            bucket = owners_map.get(idx)
+            if bucket is None:
+                owners_map[idx] = [entry]
+            else:
+                bucket.append(entry)
+
+    @staticmethod
+    def _index_remove(
+        owners_map: Dict[int, List[_PendingWriteBackup]],
+        ids: frozenset[int],
+        entry: _PendingWriteBackup,
+    ) -> None:
+        for idx in ids:
+            bucket = owners_map.get(idx)
+            if bucket is None:
+                continue
+            try:
+                bucket.remove(entry)
+            except ValueError:
+                continue
+            if not bucket:
+                del owners_map[idx]
+
+    def _unlink_deferred_write(self, entry: _PendingWriteBackup) -> None:
+        if entry.done:
+            return
+        entry.done = True
+        for alloc_id, page_ids in entry.dev_kv_pages_by_alloc.items():
+            owners_map = self._dev_kv_read_owners.get(alloc_id)
+            if owners_map is not None:
+                self._index_remove(owners_map, page_ids, entry)
+                if not owners_map:
+                    del self._dev_kv_read_owners[alloc_id]
+        if entry.dev_mamba_slots:
+            self._index_remove(
+                self._dev_mamba_read_owners, entry.dev_mamba_slots, entry
+            )
+        for pool_id, page_ids in entry.host_pages_by_pool.items():
+            owners_map = self._host_write_owners.get(pool_id)
+            if owners_map is not None:
+                self._index_remove(owners_map, page_ids, entry)
+                if not owners_map:
+                    del self._host_write_owners[pool_id]
+
+    def _sync_deferred_writes(
+        self, entries: Iterable[_PendingWriteBackup], *, count_hazard: bool
+    ) -> None:
+        to_sync: List[_PendingWriteBackup] = []
+        seen: set[int] = set()
+        for entry in entries:
+            if entry.done or id(entry) in seen:
+                continue
+            seen.add(id(entry))
+            to_sync.append(entry)
+        if not to_sync:
+            return
+        for entry in to_sync:
+            self._unlink_deferred_write(entry)
+        self._pending_writes = [e for e in self._pending_writes if not e.done]
+        for entry in to_sync:
+            if count_hazard:
+                self.stats.deferred_write_acks_hazard_synced += 1
+            entry.event.synchronize()
+
+    def prune_deferred_writes(self) -> None:
+        """Non-blockingly reap any retired write-through backups whose DMA has
+        landed, surfacing DMA errors promptly."""
+        if not self._pending_writes or self._pruning_deferred_writes:
+            return
+        self._pruning_deferred_writes = True
+        try:
+            still_pending: List[_PendingWriteBackup] = []
+            for entry in self._pending_writes:
+                if entry.done:
+                    continue
+                if entry.event.query():
+                    self._unlink_deferred_write(entry)
+                else:
+                    still_pending.append(entry)
+            self._pending_writes = still_pending
+        finally:
+            self._pruning_deferred_writes = False
+
+    def register_deferred_write(
+        self,
+        event: object,
+        *,
+        dev_kv_pages_by_alloc: Dict[int, frozenset[int]],
+        dev_mamba_slots: frozenset[int],
+        host_pages_by_pool: Dict[int, frozenset[int]],
+        max_pending: int = 64,
+    ) -> None:
+        """Track a write-through backup retired from ``ack_write_queue`` while
+        its local D2H DMA is still in flight."""
+        self.prune_deferred_writes()
+        if event.query():
+            return
+        if len(self._pending_writes) >= max_pending:
+            self._sync_deferred_writes((self._pending_writes[0],), count_hazard=True)
+        entry = _PendingWriteBackup(
+            event=event,
+            dev_kv_pages_by_alloc=dev_kv_pages_by_alloc,
+            dev_mamba_slots=dev_mamba_slots,
+            host_pages_by_pool=host_pages_by_pool,
+        )
+        self._pending_writes.append(entry)
+        for alloc_id, page_ids in dev_kv_pages_by_alloc.items():
+            if not page_ids:
+                continue
+            owners_map = self._dev_kv_read_owners.setdefault(alloc_id, {})
+            self._index_add(owners_map, page_ids, entry)
+        if dev_mamba_slots:
+            self._index_add(self._dev_mamba_read_owners, dev_mamba_slots, entry)
+        for pool_id, page_ids in host_pages_by_pool.items():
+            if not page_ids:
+                continue
+            owners_map = self._host_write_owners.setdefault(pool_id, {})
+            self._index_add(owners_map, page_ids, entry)
+        self.stats.deferred_write_acks_async += 1
+
+    def on_device_pages_freed(self, allocator, page_ids: torch.Tensor) -> None:
+        """Ensure no retired D2H backup still reads ``page_ids`` before they
+        return to ``free_pages`` or ``held_pages`` (which forwards may borrow)."""
+        if not self._dev_kv_read_owners:
+            return
+        self.prune_deferred_writes()
+        owners_map = self._dev_kv_read_owners.get(id(allocator))
+        if not owners_map:
+            return
+        conflicts: List[_PendingWriteBackup] = []
+        for pid in page_ids.reshape(-1).tolist():
+            owners = owners_map.get(pid)
+            if owners:
+                conflicts.extend(owners)
+        if conflicts:
+            self._sync_deferred_writes(conflicts, count_hazard=True)
+
+    def on_state_slots_alloc(self, slot_ids: torch.Tensor) -> None:
+        """Ensure no retired D2H backup still reads ``slot_ids`` before the
+        allocator hands them out for reuse."""
+        if not self._dev_mamba_read_owners:
+            return
+        self.prune_deferred_writes()
+        owners_map = self._dev_mamba_read_owners
+        if not owners_map:
+            return
+        conflicts: List[_PendingWriteBackup] = []
+        for sid in slot_ids.reshape(-1).tolist():
+            owners = owners_map.get(sid)
+            if owners:
+                conflicts.extend(owners)
+        if conflicts:
+            self._sync_deferred_writes(conflicts, count_hazard=True)
+
+    def wait_pending_host_writes(
+        self, host_pool_id: int, host_page_ids: Iterable[int]
+    ) -> None:
+        """Ensure no retired D2H backup is still writing ``host_page_ids``
+        before an H2D load reads them or a new D2H backup overwrites them."""
+        if not self._host_write_owners:
+            return
+        self.prune_deferred_writes()
+        owners_map = self._host_write_owners.get(host_pool_id)
+        if not owners_map:
+            return
+        conflicts: List[_PendingWriteBackup] = []
+        for pid in host_page_ids:
+            owners = owners_map.get(pid)
+            if owners:
+                conflicts.extend(owners)
+        if conflicts:
+            self._sync_deferred_writes(conflicts, count_hazard=True)
+
+    def drain_deferred_writes(self) -> None:
+        """Synchronize and clear every retired write-through backup."""
+        if not self._pending_writes:
+            return
+        self.prune_deferred_writes()
+        while self._pending_writes:
+            self._sync_deferred_writes(list(self._pending_writes), count_hazard=False)
 
     def _release(self, completed: int) -> None:
         for allocator in self._allocators:
@@ -277,7 +640,8 @@ class KVFreeFence:
             "write horizon %d, borrowed %d, held now %d; non-forward pool "
             "allocations %d, device syncs %d (%.3f per allocation, %.1f ms), "
             "longest %.1f ms; %d forwards in flight; DMA reads deferred %d, "
-            "immediate %d",
+            "immediate %d; state-slot loads synced %d, unsynced %d; "
+            "deferred write acks async %d, hazard synced %d, pending %d",
             window_s,
             stats.pages_held,
             stats.pages_freed_idle,
@@ -292,6 +656,11 @@ class KVFreeFence:
             len(self._in_flight),
             stats.dma_reads_deferred,
             stats.dma_reads_immediate,
+            stats.state_slot_loads_synced,
+            stats.state_slot_loads_unsynced,
+            stats.deferred_write_acks_async,
+            stats.deferred_write_acks_hazard_synced,
+            len(self._pending_writes),
         )
 
     @contextmanager
@@ -339,6 +708,8 @@ class _DeferredDmaEvent:
             self._event = self._issue_dma()
 
     def query(self) -> bool:
+        if self._event is None:
+            self._fence.retire_completed()
         return self._event is not None and self._event.query()
 
     def synchronize(self) -> None:
@@ -524,4 +895,17 @@ def install_kv_free_fence(
     allocator.kv_free_fence = fence
     for pool in _page_pools(allocator):
         fence.attach(pool)
+    _maybe_attach_state_slots(allocator, fence)
     return fence
+
+
+def _maybe_attach_state_slots(
+    allocator: BaseTokenToKVPoolAllocator, fence: KVFreeFence
+) -> None:
+    """Stamp the static state slot allocator's frees, when there is one; a
+    unified pool's state band frees through its chain and stays unstamped."""
+    from sglang.srt.mem_cache.allocator.mamba import MambaSlotAllocator
+
+    slots = getattr(allocator, "state_slots", None)
+    if isinstance(slots, MambaSlotAllocator):
+        fence.attach_state_slots(slots)

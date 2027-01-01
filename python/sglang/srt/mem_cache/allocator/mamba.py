@@ -31,6 +31,10 @@ class MambaSlotAllocator:
     """Free-list of Mamba pool slot indices. Deliberately not a subclass of
     ``BaseTokenToKVPoolAllocator``: slots are per request, not per token."""
 
+    # Set by the TPU KV free fence (``KVFreeFence.attach_state_slots``), which
+    # stamps each freed slot with the in-flight forward that may still write it.
+    kv_free_fence = None
+
     def __init__(self, size: int, device: str):
         self.size = size
         self.device = device
@@ -82,6 +86,8 @@ class MambaSlotAllocator:
             return None
         select_index = self.free_slots[:need_size]
         self.free_slots = self.free_slots[need_size:]
+        if self.kv_free_fence is not None:
+            self.kv_free_fence.on_state_slots_alloc(select_index)
         return select_index
 
     def free(self, free_index: torch.Tensor, *, owned: bool = False):
@@ -89,8 +95,13 @@ class MambaSlotAllocator:
         if free_index.numel() == 0:
             return
         self.free_slots = torch.cat((self.free_slots, free_index))
+        if self.kv_free_fence is not None:
+            self.kv_free_fence.on_state_slots_freed(free_index)
 
     def clear(self):
+        if self.kv_free_fence is not None:
+            self.kv_free_fence.drain_deferred_writes()
+            self.kv_free_fence.on_state_slots_cleared()
         # Slot 0 is reserved as a dummy write target for padded tokens.
         self.free_slots = torch.arange(
             1, self.size + 1, dtype=torch.int64, device=self.device

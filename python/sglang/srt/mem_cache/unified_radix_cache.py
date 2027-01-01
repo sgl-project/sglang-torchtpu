@@ -1824,6 +1824,32 @@ class UnifiedRadixCache(BasePrefixCache):
                 comp.cleanup_after_caching_req(
                     req, is_finished=is_finished, insert_params=insert_params
                 )
+            # PD prefill checkpoints the finished prompt (and donates its mamba
+            # state) before the KV transfer completes, which clears
+            # mamba_last_track_seqlen; the finished release then has nothing new
+            # to key and lands here. Its path is already in the tree under
+            # req.last_node (still locked by req.lock), so register that as the
+            # session's leaf, or session-aware eviction never sees the session.
+            if (
+                self.enable_session_radix_cache
+                and is_finished
+                and req.last_node is not None
+            ):
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    prompt_key = RadixKey(
+                        req.origin_input_ids,
+                        req.extra_key,
+                        is_bigram=self.tree_core.is_eagle,
+                        cache_salt=req.cache_salt,
+                    ).page_aligned(self.page_size)
+                    self.session_refs.register_session_ref(
+                        req,
+                        leaf=self.finished_session_leaf(
+                            req.last_node, len(prompt_key)
+                        ),
+                    )
             return
 
         kv_indices = kv_indices_orig[:effective_cache_len]
@@ -4492,6 +4518,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     self._log_write_ack_metrics(ack)
                 cc.ack_write_queue.clear()
                 assert len(self.ongoing_write_through) == 0
+            drain_deferred = getattr(cc, "drain_deferred_write_acks", None)
+            if drain_deferred is not None:
+                drain_deferred()
             return
 
         if finish_count is None:
@@ -4506,14 +4535,27 @@ class UnifiedRadixCache(BasePrefixCache):
             self._all_reduce(finish_count_tensor, torch.distributed.ReduceOp.MIN)
             finish_count = finish_count_tensor.item()
 
+        defer_write_ack = (
+            None
+            if self.enable_storage
+            else getattr(cc, "retire_write_ack_async", None)
+        )
         # Process completed acks
         while finish_count > 0:
             ack = cc.ack_write_queue.pop(0)
-            ack.finish_event.synchronize()
+            if (
+                ack.timing_enabled
+                or defer_write_ack is None
+                or not defer_write_ack(ack)
+            ):
+                ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
                 self._finish_write_through_ack(ack_id)
             self._log_write_ack_metrics(ack)
             finish_count -= 1
+        prune_deferred = getattr(cc, "prune_deferred_write_acks", None)
+        if prune_deferred is not None:
+            prune_deferred()
 
     def _log_write_ack_metrics(self, ack: HiCacheAck) -> None:
         """Record D->H backup volume and duration for a completed write ack."""

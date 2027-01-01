@@ -1085,7 +1085,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if len(key) == 0:
             return self._empty_match_result
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.page_size, zero_copy=True)
         if len(key) == 0:
             return self._empty_match_result
 
@@ -1233,7 +1233,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Read-only FULL-device match, independent of auxiliary components; the
         third result counts the whole deepest node (a partial match pins it all)."""
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.page_size, zero_copy=True)
         node = self.root_node
         matched_len = 0
         pinned_len = 0

@@ -139,6 +139,7 @@ if PREFILL_TILE_BUDGET_MODE not in {"legacy", "compact"}:
 WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
+CHUNK_SKIP_WAITING_PREFIX_REFRESH_INTERVAL = 16
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -174,7 +175,11 @@ def estimate_prefill_extend_tile_metrics(
 def matched_prefix_len(tree_cache: BasePrefixCache, req: Req) -> int:
     """Cached tokens admission would reuse for ``req`` (device and host hits,
     capped like ``num_matched_prefix_tokens``), without writing to ``req``."""
-    token_ids = req.origin_input_ids + req.output_ids
+    token_ids = (
+        req.origin_input_ids + req.output_ids
+        if req.output_ids
+        else req.origin_input_ids
+    )
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(key=_req_radix_key(tree_cache, req, token_ids))
     )
@@ -276,6 +281,7 @@ class SchedulePolicy:
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
+        self._chunk_skip_priority_passes = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
@@ -539,6 +545,52 @@ class SchedulePolicy:
         for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
             touch_waiting_prefix(r, self.tree_cache)
 
+    def can_skip_calc_priority_for_full_chunk(self, waiting_queue_len: int) -> bool:
+        """Whether a continuing chunk filling the full chunk budget can skip
+        waiting-queue prefix matching/reordering on this pass."""
+        if (
+            self.policy != CacheAwarePolicy.LPM
+            or self._bounded_active
+            or (self._chunk_sharer is not None and waiting_queue_len > 0)
+        ):
+            return False
+        if (
+            waiting_queue_len > WAITING_QUEUE_PREFIX_MATCH_MAX
+            and self._bounded_lpm_enabled
+        ):
+            return False
+        return True
+
+    def touch_waiting_prefixes_for_skipped_chunk(
+        self,
+        waiting: Iterable[Req],
+        bootstrap_queue: Iterable[Req] = (),
+    ) -> None:
+        """Periodically refresh waiting-queue prefix recency when a full
+        continuing prefill chunk skips ``calc_priority``."""
+        waiting_queue = list(waiting)
+        bootstrap_max = envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get()
+        if (
+            not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
+            or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
+            or get_disagg().disaggregation_mode == "decode"
+            or get_memory().radix_eviction_policy.lower()
+            not in ("lru", "joint_lru", "state_cost")
+            or not self.tree_cache.supports_prefix_sharing()
+        ):
+            return
+        self._chunk_skip_priority_passes += 1
+        if (
+            self._chunk_skip_priority_passes
+            % CHUNK_SKIP_WAITING_PREFIX_REFRESH_INTERVAL
+            != 0
+        ):
+            return
+        for r in reversed(list(bootstrap_queue)[:bootstrap_max]):
+            touch_waiting_prefix(r, self.tree_cache)
+        for r in reversed(waiting_queue[:WAITING_QUEUE_PREFIX_MATCH_MAX]):
+            touch_waiting_prefix(r, self.tree_cache)
+
     def _determine_active_policy(self, waiting_queue: List[Req]) -> Policy:
         if (
             self.policy
@@ -593,7 +645,11 @@ class SchedulePolicy:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = (
+                r.origin_input_ids + r.output_ids
+                if r.output_ids
+                else r.origin_input_ids
+            )
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
