@@ -422,6 +422,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
     _dcp_sharded_index = False
     runs_own_dcp_forward = True
+    # _forward_mla_dcp takes dcp_v_weights (W_UV of every head) in extend.
+    projects_dcp_values = True
     # Target verify needs nothing of its own under DCP. Its W rows per request
     # reach _forward_mla_dcp as ragged queries (cu_q_lens), as an extend's do:
     # the indexer selects global positions <= seq_len + i for each row, and
@@ -1378,8 +1380,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
         topk_indices: Optional[torch.Tensor] = None,
+        dcp_v_weights: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        """``dcp_v_weights`` (``[heads * dcp, 512, v_head_dim]``): project the
+        partials before the merge and return ``[T, heads * v_head_dim]``."""
         md = self.forward_metadata
         full_q_heads = layer.tp_q_head_num * self._dcp
         q_replicated = (
@@ -1434,10 +1439,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._dcp_group,
             self._dcp,
             md.dcp_rank,
+            value_proj=dcp_v_weights,
         )
-        return out.to(ql_nope.dtype).reshape(
-            q.shape[0], layer.tp_q_head_num * layer.v_head_dim
-        )
+        return out.to(ql_nope.dtype).reshape(q.shape[0], -1)
 
     def _forward_mla(
         self,

@@ -1273,8 +1273,10 @@ class ModelRunner:
                 m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0).clone()
             n_prepared += 1
         logger.info(
-            "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
+            "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers"
+            " (attention backend projects DCP values with them: %s)",
             n_prepared,
+            getattr(self.attn_backend, "projects_dcp_values", False),
         )
 
     def prewarm_sampling(self) -> SamplingPrewarmResult:

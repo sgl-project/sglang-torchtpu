@@ -1379,6 +1379,12 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.full_attn_backend.plans_padded_extend_rows
 
     @property
+    def projects_dcp_values(self) -> bool:
+        # The model reads it off the wrapper (forward_mla._backend_dcp_v_weights);
+        # the full-attention side runs DCP.
+        return getattr(self.full_attn_backend, "projects_dcp_values", False)
+
+    @property
     def linear_extend_trims_padding(self) -> bool:
         return self.linear_attn_backend.linear_extend_trims_padding
 

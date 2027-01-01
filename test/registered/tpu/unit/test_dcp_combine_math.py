@@ -235,6 +235,51 @@ class TestCpLseAgOutRsMha(CustomTestCase):
                 out, ref_out[:, head_slice], atol=1e-5, rtol=1e-5
             )
 
+    def test_value_proj_matches_projecting_the_merged_heads(self):
+        # Projecting every head's rescaled partial before the reduce-scatter
+        # gives each rank its heads' projection of the merged output.
+        cp, num_tokens, num_keys, v_dim = 4, 6, 29, 5
+        heads = self.HEADS_PER_RANK * cp
+        scores, values = _random_problem(
+            num_tokens, heads, num_keys, self.HEAD_DIM, seed=23
+        )
+        proj = torch.randn(
+            heads, self.HEAD_DIM, v_dim, generator=torch.Generator().manual_seed(5)
+        )
+        key_rank = torch.arange(num_keys) % cp
+        partial_outs, partial_lses = [], []
+        for rank in range(cp):
+            owned = (key_rank == rank).view(1, 1, num_keys).expand_as(scores)
+            out, lse = _softmax_over(scores, values, owned)
+            partial_outs.append(out)
+            partial_lses.append(lse)
+        ref_out, ref_lse = _softmax_over(scores, values, torch.ones_like(scores).bool())
+        ref_proj = torch.einsum("thd,hdv->thv", ref_out, proj)
+        results = _simulate_group(
+            cp,
+            lambda group: cp_lse_ag_out_rs(
+                partial_outs[group.rank_in_group].clone(),
+                partial_lses[group.rank_in_group].clone(),
+                group,
+                group.world_size,
+                _rank_tensor(group.rank_in_group),
+                rs_dtype=torch.float32,
+                value_proj=proj,
+            ),
+        )
+        for rank in range(cp):
+            head_slice = slice(
+                rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+            )
+            out, lse = results[rank]
+            self.assertEqual(out.shape, (num_tokens, self.HEADS_PER_RANK, v_dim))
+            torch.testing.assert_close(
+                out, ref_proj[:, head_slice], atol=1e-5, rtol=1e-5
+            )
+            torch.testing.assert_close(
+                lse, ref_lse[:, head_slice], atol=1e-5, rtol=1e-5
+            )
+
     def test_rs_dtype_env_defaults_to_bfloat16_and_supports_override(self):
         cp, num_tokens, num_keys = 4, 5, 31
         scores, values = _random_problem(

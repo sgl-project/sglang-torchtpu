@@ -386,6 +386,7 @@ def cp_lse_ag_out_rs(
     *,
     scatter_heads: bool = True,
     rs_dtype: torch.dtype | None = None,
+    value_proj: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge one partial ``(out [T, H, D], lse [T, H])`` per rank into the
     group-wide result.
@@ -396,8 +397,14 @@ def cp_lse_ag_out_rs(
     ``scatter_heads=False``, used by ring-mode PCP where every rank holds every
     head). ``rs_dtype`` defaults to ``SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE``
     (``"bf16"``) to halve ICI wire bandwidth while keeping LSE math in fp32.
+
+    ``value_proj`` (``[H, D, V]``, every rank's heads) projects each head's
+    rescaled partial before the reduce-scatter, which then moves ``V`` lanes per
+    head instead of ``D`` and returns ``[T, H / world_size, V]``: a head's linear
+    projection commutes with the sum over ranks.
     """
     if world_size == 1:
+        assert value_proj is None, "value_proj needs a DCP group"
         return out, lse
     if rs_dtype is None:
         rs_dtype = _resolve_rs_dtype()
@@ -419,6 +426,14 @@ def cp_lse_ag_out_rs(
     if rs_dtype is not None:
         weighted = weighted.to(rs_dtype)
     if not scatter_heads:
+        assert value_proj is None, "value_proj needs scatter_heads"
         return group.all_reduce(weighted), global_lse
+    if value_proj is not None:
+        # Head-major [H, T, V]: the reduce-scatter splits the leading dim.
+        projected = torch.bmm(weighted.transpose(0, 1), value_proj.to(weighted.dtype))
+        out_own = group.reduce_scatter_along_dim(projected, dim=0)
+        return out_own.transpose(0, 1).contiguous(), own_heads(
+            global_lse, world_size, dcp_rank
+        )
     out_own = group.reduce_scatter_along_dim(weighted, dim=1).contiguous()
     return out_own, own_heads(global_lse, world_size, dcp_rank)

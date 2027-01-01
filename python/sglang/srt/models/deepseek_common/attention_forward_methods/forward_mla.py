@@ -231,6 +231,25 @@ class DeepseekMLAForwardMixin:
         # q_b_proj replaces the per-layer [T, H, 576] Q all-gather there too.
         return self.use_dsa and _is_hip and mode.is_extend(include_draft_extend_v2=True)
 
+    def _backend_dcp_v_weights(
+        self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """Full-head W_UV for an attention backend that merges DCP partials
+        itself and declares ``projects_dcp_values``: in the phases that
+        replicate Q it projects each head's partial before the cross-rank
+        merge, which then moves v_head_dim lanes per head instead of
+        kv_lora_rank, and returns projected values."""
+        if (
+            self.w_vc_qrep is None
+            or current_platform.runs_mla_dcp_in_model()
+            or _SGLANG_EXPERIMENTAL_LORA_OPTI
+            or is_kv_b_lora_active(self)
+            or not getattr(get_attn_backend(), "projects_dcp_values", False)
+            or not self.is_dcp_q_replicate_phase(forward_batch)
+        ):
+            return None
+        return self.w_vc_qrep
+
     def init_mla_forward(self: DeepseekV2AttentionMLA):
         self.flashinfer_mla_disable_ragged = (
             get_exec().kernel.flashinfer_mla_disable_ragged
@@ -978,6 +997,9 @@ class DeepseekMLAForwardMixin:
                     ),
                 )
             else:
+                backend_dcp_v_weights = self._backend_dcp_v_weights(forward_batch)
+                if backend_dcp_v_weights is not None:
+                    extra_args["dcp_v_weights"] = backend_dcp_v_weights
                 attn_output = self.attn_mqa(
                     q_nope_out,
                     k_nope,
@@ -993,6 +1015,11 @@ class DeepseekMLAForwardMixin:
                         else {}
                     ),
                 )
+                if backend_dcp_v_weights is not None:
+                    # The backend returned W_UV-projected values of its heads.
+                    return _finish_absorb_output(
+                        self, attn_output, attention_output_gate, topk_indices
+                    )
         else:
             q = torch.cat([q_nope_out, q_pe], dim=-1)
             k = torch.cat([k_nope, k_pe], dim=-1)

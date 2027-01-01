@@ -354,6 +354,72 @@ class TestForwardSparseMlaDcp(CustomTestCase):
         for shp in gathered_shapes:
             self.assertEqual(shp[-1], heads * world)
 
+    def test_dcp_v_weights_project_before_the_merge(self):
+        # With every head's W_UV, each rank returns its heads' projected values.
+        world, heads, dim, rope_dim, tokens, width, v_dim = 4, 2, 10, 2, 5, 12, 3
+        length = PAGE * world * 3
+        g = torch.Generator().manual_seed(4)
+        keys = torch.randn(length, dim, generator=g)
+        q_all = torch.randn(tokens, heads * world, dim, generator=g)
+        q_pe_all = torch.zeros(tokens, heads * world, rope_dim)
+        v_weights = torch.randn(heads * world, dim, v_dim, generator=g)
+        rows = torch.stack(
+            [torch.randperm(length, generator=g)[:width] for _ in range(tokens)]
+        ).to(torch.int32)
+        scale = 0.3
+        want, _ = _attend(q_all, keys, rows, scale)
+        want = torch.einsum("thd,hdv->thv", want, v_weights)
+        group = _SumGroup(world)
+
+        def kernel(ql_nope, q_pe, *rest):
+            topk, rank_t = rest[-2], rest[-1]
+            rank = int(rank_t)
+            local = remap_dcp_sparse_indices(topk, world, rank, interleave_size=PAGE)
+            owns = (local >= 0).any(dim=1)
+            local[:, 0] = torch.where(owns, local[:, 0], 0)
+            out, lse = _attend(ql_nope, _stripe(keys, rank, world), local, scale)
+            return out, torch.where(owns[:, None], lse, float("-inf"))
+
+        def rank_main(rank):
+            backend = SimpleNamespace(
+                _mla_kernel_args=lambda **_: (q_all, q_pe_all) + ("indexer",) * 12,
+                forward_metadata=SimpleNamespace(
+                    page_indices="latent stripe",
+                    dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
+                    dcp_rank=torch.tensor([rank], dtype=torch.int32),
+                ),
+                _dcp_op=kernel,
+                _dcp_group=group,
+                _dcp=world,
+                _zero_rope=False,
+                _dcp_replicate_q_proj=True,
+            )
+            layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
+            out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
+                backend,
+                q_all,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                q_rope=q_pe_all,
+                topk_indices=rows,
+                dcp_v_weights=v_weights,
+            )
+            self.assertEqual(tuple(out.shape), (tokens, heads * v_dim))
+            return out.view(tokens, heads, v_dim)
+
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = group.run(rank_main)
+        for rank, got in enumerate(results):
+            with self.subTest(rank=rank):
+                torch.testing.assert_close(
+                    got.float(),
+                    want[:, rank * heads : (rank + 1) * heads],
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+
     def test_gather_channelwise_fp8_linear(self):
         from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
         from sglang.srt.model_executor.model_runner import (
@@ -856,6 +922,58 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 self.assertFalse(
                     fn(attn, SimpleNamespace(forward_mode=ForwardMode.DRAFT_EXTEND_V2))
                 )
+
+    def test_backend_dcp_v_weights_only_for_a_projecting_dcp_backend(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.attention_forward_methods import (
+            forward_mla,
+        )
+
+        mod = forward_mla.__name__
+        parallel = SimpleNamespace(dcp_replicate_q_proj=True, attn_dcp_size=8)
+        w_vc_qrep = torch.zeros(1)
+        attn = SimpleNamespace(
+            w_vc_qrep=w_vc_qrep,
+            is_dcp_q_replicate_phase=lambda fb: (
+                forward_mla.DeepseekMLAForwardMixin.is_dcp_q_replicate_phase(attn, fb)
+            ),
+        )
+        fn = forward_mla.DeepseekMLAForwardMixin._backend_dcp_v_weights
+        extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        with (
+            patch(f"{mod}.get_parallel", return_value=parallel),
+            patch(
+                f"{mod}.current_platform",
+                SimpleNamespace(runs_mla_dcp_in_model=lambda: False),
+            ),
+            patch(f"{mod}.is_kv_b_lora_active", return_value=False),
+        ):
+            for backend, mode, want in (
+                (SimpleNamespace(_dcp=8, projects_dcp_values=True), extend, w_vc_qrep),
+                (SimpleNamespace(_dcp=8, projects_dcp_values=True), decode, None),
+                (SimpleNamespace(_dcp=8), extend, None),
+                (SimpleNamespace(_dcp=1, projects_dcp_values=True), extend, None),
+            ):
+                with patch(f"{mod}.get_attn_backend", return_value=backend):
+                    self.assertIs(fn(attn, mode), want, msg=f"{backend} {mode}")
+            # A hybrid linear-attention model's wrapper forwards the flag.
+            from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+                HybridLinearAttnBackend,
+            )
+
+            hybrid = object.__new__(HybridLinearAttnBackend)
+            hybrid.full_attn_backend = SimpleNamespace(_dcp=8, projects_dcp_values=True)
+            with patch(f"{mod}.get_attn_backend", return_value=hybrid):
+                self.assertIs(fn(attn, extend), w_vc_qrep)
+            attn.w_vc_qrep = None
+            with patch(
+                f"{mod}.get_attn_backend",
+                return_value=SimpleNamespace(_dcp=8, projects_dcp_values=True),
+            ):
+                self.assertIsNone(fn(attn, extend))
 
 
 class TestDcpShardDraftFlag(unittest.TestCase):
