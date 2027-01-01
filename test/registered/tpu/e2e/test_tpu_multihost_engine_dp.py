@@ -28,14 +28,19 @@ MULTIHOST_LAUNCH = {
 }
 
 BASE_URL = os.environ.get("BASE_URL", DEFAULT_URL_FOR_TEST).rstrip("/")
-PROMPTS = (
-    "The capital of France is",
-    "Two plus two multiplied by five equals",
-    "Water freezes at zero degrees Celsius and boils at",
-    "The largest planet in our solar system is",
-    "Python is a programming language known for",
-    "The speed of light in vacuum is approximately",
-)
+
+
+def _count_prompt(start: int, n: int = 24) -> str:
+    # Wide greedy margin: counting continues the same way whichever requests share a
+    # prefill batch, which varies between the two waves.
+    return (
+        "Continue this integer sequence, comma separated:\n"
+        + ", ".join(str(i) for i in range(start, start + n))
+        + ","
+    )
+
+
+PROMPTS = tuple(_count_prompt(start) for start in (1, 101, 201, 301, 401, 501))
 
 
 def _generate(prompt: str) -> str:

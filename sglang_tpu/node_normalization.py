@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 _MODULE_NAME = "sglang_tpu.node_normalization"
 _PRINT_LOCAL_DEVICE_COORDS_FLAG = "--print_local_device_coords"
-_LOCAL_DEVICE_COORDS_PREFIX = "TORCH_TPU_LOCAL_DEVICE_COORDS="
+_LOCAL_DEVICE_COORDS_PREFIX = "TPU_LOCAL_DEVICE_COORDS="
 
 
 def dimensions(value: str) -> tuple[int, ...]:
@@ -136,10 +136,11 @@ def _query_local_device_coords(timeout: int = 300) -> list[int]:
     """Queries local TPU device coordinates in an isolated child process."""
     child_env = dict(os.environ)
     child_env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
-    # A launcher's distributed env (WORLD_SIZE > 1) would make TorchTPU demand a
-    # full rendezvous for what is a local query.
+    # The probe is one local process. Keep a launcher's distributed env out of it.
     for name in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "LOCAL_WORLD_SIZE"):
         child_env.pop(name, None)
+    # A launcher that pins JAX to the CPU would hide the TPU from the probe.
+    child_env["JAX_PLATFORMS"] = "tpu"
     try:
         result = subprocess.run(
             [sys.executable, "-m", _MODULE_NAME, _PRINT_LOCAL_DEVICE_COORDS_FLAG],
@@ -173,10 +174,15 @@ def _query_local_device_coords(timeout: int = 300) -> list[int]:
 
 
 def _print_local_device_coords() -> None:
-    """Prints the local TPU device coordinates for `_query_local_device_coords`."""
-    from torch_tpu._internal.distributed import tpu_distributed
+    """Prints the local TPU device coordinates for `_query_local_device_coords`.
 
-    coords = list(tpu_distributed.local_device_coords())
+    JAX opens libtpu under the bounds of the host, so its devices carry their
+    position in the slice. TorchTPU opens a process without WORLD_SIZE as a single
+    1x1x1 device, which reports (0, 0, 0) on every host.
+    """
+    import jax
+
+    coords = [int(c) for c in jax.local_devices(backend="tpu")[0].coords]
     print(f"{_LOCAL_DEVICE_COORDS_PREFIX}{json.dumps(coords)}")
 
 
