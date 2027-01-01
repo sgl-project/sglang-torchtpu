@@ -115,7 +115,14 @@ class TestBatchedRpaPrefixWritebackOrdering(CustomTestCase):
                             visits.setdefault((s, k), []).append((q, wb))
 
                     for (s, k), q_wb_pairs in visits.items():
-                        has_new = (k + 1) * 512 > prefix_lens[s] and k * 512 < kv_arr[s]
+                        # With SWA page-phase shifting, k_idx is the block's
+                        # starting page index instead of its block index.
+                        k_tok = (
+                            k * cfgs.serve.page_size
+                            if schedule.use_swa_page_phase(cfgs)
+                            else k * 512
+                        )
+                        has_new = k_tok + 512 > prefix_lens[s] and k_tok < kv_arr[s]
                         wb_qs = [q for q, wb in q_wb_pairs if wb == 1]
                         if has_new:
                             last_visiting_q = max(q for q, _ in q_wb_pairs)
