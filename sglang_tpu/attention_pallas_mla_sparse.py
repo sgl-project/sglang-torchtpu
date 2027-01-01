@@ -812,7 +812,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         q_head_num: Optional[int] = None,
     ) -> tuple:
         if q.shape[-1] == layer.v_head_dim:
-            return super()._mla_kernel_args(
+            return TpuPallasMlaAttnBackend._mla_kernel_args(
+                self,
                 q=q,
                 k=k,
                 layer=layer,
@@ -823,7 +824,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 page_indices=page_indices,
                 q_head_num=q_head_num,
             )
-        args = super()._mla_kernel_args(
+        args = TpuPallasMlaAttnBackend._mla_kernel_args(
+            self,
             q=q[..., : layer.v_head_dim],
             k=k,
             layer=layer,
@@ -834,7 +836,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             page_indices=page_indices,
             q_head_num=q_head_num,
         )
-        if self._fused_q_min_rows:
+        if getattr(self, "_fused_q_min_rows", 0):
             return (q.contiguous(), *args[1:])
         return (q.contiguous(), None, *args[2:])
 
@@ -1127,7 +1129,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         # The torch-to-JAX bridge passes raw buffers, so a tensor with strides
         # would be read wrongly. contiguous() makes each input dense.
-        if self._tail_inputs is not None:
+        if getattr(self, "_tail_inputs", None) is not None:
             return self._index_topk_tail(
                 forward_batch,
                 layer_id=layer_id,
@@ -1724,7 +1726,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             f"layer {layer.layer_id} reached pallas_tpu_mla_sparse without the "
             "indexer's top-k rows."
         )
-        head_major = self._take_head_major()
+        head_major = False
+        if getattr(self, "_head_major_out", False):
+            head_major = self._take_head_major()
         if getattr(layer, "loop_prefix_layer_id", None) is not None:
             return self._forward_loop_later_cycle(
                 q=q,
