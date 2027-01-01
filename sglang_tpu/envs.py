@@ -1032,6 +1032,9 @@ class TpuEnvs:
     # only at TP16 on a 2x2x2 slice (GLM LoopLM: -4.7% uncached prefill time).
     SGLANG_TPU_DSA_TOKEN_SPLIT_XLA_A2A = EnvBool(False)
 
+    # Block-union prefill: split SparseCore slot layout (True for DP/EP; False for c=1 TP16).
+    SGLANG_TPU_DSA_BLOCK_UNION_SPLIT_SLOT = EnvBool(True)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
