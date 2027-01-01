@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.embed_policy import MultimodalEmbedPolicy
@@ -22,6 +23,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import mm_schedule_tpu
+from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
 from sglang_tpu.platform import TpuOOTPlatform
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
@@ -150,6 +152,32 @@ class TestSharedDispatch(CustomTestCase):
         with patch.object(mm_schedule, "mm_embed_policy", MultimodalEmbedPolicy()):
             mm_schedule._encode_vision_items(embedder, items)
         self.assertEqual(embedder.calls, [14372])
+
+    def test_host_staging_precedes_bucket_concatenation(self):
+        features = [Mock(spec=torch.Tensor), Mock(spec=torch.Tensor)]
+        for i, tensor in enumerate(features):
+            tensor.to.return_value = torch.full((1, 2), float(i))
+        with (
+            envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(False),
+            patch.object(mm_schedule_tpu, "_patch_budget", return_value=4),
+        ):
+            result = TpuMultimodalEmbedPolicy().encode_items(
+                Mock(side_effect=features), [_image(4), _image(4)]
+            )
+        for tensor in features:
+            tensor.to.assert_called_once_with("cpu")
+        torch.testing.assert_close(result, torch.tensor([[0.0, 0.0], [1.0, 1.0]]))
+
+    def test_host_staging_preserves_per_item_results(self):
+        features = [torch.ones(1, 2, device="meta")]
+        with (
+            envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(False),
+            patch.object(mm_schedule_tpu, "_patch_budget", return_value=4),
+        ):
+            result = TpuMultimodalEmbedPolicy().encode_items(
+                Mock(return_value=features), [_image(4)]
+            )
+        self.assertIs(result, features)
 
     def test_tpu_policy_splits_by_the_patch_budget(self):
         """Core's encoder call reaches the patch-budget split through the TPU

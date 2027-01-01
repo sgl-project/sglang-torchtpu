@@ -6,7 +6,7 @@ bind_glm5_next_kda_weights
        weight, which the TPU backend unsqueezes again, and passes conv, dt_bias
        and A_log as three small operands that XLA stages one copy each, every
        KDA layer, every forward. Kimi-K3 binds the parameter itself and one
-       packed f32 operand post-load (kimi_k3._bind_tpu_attn_weights and
+       packed f32 operand post-load (sglang_tpu.kimi_k3.post_load and
        sglang_tpu.kimi_k3.kda_weights).
   How: AFTER Glm5NextForConditionalGeneration.load_weights, each KDA layer's
        attention takes the [dim, 1, K] parameter and the packed weights
@@ -20,7 +20,7 @@ bind_glm5_next_kda_weights
   Remove when: glm5_next.py binds its TPU kernel weights post-load.
 
 rehome_kimi_k3_kda_weights
-  Why: kimi_k3.KimiK3DeltaAttention._bind_tpu_attn_weights binds the conv
+  Why: bind_tpu_post_load binds the conv
        weight (an unsqueeze view made at load), dt_bias, A_log and an A_log
        copy cloned on device. torch_tpu 0.2 relays such device-built tensors
        out with an execute_as_strided program before every compiled call
@@ -32,8 +32,8 @@ rehome_kimi_k3_kda_weights
        (bound earlier by the platform's process_model_after_loading,
        sglang_tpu.kimi_k3.kda_weights) is rebuilt from them. The parameters
        keep their identity, so the attention's references to them stay valid.
-  Upstream PR or issue: none yet (model-side binding in kimi_k3.py).
-  Remove when: kimi_k3.py re-homes these weights when it binds them, or
+  Upstream PR or issue: none yet (TPU post-load binding).
+  Remove when: bind_tpu_post_load re-homes these weights when it binds them, or
        torch_tpu stops relaying out device-built inputs.
 """
 

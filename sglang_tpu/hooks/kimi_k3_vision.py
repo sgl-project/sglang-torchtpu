@@ -2,18 +2,17 @@
 """Kimi-K3 vision tower on TPU: host-staged inputs, compiled per patch bucket.
 
 attach_k3_vision_runner, configure_k3_vl_model, encode_with_k3_vision_runner,
-pass_through_projected_features, stage_k3_image_features_to_host
-  Why: Kimi-K3's tower runs eagerly on TPU, so every new image grid compiled
-       the patch embedding, position-embedding interpolation, RoPE lookup,
-       encoder layers, merger and projector while serving (the TODO in
-       KimiK3ForConditionalGeneration.get_image_feature). The TPU runner and
-       its compile policy (sglang_tpu.graph_runner.kimi_k3_vit_tpu_compile_runner)
-       must stay out of core, which cannot import sglang_tpu.
+pass_through_projected_features
+  Why: Bucketed vision compilation avoids recompiling for each image grid.
+       Decode, verify and text-only prefill need embedding inside the compiled
+       language model. Each rank encodes every image because the DP runner can
+       hang on TPU with on-device embeddings.
   How: AFTER kimi_k3_vl.MoonViT3dEncoder.__init__ attaches the runner as the
        encoder's graph_runners, where KimiK3VisionTpuCompilePolicy (declared in
        core_compile_annotations) finds and compiles it. AFTER
-       KimiK3ForConditionalGeneration.__init__ sets the embedding and parallelism
-       flags and binds the tower and projector if a runner is present.
+       KimiK3ForConditionalGeneration.__init__ sets decode_embeds_in_language_model
+       and text_prefill_in_language_model, clears use_data_parallel and binds
+       the tower and projector if a runner is present.
        AROUND KimiK3VisionTower._forward_eager stages each image on
        the host and runs tower + projector on the runner -- compiled per padded
        bucket under --enable-torch-compile, the same math eagerly otherwise --
@@ -22,8 +21,8 @@ pass_through_projected_features, stage_k3_image_features_to_host
        the tower's own eager path.
   Upstream PR or issue: none; the CUDA path has its own graph runner
        (KimiK3ViTCudaGraphRunner) selected inside the tower.
-  Remove when: the tower selects its accelerator runner through a platform
-       seam instead of an is_cuda branch.
+  Remove when: the platform can select the vision runner, embedding location
+       and vision parallelism directly during model construction.
 """
 
 from __future__ import annotations
@@ -64,17 +63,6 @@ def configure_k3_vl_model(result: None, model: Any, *args, **kwargs) -> None:
     runner = getattr(getattr(tower, "encoder", None), "graph_runners", None)
     if runner is not None and projector is not None:
         runner.bind(tower, projector)
-
-
-def stage_k3_image_features_to_host(result: Any, model: Any, *args, **kwargs) -> Any:
-    """AFTER KimiK3ForConditionalGeneration.get_image_feature:
-    move projected features to CPU for mm_embed_tpu._place_mm_rows unless
-    SGLANG_TPU_MM_EMBED_ON_DEVICE is enabled."""
-    from sglang.srt.environ import envs
-
-    if result is not None and not envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
-        return result.to("cpu")
-    return result
 
 
 def encode_with_k3_vision_runner(

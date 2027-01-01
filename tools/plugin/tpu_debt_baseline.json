@@ -32,7 +32,6 @@
     "python/sglang/srt/models/gemma4_mm.py": 3,
     "python/sglang/srt/models/gpt_oss.py": 3,
     "python/sglang/srt/models/kimi_k25.py": 7,
-    "python/sglang/srt/models/kimi_k3.py": 4,
     "python/sglang/srt/models/llama.py": 4,
     "python/sglang/srt/models/qwen3_5.py": 2,
     "python/sglang/srt/models/qwen3_vl.py": 6,

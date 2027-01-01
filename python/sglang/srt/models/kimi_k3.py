@@ -156,7 +156,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_tpu
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 from sglang.srt.utils.common import BumpAllocator, get_bool_env_var
 from sglang.srt.utils.log_utils import print_warning_once, rank0_log
 
@@ -171,7 +171,6 @@ _EXPERT_WEIGHT_NAME = re.compile(r"experts\.\d+\.w[123]\.")
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 _aiter_k3_opt = get_bool_env_var("SGLANG_AITER_K3_OPT")
 
 # (n, k) -> ((m_lo, m_hi, tactic), ...); tactic None = the ladder pick.
@@ -2271,18 +2270,6 @@ class KimiK3DeltaAttention(nn.Module):
                 m_ranges.append(m_lo=m_lo, m_hi=m_hi, tactic=tactic)
             self._bfa_side_tgv_m_ranges = m_ranges
 
-    def _bind_tpu_attn_weights(self) -> None:
-        # Bound post-load, not inside the compiled forward. The conv weight is
-        # the [dim, 1, K] parameter itself: torch_tpu would re-materialize a
-        # view of it on every call. A_log is an [n_v] copy, one reason
-        # post_load_weights rejects online weight updates on TPU.
-        self.attn.conv_weights = self.qkv_conv1d.weight
-        self.attn.bias = self.qkv_conv1d.bias
-        self.attn.A_log = nn.Parameter(
-            self.A_log.detach().reshape(-1).clone(), requires_grad=False
-        )
-        self.attn.dt_bias = self.dt_bias
-
     def _merge_kda_inproj_weights_hip(self) -> bool:
         """ROCm only: append the [f_a | b] tail to the wide [q,k,v,g] buffer so
         one GEMM covers the whole in-proj, and take _bfa_w as a tail view of
@@ -4119,8 +4106,6 @@ class KimiK3LinearForCausalLM(nn.Module):
                     bias.data = bias.data.to(torch.float32)
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
-                if _is_tpu:
-                    layer.self_attn._bind_tpu_attn_weights()
                 layer.self_attn._prepare_fused_decode()
             if (
                 isinstance(layer.self_attn, KimiK3MLAAttention)
@@ -4128,18 +4113,6 @@ class KimiK3LinearForCausalLM(nn.Module):
             ):
                 layer.self_attn.indexer.prepare_merged_k_gate()
                 layer.self_attn.indexer.tp_split_min_rows = 1024
-        if _is_tpu and self.config.linear_layer_ids:
-            # The TPU KDA kernel reads a packed copy of the conv weight, dt_bias
-            # and A_log that _bind_tpu_attn_weights bound (packed_kernel_weights);
-            # writes that skip post-load (load_format="direct", custom loaders)
-            # would leave it stale. The updater's derived-cache guard rejects
-            # every update path. Published on the model from the config so every
-            # PP stage rejects alike, with or without KDA layers.
-            self._derived_weight_cache_error = (
-                "Online weight updates are not supported for Kimi-K3 on TPU: the "
-                "KDA kernel reads conv weight / dt_bias / A_log copies built at "
-                "load time. Restart the server to change weights."
-            )
 
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer) or not isinstance(
@@ -4531,10 +4504,6 @@ class KimiK3ForConditionalGeneration(nn.Module):
             return self.mm_projector(image_embeds)
 
         pixel_values = materialize_item_features(list(range(len(items))))
-        # On TPU the tower runs eagerly, so each new image grid compiles its XLA
-        # programs while serving (SGLANG_TPU_CHECK_RECOMPILATION reports them).
-        # TODO(chandrasekhard2): give the tower a compile boundary with bucketed
-        # patch counts, like Kimi-K2.5's vision runner.
         image_embeds = self.vision_tower(
             pixel_values, grid_thws_host, grid_thw_list=grid_thw_list
         )

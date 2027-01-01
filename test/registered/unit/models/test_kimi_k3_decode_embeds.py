@@ -18,10 +18,8 @@ from sglang_tpu.compilation.decoder_compile_policy import (
     KimiK3VLDecoderTpuCompilePolicy,
 )
 from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
-from sglang_tpu.hooks.kimi_k3_vision import (
-    configure_k3_vl_model,
-    stage_k3_image_features_to_host,
-)
+from sglang_tpu.hooks.kimi_k3_vision import configure_k3_vl_model
+from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -142,7 +140,6 @@ class TestKimiK3CompileAnnotation(CustomTestCase):
             encoder_only=False, vision_config=None, text_config=None
         )
         with (
-            patch.object(kimi_k3, "_is_tpu", tpu),
             patch.object(kimi_k3, "KimiK3VisionTower", lambda _: torch.nn.Identity()),
             patch.object(
                 kimi_k3, "KimiK3MultiModalProjector", lambda _: torch.nn.Identity()
@@ -197,7 +194,7 @@ class TestKimiK3TpuImageFeaturePlacement(CustomTestCase):
         # A meta "device" tells host tensors apart from the ones moved to it.
         model.vision_tower = MagicMock(device=torch.device("meta"))
         model.vision_tower.patch_embed.proj.weight.dtype = torch.float32
-        model.mm_projector = MagicMock()
+        model.mm_projector = MagicMock(return_value=MagicMock(spec=torch.Tensor))
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
             offsets=[(0, 1)],
@@ -207,9 +204,10 @@ class TestKimiK3TpuImageFeaturePlacement(CustomTestCase):
         with (
             envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(on_device),
             get_parallel().override(tp_size=1),
+            patch("sglang_tpu.mm_schedule_tpu._patch_budget", return_value=64),
         ):
-            out = stage_k3_image_features_to_host(
-                model.get_image_feature([item]), model, [item]
+            out = TpuMultimodalEmbedPolicy().encode_items(
+                model.get_image_feature, [item]
             )
         model.vision_tower.assert_called_once()
         (pixel_values, grid_thws), kwargs = model.vision_tower.call_args

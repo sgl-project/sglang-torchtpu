@@ -27,6 +27,7 @@ import triton.language as tl
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.models.utils import bind_or_assign
+from sglang.srt.platforms import current_platform
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
@@ -119,8 +120,6 @@ def _backend_aggregate(
     """The registered platform kernel's (normed, prefix), or None."""
     if not _AGGREGATE_IMPLS or write_bank_row:
         return None
-    from sglang.srt.platforms import current_platform
-
     impl = _AGGREGATE_IMPLS.get(current_platform.get_dispatch_key_name())
     if impl is None:
         return None
@@ -299,7 +298,7 @@ def _mix_fused(
             cw,
             score_norm.variance_epsilon,
         )
-    if not (is_cuda() or is_hip()):
+    if not current_platform.capabilities.supports_triton:
         return aggregate_stream_torch(prefix_sum, bank, nvb, score_proj, score_norm)
     cw = get_cw(score_proj, score_norm)
     n_h_blocks = H // _BLOCK_H

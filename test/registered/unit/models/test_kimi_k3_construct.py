@@ -66,7 +66,7 @@ def _tiny_config() -> KimiLinearConfig:
     )
 
 
-@unittest.skipIf(torch.cuda.is_available(), "builds on CPU with the TPU flag set")
+@unittest.skipIf(torch.cuda.is_available(), "builds on CPU with TPU post-load bindings")
 class TestKimiK3ConstructOnTpu(CustomTestCase):
     def test_post_load_binds_kernel_layout_and_rejects_weight_updates(self):
         """The KDA kernel reads one packed copy of conv / dt_bias / A_log, so
@@ -119,9 +119,6 @@ class TestKimiK3ConstructOnTpu(CustomTestCase):
         override = get_context().override_server_args(tp_size=1, device="cpu")
         override.install()
         cls.addClassCleanup(override.restore)
-        tpu_flag = patch.object(kimi_k3, "_is_tpu", True)
-        tpu_flag.start()
-        cls.addClassCleanup(tpu_flag.stop)
         post_load = patch.object(
             kimi_k3.current_platform,
             "process_model_after_loading",
@@ -162,17 +159,11 @@ class TestKimiK3ConstructOnTpu(CustomTestCase):
         topk_output = StandardTopKOutput(
             torch.zeros(4, 2), torch.zeros(4, 2, dtype=torch.int32), torch.zeros(4, 4)
         )
-        for on_tpu in (True, False):
-            moe.experts.calls.clear()
-            with (
-                self.subTest(on_tpu=on_tpu),
-                patch.object(kimi_k3, "_is_tpu", on_tpu),
-                patch.object(moe.topk, "forward", return_value=topk_output),
-            ):
-                moe(hidden)
-                ((args, kwargs),) = moe.experts.calls
-                self.assertIs(args[1], topk_output)
-                inspect.signature(DeepEPMoE.forward).bind(moe.experts, *args, **kwargs)
+        with patch.object(moe.topk, "forward", return_value=topk_output):
+            moe(hidden)
+        ((args, kwargs),) = moe.experts.calls
+        self.assertIs(args[1], topk_output)
+        inspect.signature(DeepEPMoE.forward).bind(moe.experts, *args, **kwargs)
 
     def test_model_builds_without_side_streams(self):
         """No torch.cuda.Stream is created on TPU."""
@@ -182,7 +173,6 @@ class TestKimiK3ConstructOnTpu(CustomTestCase):
     def test_npu_keeps_shared_expert_overlap(self):
         streams = [object(), object(), object()]
         with (
-            patch.object(kimi_k3, "_is_tpu", False),
             patch.object(kimi_k3, "_is_cuda", False),
             patch.object(kimi_k3, "_is_npu", True),
             patch.object(kimi_k3, "_uses_ep_a2a", return_value=True),

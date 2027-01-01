@@ -3,6 +3,8 @@ budget, and embeddings placed on the host."""
 
 from __future__ import annotations
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.embed_policy import MultimodalEmbedPolicy
 
@@ -14,7 +16,18 @@ class TpuMultimodalEmbedPolicy(MultimodalEmbedPolicy):
     def encode_items(self, data_embedding_func, items):
         from sglang_tpu.mm_schedule_tpu import encode_vision_items
 
-        return encode_vision_items(data_embedding_func, items)
+        if envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
+            return encode_vision_items(data_embedding_func, items)
+
+        def encode_and_stage(group):
+            # Stage each patch bucket before concatenation and caching. Lists
+            # and structured results keep their own placement semantics.
+            features = data_embedding_func(group)
+            return (
+                features.to("cpu") if isinstance(features, torch.Tensor) else features
+            )
+
+        return encode_vision_items(encode_and_stage, items)
 
     def place_embeddings(self, input_embeds, **kwargs):
         # https://github.com/sgl-project/sglang-torchtpu/issues/741
