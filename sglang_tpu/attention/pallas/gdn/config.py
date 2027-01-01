@@ -195,6 +195,13 @@ class GDNConfig:
         #   so scale B^2 inversely with head_groups (head_groups * B**2 <= 16**2).
         head_groups = pl.cdiv(self.num_v_heads, self.HEADS_PER_GROUP)
         if self.is_kda:
+            if self.gate_lower_bound is not None:
+                # Factored diagonal GEMMs drop the rank-4 [H, B, B, K] VPU
+                # contraction; pick the largest block whose midpoint-anchored exp
+                # stays well below float32/bf16 exponent overflow (~88.7).
+                for b in (16, 8, 4):
+                    if abs(self.gate_lower_bound) * (b // 2) <= 44.0:
+                        return b
             for b in (16, 8, 4):
                 if head_groups * b * b <= 256:
                     return b
