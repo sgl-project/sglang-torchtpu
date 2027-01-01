@@ -253,7 +253,15 @@ def load_and_select_states(
         s_idx = metadata_ref.p_id_to_s_idx[p_id, idx]
         real_sizes = metadata_ref.p_id_to_r_size[p_id, idx]
         is_first_tile = metadata_ref.p_id_is_first_tile[p_id, idx]
-        has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx]
+        state_idx = metadata_ref.s_idx_to_state_indices[s_idx]
+        # Null slot 0 skips DMA copy-in; treat its initial state as unset so
+        # stale VMEM contents are zeroed rather than consumed.
+        valid_state = state_idx > 0
+        if cfg.state_plan is None:
+            valid_state = valid_state & (
+                state_idx + metadata_ref.s_idx_to_read_offset[s_idx] > 0
+            )
+        has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx] & valid_state
 
         # NOTE: The input VMEM window holds one initial state per sequence at
         # position 0.

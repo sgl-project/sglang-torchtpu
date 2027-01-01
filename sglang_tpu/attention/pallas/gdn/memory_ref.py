@@ -341,6 +341,24 @@ class StateInBufferedRef(BaseBufferedRef):
     `state_indices[s] + read_offset[s]` into position 0 of row `idx`.
     """
 
+    def _in_state_idx_and_size(
+        self, src_ref: jax.Ref, p_id, idx
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return safe HBM source slot and 0/1 copy count for `(p_id, idx)`."""
+        is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
+        s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+        base_idx = self.metadata_ref.s_idx_to_state_indices[s_idx]
+        # Resume from the checkpoint of the last accepted token.
+        read_idx = base_idx + self.metadata_ref.s_idx_to_read_offset[s_idx]
+        has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+        # Slot 0 is the reserved null block; skipping null or out-of-bounds
+        # reads stops a nonzero read_offset on a null row from reaching live slots.
+        in_bounds = (base_idx > 0) & (read_idx > 0) & (read_idx < src_ref.shape[0])
+        should_read = is_first_tile & has_initial_state & in_bounds
+        dma_size = jnp.where(should_read, 1, 0)
+        safe_read_idx = jnp.where(should_read, read_idx, 0)
+        return safe_read_idx, dma_size
+
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
         assert self.window_ref is not None
@@ -350,15 +368,7 @@ class StateInBufferedRef(BaseBufferedRef):
         p_id = grid_indices[0]
 
         for idx in range(self.cfg.seq_tile_size):
-            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
-            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            state_idx = self.metadata_ref.s_idx_to_state_indices[s_idx]
-            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
-            should_read = jnp.logical_and(is_first_tile, has_initial_state)
-            dma_size = jnp.where(should_read, 1, 0)
-
-            # Resume from the checkpoint of the last accepted token.
-            state_idx += self.metadata_ref.s_idx_to_read_offset[s_idx]
+            state_idx, dma_size = self._in_state_idx_and_size(src_ref, p_id, idx)
 
             pltpu.make_async_copy(
                 src_ref.at[pl.ds(state_idx, dma_size)],
@@ -376,11 +386,8 @@ class StateInBufferedRef(BaseBufferedRef):
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
-            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
-            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
-            should_read = jnp.logical_and(is_first_tile, has_initial_state)
-            dma_size += jnp.where(should_read, 1, 0)
+            _, tile_dma_size = self._in_state_idx_and_size(src_ref, p_id, idx)
+            dma_size += tile_dma_size
 
         # NOTE: With bounds checks disabled, the self-copy descriptor may
         # nominally exceed the window row; it is never executed, only used
@@ -402,12 +409,41 @@ class StateOutBufferedRef(BaseBufferedRef):
     overwriting the slot that tile p's store is still reading.
     """
 
-    def _track_size(self, p_id, idx):
+    def _out_state_idx_and_size(
+        self, dst_ref: jax.Ref, p_id, idx
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return safe HBM base slot and checkpoint count to write for `(p_id, idx)`."""
+        is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+        s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+        state_idx = self.metadata_ref.s_idx_to_state_indices[s_idx]
+        # Write one checkpoint per valid window position, starting at the
+        # group's base slot. `r_size` never exceeds `window_size` for
+        # windowed sequences; the clamp is for PER_SEQ tiles, which hold
+        # many tokens but keep only the final state.
+        r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+        num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+        # Skip null slot 0 (and non-positive/OOB indices) and clamp at the
+        # buffer end so multi-slot checkpoints cannot spill out of slot 0 or
+        # overflow HBM.
+        in_bounds = (state_idx > 0) & (state_idx < dst_ref.shape[0])
+        available_slots = jnp.maximum(dst_ref.shape[0] - state_idx, 0)
+        bounded_ckpts = jnp.minimum(num_ckpts, available_slots)
+        dma_size = jnp.where(is_last_tile & in_bounds, bounded_ckpts, 0)
+        safe_state_idx = jnp.where(dma_size > 0, state_idx, 0)
+        return safe_state_idx, dma_size
+
+    def _track_idx_and_size(
+        self, dst_ref: jax.Ref, p_id, idx
+    ) -> tuple[jax.Array, jax.Array]:
+        """Return safe HBM snapshot slot and 0/1 copy count for `(p_id, idx)`."""
         s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
         r_base = self.metadata_ref.p_id_to_r_base[p_id, idx]
         r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
         end = self.metadata_ref.s_idx_to_track_end[s_idx]
-        return jnp.where((r_size > 0) & (r_base + r_size == end), 1, 0)
+        track_idx = self.metadata_ref.s_idx_to_track_indices[s_idx]
+        in_bounds = (track_idx > 0) & (track_idx < dst_ref.shape[0])
+        should_track = (r_size > 0) & (r_base + r_size == end) & in_bounds
+        return jnp.where(should_track, track_idx, 0), jnp.where(should_track, 1, 0)
 
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
@@ -418,16 +454,7 @@ class StateOutBufferedRef(BaseBufferedRef):
         p_id = grid_indices[0]
 
         for idx in range(self.cfg.seq_tile_size):
-            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
-            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            state_idx = self.metadata_ref.s_idx_to_state_indices[s_idx]
-            # Write one checkpoint per valid window position, starting at the
-            # group's base slot. `r_size` never exceeds `window_size` for
-            # windowed sequences; the clamp is for PER_SEQ tiles, which hold
-            # many tokens but keep only the final state.
-            r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
-            dma_size = jnp.where(is_last_tile, num_ckpts, 0)
+            state_idx, dma_size = self._out_state_idx_and_size(dst_ref, p_id, idx)
 
             pltpu.make_async_copy(
                 vmem_ref.at[idx, pl.ds(0, dma_size)],
@@ -435,8 +462,7 @@ class StateOutBufferedRef(BaseBufferedRef):
                 sem,
             ).start()
             if self.metadata_ref.s_idx_to_track_indices is not None:
-                track_size = self._track_size(p_id, idx)
-                track_idx = self.metadata_ref.s_idx_to_track_indices[s_idx]
+                track_idx, track_size = self._track_idx_and_size(dst_ref, p_id, idx)
                 pltpu.make_async_copy(
                     vmem_ref.at[idx, pl.ds(0, track_size)],
                     dst_ref.at[pl.ds(track_idx, track_size)],
@@ -446,13 +472,13 @@ class StateOutBufferedRef(BaseBufferedRef):
             # The pipeline runs the next tile's body before waiting on this
             # copy-out, so a single window must drain now (as jax's own
             # single-buffered outputs do with a sync copy).
-            self._wait_copies(grid_indices)
+            self._wait_copies(dst_ref, grid_indices)
 
     def wait_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         if self.buffer_count > 1:
-            self._wait_copies(grid_indices)
+            self._wait_copies(dst_ref, grid_indices)
 
-    def _wait_copies(self, grid_indices: tuple[int | jax.Array]):
+    def _wait_copies(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_sends is not None
         assert self.window_ref is not None
         slot = self.current_wait_out_slot
@@ -462,14 +488,13 @@ class StateOutBufferedRef(BaseBufferedRef):
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
-            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
-            r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
-            dma_size += jnp.where(is_last_tile, num_ckpts, 0)
+            _, tile_dma_size = self._out_state_idx_and_size(dst_ref, p_id, idx)
+            dma_size += tile_dma_size
             if self.metadata_ref.s_idx_to_track_indices is not None:
                 # Wait for both the active-state write and the snapshot before
                 # the pipeline reuses this VMEM window.
-                dma_size += self._track_size(p_id, idx)
+                _, track_size = self._track_idx_and_size(dst_ref, p_id, idx)
+                dma_size += track_size
 
         # NOTE: With bounds checks disabled, the self-copy descriptor may
         # nominally exceed the window row; it is never executed, only used
@@ -525,6 +550,27 @@ class ExternalStateInBufferedRef(StateInBufferedRef):
             pl.ds(base, nblocks), pl.ds(self.region.row0, self.region.nrows)
         ]
 
+    def _in_state_idx_and_nblocks(
+        self, src_ref: jax.Ref, p_id, idx
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
+        s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+        read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
+        state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
+        base_slot = self.metadata_ref.s_idx_to_state_indices[s_idx]
+        has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
+        block_base = state_idx * self.stride + self.region.kb0
+        in_bounds = (
+            (base_slot > 0)
+            & (state_idx > 0)
+            & (block_base >= 0)
+            & (block_base + self.region.nblocks <= src_ref.shape[0])
+        )
+        should_read = is_first_tile & has_initial_state & in_bounds
+        nblocks = jnp.where(should_read, self.region.nblocks, 0)
+        safe_state_idx = jnp.where(should_read, state_idx, 0)
+        return safe_state_idx, nblocks, should_read
+
     def copy_in(self, src_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         assert self.sem_recvs is not None
         assert self.window_ref is not None
@@ -534,15 +580,7 @@ class ExternalStateInBufferedRef(StateInBufferedRef):
         p_id = grid_indices[0]
 
         for idx in range(self.cfg.seq_tile_size):
-            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
-            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
-            should_read = jnp.logical_and(is_first_tile, has_initial_state)
-            nblocks = jnp.where(should_read, self.region.nblocks, 0)
-
-            # Resume from the checkpoint of the last accepted token.
-            read_ckpt = self.metadata_ref.s_idx_to_read_offset[s_idx]
-            state_idx = self._ckpt_state_idx(s_idx, read_ckpt)
+            state_idx, nblocks, _ = self._in_state_idx_and_nblocks(src_ref, p_id, idx)
 
             pltpu.make_async_copy(
                 self._region_slice(src_ref, state_idx, nblocks),
@@ -560,10 +598,7 @@ class ExternalStateInBufferedRef(StateInBufferedRef):
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
-            is_first_tile = self.metadata_ref.p_id_is_first_tile[p_id, idx]
-            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            has_initial_state = self.metadata_ref.s_idx_has_initial_state[s_idx]
-            should_read = jnp.logical_and(is_first_tile, has_initial_state)
+            _, _, should_read = self._in_state_idx_and_nblocks(src_ref, p_id, idx)
             dma_size += jnp.where(should_read, 1, 0)
 
         # Each slot's copy covers one full region tile (all nblocks), read
@@ -662,6 +697,29 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
                 sem,
             ).start()
 
+    def _ckpt_write_idx_and_mask(
+        self, dst_ref: jax.Ref, p_id, idx, ckpt: int
+    ) -> tuple[jax.Array, jax.Array]:
+        is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+        s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
+        # One checkpoint per valid window position, starting at the slot's
+        # checkpoint 0. `r_size` never exceeds `window_size` for windowed
+        # sequences; the clamp is for PER_SEQ tiles, which hold many tokens
+        # but keep only the final state.
+        r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+        num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+        base_slot = self.metadata_ref.s_idx_to_state_indices[s_idx]
+        state_idx = self._ckpt_state_idx(s_idx, ckpt)
+        block_base = state_idx * self.stride + self.region.kb0
+        in_bounds = (
+            (base_slot > 0)
+            & (state_idx > 0)
+            & (block_base >= 0)
+            & (block_base + self.region.nblocks <= dst_ref.shape[0])
+        )
+        should_write = is_last_tile & (ckpt < num_ckpts) & in_bounds
+        return jnp.where(should_write, state_idx, 0), should_write
+
     def copy_out(self, dst_ref: jax.Ref, grid_indices: tuple[int | jax.Array]):
         if self.compact_output_ref is not None:
             return self._copy_out_compact(grid_indices)
@@ -673,19 +731,11 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
         p_id = grid_indices[0]
 
         for idx in range(self.cfg.seq_tile_size):
-            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
-            s_idx = self.metadata_ref.p_id_to_s_idx[p_id, idx]
-            # One checkpoint per valid window position, starting at the
-            # slot's checkpoint 0. `r_size` never exceeds `window_size` for
-            # windowed sequences; the clamp is for PER_SEQ tiles, which
-            # hold many tokens but keep only the final state.
-            r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
-
             for t in range(self.cfg.window_size):
-                should_write = jnp.logical_and(is_last_tile, t < num_ckpts)
+                state_idx, should_write = self._ckpt_write_idx_and_mask(
+                    dst_ref, p_id, idx, t
+                )
                 nblocks = jnp.where(should_write, self.region.nblocks, 0)
-                state_idx = self._ckpt_state_idx(s_idx, t)
                 pltpu.make_async_copy(
                     vmem_ref.at[idx, t, pl.ds(0, nblocks)],
                     self._region_slice(dst_ref, state_idx, nblocks),
@@ -702,10 +752,17 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
 
         dma_size = 0
         for idx in range(self.cfg.seq_tile_size):
-            is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
-            r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
-            num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
-            dma_size += jnp.where(is_last_tile, num_ckpts, 0)
+            if self.compact_output_ref is not None:
+                is_last_tile = self.metadata_ref.p_id_is_last_tile[p_id, idx]
+                r_size = self.metadata_ref.p_id_to_r_size[p_id, idx]
+                num_ckpts = jnp.minimum(r_size, self.cfg.window_size)
+                dma_size += jnp.where(is_last_tile, num_ckpts, 0)
+            else:
+                for t in range(self.cfg.window_size):
+                    _, should_write = self._ckpt_write_idx_and_mask(
+                        dst_ref, p_id, idx, t
+                    )
+                    dma_size += jnp.where(should_write, 1, 0)
 
         # Each checkpoint's copy covers one full region tile; wait for that
         # many region tiles along the window dim of one sequence row (the

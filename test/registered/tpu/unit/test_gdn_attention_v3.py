@@ -897,12 +897,11 @@ class TestGDNAttentionV3(CustomTestCase):
         num_seqs = 256
         decode_tile = 4
 
-        # A distinct value per slot so a cross-slot copy is identifiable; the
-        # gates below keep the state unchanged, so output state == input state.
-        block_ids = jnp.arange(1, num_seqs + 1, dtype=jnp.float32)
+        # Slot 0 is the reserved null block; real slots start at 1.
+        block_ids = jnp.arange(num_seqs + 1, dtype=jnp.float32)
         init_conv = jnp.broadcast_to(
             block_ids[:, None, None] * jnp.float32(1e-2),
-            (num_seqs, kernel_size - 1, dim),
+            (num_seqs + 1, kernel_size - 1, dim),
         ).astype(jnp.bfloat16)
         qkv = jnp.zeros((num_seqs, dim), dtype=jnp.bfloat16)
         b = jnp.full((num_seqs, n_v), -20.0, dtype=jnp.bfloat16)
@@ -920,7 +919,7 @@ class TestGDNAttentionV3(CustomTestCase):
             a_log=a_log,
             dt_bias=dt_bias,
             query_start_loc=jnp.arange(num_seqs + 1, dtype=jnp.int32),
-            state_indices=jnp.arange(num_seqs, dtype=jnp.int32),
+            state_indices=jnp.arange(1, num_seqs + 1, dtype=jnp.int32),
             distribution=jnp.array([num_seqs] * 3, dtype=jnp.int32),
             seq_lens=jnp.full((num_seqs,), 11, dtype=jnp.int32),
             n_kq=n_kq,
@@ -933,7 +932,7 @@ class TestGDNAttentionV3(CustomTestCase):
         for state_dtype in (jnp.float32, jnp.bfloat16):
             init_rec = jnp.broadcast_to(
                 block_ids[:, None, None, None] * jnp.float32(1e-2),
-                (num_seqs, n_v, d_k, d_v),
+                (num_seqs + 1, n_v, d_k, d_v),
             ).astype(state_dtype)
             (conv_ref, rec_ref), out_ref = _gdn_attention_ref(
                 conv_state=init_conv, recurrent_state=init_rec, **kwargs
@@ -979,15 +978,22 @@ class TestGDNAttentionV3(CustomTestCase):
         conv_b = jax.random.normal(next(rngs), (dim,), dtype=jnp.bfloat16)
         a_log = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
         dt_bias = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
-        init_conv = jax.random.normal(
-            next(rngs), (num_blocks, kernel_size - 1, dim), dtype=jnp.bfloat16
+        # Keep the live-slot RNG draws identical while leaving slot 0 reserved.
+        init_conv = jnp.pad(
+            jax.random.normal(
+                next(rngs), (num_blocks, kernel_size - 1, dim), dtype=jnp.bfloat16
+            ),
+            ((1, 0), (0, 0), (0, 0)),
         )
-        init_rec = jax.random.normal(
-            next(rngs), (num_blocks, n_v, d_k, d_v), dtype=jnp.float32
+        init_rec = jnp.pad(
+            jax.random.normal(
+                next(rngs), (num_blocks, n_v, d_k, d_v), dtype=jnp.float32
+            ),
+            ((1, 0), (0, 0), (0, 0), (0, 0)),
         )
 
         q_loc = jnp.arange(0, batch_size + 1, window, dtype=jnp.int32)
-        state_indices = jnp.arange(num_seqs, dtype=jnp.int32) * window
+        state_indices = 1 + jnp.arange(num_seqs, dtype=jnp.int32) * window
         read_offsets = jnp.array([s % window for s in range(num_seqs)], jnp.int32)
         seq_lens = jnp.full((num_seqs,), window + 10, dtype=jnp.int32)
 
@@ -1051,6 +1057,180 @@ class TestGDNAttentionV3(CustomTestCase):
                         atol=1e-2,
                         err_msg=f"rep={rep} seq={s} {name} checkpoints",
                     )
+
+    def test_null_slot_and_tail_bounds_spec_window(self):
+        """Null slot 0, negative/OOB state indices, and tail slots never
+        spill into adjacent live slots or corrupt reads via read_offsets."""
+        from sglang_tpu.attention.pallas.gdn import wrapper
+
+        n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        window = 3
+        num_blocks = 8
+
+        rngs = iter(jax.random.split(jax.random.key(2657), 8))
+        qkv = jax.random.normal(next(rngs), (6, dim), dtype=jnp.bfloat16)
+        b = jax.random.normal(next(rngs), (6, n_v), dtype=jnp.bfloat16)
+        a = jax.random.normal(next(rngs), (6, n_v), dtype=jnp.bfloat16)
+        conv_w = jax.random.normal(
+            next(rngs), (dim, 1, kernel_size), dtype=jnp.bfloat16
+        )
+        conv_b = jax.random.normal(next(rngs), (dim,), dtype=jnp.bfloat16)
+        a_log = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+        dt_bias = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+        conv_markers = (
+            jnp.arange(num_blocks, dtype=jnp.float32)[:, None, None] * 100.0
+        ).astype(jnp.bfloat16)
+        init_conv = jnp.broadcast_to(conv_markers, (num_blocks, kernel_size - 1, dim))
+        rec_markers = (
+            jnp.arange(num_blocks, dtype=jnp.float32)[:, None, None, None] * 100.0
+        )
+        init_rec = jnp.broadcast_to(rec_markers, (num_blocks, n_v, d_k, d_v))
+        q_loc = jnp.array([0, 3, 6], dtype=jnp.int32)
+        common = dict(
+            qkv=qkv,
+            b=b,
+            a=a,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=q_loc,
+            distribution=jnp.array([2, 2, 2], dtype=jnp.int32),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            num_spec_tokens=window - 1,
+            decode_tile_size=2,
+        )
+
+        # 1) Null slot 0 + active slot 4: slots 0..3 and 7 must stay bit-exact,
+        # and read_offset=2 on slot 0 must not read live slot 2.
+        (conv_out, rec_out), out_a = wrapper.fused_conv1d_gdn(
+            conv_state=init_conv.copy(),
+            recurrent_state=init_rec.copy(),
+            state_indices=jnp.array([0, 4], dtype=jnp.int32),
+            seq_lens=jnp.array([5, 5], dtype=jnp.int32),
+            read_offsets=jnp.array([2, 0], dtype=jnp.int32),
+            **common,
+        )
+        alt_conv = init_conv.at[2].set(999.0)
+        alt_rec = init_rec.at[2].set(999.0)
+        (_, _), out_b = wrapper.fused_conv1d_gdn(
+            conv_state=alt_conv,
+            recurrent_state=alt_rec,
+            state_indices=jnp.array([0, 4], dtype=jnp.int32),
+            seq_lens=jnp.array([5, 5], dtype=jnp.int32),
+            read_offsets=jnp.array([2, 0], dtype=jnp.int32),
+            **common,
+        )
+        np.testing.assert_array_equal(np.asarray(out_a[:3]), np.asarray(out_b[:3]))
+        for untouched in (0, 1, 2, 3, 7):
+            np.testing.assert_array_equal(
+                np.asarray(conv_out[untouched]), np.asarray(init_conv[untouched])
+            )
+            np.testing.assert_array_equal(
+                np.asarray(rec_out[untouched]), np.asarray(init_rec[untouched])
+            )
+
+        # 2) Tail slot at num_blocks - 1 with window=3 only updates last slot;
+        # negative/OOB state indices leave the entire pool untouched.
+        (conv_tail, rec_tail), _ = wrapper.fused_conv1d_gdn(
+            conv_state=init_conv.copy(),
+            recurrent_state=init_rec.copy(),
+            state_indices=jnp.array([-1, num_blocks - 1], dtype=jnp.int32),
+            seq_lens=jnp.array([3, 3], dtype=jnp.int32),
+            read_offsets=jnp.array([0, 0], dtype=jnp.int32),
+            **common,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(conv_tail[:-1]), np.asarray(init_conv[:-1])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(rec_tail[:-1]), np.asarray(init_rec[:-1])
+        )
+
+    def test_external_state_source_null_and_ckpt_bounds(self):
+        """ExternalStateIn/OutBufferedRef skip null slot 0 and OOB checkpoints."""
+        from sglang_tpu.attention.pallas.gdn import config, wrapper
+
+        n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        window = 3
+        num_ckpts = 6
+        plan = config.StateSourcePlan(
+            stride=17,
+            conv=config.StateRegion(
+                kb0=0,
+                nblocks=1,
+                row0=0,
+                nrows=16,
+                view_dtype=jnp.float32,
+                lane_split=1,
+                rows_used=12,
+            ),
+            recurrent=config.StateRegion(
+                kb0=1,
+                nblocks=16,
+                row0=0,
+                nrows=16,
+                view_dtype=jnp.float32,
+                lane_split=1,
+                rows_used=256,
+            ),
+            whole_block_dma=True,
+        )
+        rngs = iter(jax.random.split(jax.random.key(2658), 8))
+        qkv = jax.random.normal(next(rngs), (6, dim), dtype=jnp.bfloat16)
+        b = jax.random.normal(next(rngs), (6, n_v), dtype=jnp.bfloat16)
+        a = jax.random.normal(next(rngs), (6, n_v), dtype=jnp.bfloat16)
+        conv_w = jax.random.normal(
+            next(rngs), (dim, 1, kernel_size), dtype=jnp.bfloat16
+        )
+        conv_b = jax.random.normal(next(rngs), (dim,), dtype=jnp.bfloat16)
+        a_log = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+        dt_bias = jax.random.normal(next(rngs), (n_v,), dtype=jnp.float32)
+
+        markers = jnp.arange(num_ckpts, dtype=jnp.float32)[:, None, None, None] * 10.0
+        init_src = jnp.broadcast_to(markers, (num_ckpts, plan.stride, 16, 128)).reshape(
+            num_ckpts * plan.stride, 16, 128
+        )
+        src_out, _ = wrapper.fused_conv1d_gdn(
+            qkv=qkv,
+            b=b,
+            a=a,
+            conv_state=None,
+            recurrent_state=None,
+            conv_weight=conv_w,
+            conv_bias=conv_b,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            query_start_loc=jnp.array([0, 3, 6], dtype=jnp.int32),
+            state_indices=jnp.array([0, 1], dtype=jnp.int32),
+            distribution=jnp.array([2, 2, 2], dtype=jnp.int32),
+            seq_lens=jnp.array([5, 5], dtype=jnp.int32),
+            read_offsets=jnp.array([1, 0], dtype=jnp.int32),
+            ckpt_indices=jnp.array([[0, 4, 99], [1, 2, 3]], dtype=jnp.int32),
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            state_source=init_src.copy(),
+            state_plan=plan,
+            num_spec_tokens=window - 1,
+            decode_tile_size=2,
+        )
+        src_np = np.asarray(src_out).reshape(num_ckpts, plan.stride, 16, 128)
+        init_np = np.asarray(init_src).reshape(num_ckpts, plan.stride, 16, 128)
+        for untouched in (0, 4, 5):
+            np.testing.assert_array_equal(src_np[untouched], init_np[untouched])
+        for written in (1, 2, 3):
+            self.assertGreater(
+                float(np.max(np.abs(src_np[written] - init_np[written]))), 0.0
+            )
 
     def test_dynamic_tiling_with_mixed_and_decode_parity(self):
         """Dynamic tile sizing matches explicit static tile overrides on TPU."""
@@ -2636,7 +2816,7 @@ class TestGDNRecurrentBatchedContraction(CustomTestCase):
                     window = num_spec_tokens + 1
                     num_seqs = 16
                     tokens = num_seqs * window
-                    num_blocks = num_seqs * window + 1
+                    num_blocks = 1 + num_seqs * window + 1
                     dim = 2 * n_kq * d_k + n_v * d_v
                     is_kda = mode == config.AttentionMode.KDA
                     args = (
@@ -2711,7 +2891,7 @@ class TestGDNStatePipelineRace(CustomTestCase):
         num_decode, num_seqs = 6, 9
         lengths = [window] * num_decode + [1] * (num_seqs - num_decode)
         num_tokens = sum(lengths)
-        num_blocks = num_seqs * window
+        num_blocks = 1 + num_seqs * window
 
         cpu = jax.devices("cpu")[0]
         with jax.default_device(cpu):
@@ -2777,7 +2957,7 @@ class TestGDNStatePipelineRace(CustomTestCase):
                     a_log=a_log,
                     dt_bias=dt_bias,
                     query_start_loc=q_loc,
-                    state_indices=jnp.arange(num_seqs, dtype=jnp.int32) * window,
+                    state_indices=1 + jnp.arange(num_seqs, dtype=jnp.int32) * window,
                     distribution=jnp.array(
                         [num_decode, num_seqs, num_seqs], dtype=jnp.int32
                     ),
@@ -2807,6 +2987,154 @@ class TestGDNStatePipelineRace(CustomTestCase):
                 # One verdict per pallas_call: the batched and PER_SEQ kernels.
                 self.assertEqual(len(races), 2, races)
                 self.assertFalse(any(races), f"DMA race per pallas_call: {races}")
+
+    def test_null_slot_and_tail_bounds_in_interpret_mode(self):
+        """Null slot 0 and out-of-bounds state indices never spill or overflow."""
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+        from sglang_tpu.attention.pallas.gdn import wrapper
+
+        n_kq, n_v, d_k, d_v, kernel_size = 1, 2, 128, 128, 4
+        dim = 2 * n_kq * d_k + n_v * d_v
+        window, num_blocks = 3, 8
+        cpu = jax.devices("cpu")[0]
+        with jax.default_device(cpu):
+            rngs = iter(jax.random.split(jax.random.key(2657), 8))
+            qkv = jax.random.normal(next(rngs), (6, dim), jnp.bfloat16)
+            b = jax.random.normal(next(rngs), (6, n_v), jnp.bfloat16)
+            a = jax.random.normal(next(rngs), (6, n_v), jnp.bfloat16)
+            conv_w = jax.random.normal(next(rngs), (dim, 1, kernel_size), jnp.bfloat16)
+            conv_b = jax.random.normal(next(rngs), (dim,), jnp.bfloat16)
+            a_log = jax.random.normal(next(rngs), (n_v,), jnp.float32)
+            dt_bias = jax.random.normal(next(rngs), (n_v,), jnp.float32)
+            init_conv = jnp.broadcast_to(
+                (
+                    jnp.arange(num_blocks, dtype=jnp.float32)[:, None, None] * 100.0
+                ).astype(jnp.bfloat16),
+                (num_blocks, kernel_size - 1, dim),
+            )
+            init_rec = jnp.broadcast_to(
+                jnp.arange(num_blocks, dtype=jnp.float32)[:, None, None, None] * 100.0,
+                (num_blocks, n_v, d_k, d_v),
+            )
+            common = dict(
+                qkv=qkv,
+                b=b,
+                a=a,
+                conv_weight=conv_w,
+                conv_bias=conv_b,
+                a_log=a_log,
+                dt_bias=dt_bias,
+                query_start_loc=jnp.array([0, 3, 6], jnp.int32),
+                distribution=jnp.array([2, 2, 2], jnp.int32),
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                num_spec_tokens=window - 1,
+                decode_tile_size=2,
+                mixed_tile_size=1,
+            )
+
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        mosaic_interpret = sys.modules[pltpu.reset_tpu_interpret_mode_state.__module__]
+        races_per_call: list[bool] = []
+        orig_clear = mosaic_interpret._clear_shared_memory
+
+        def _record_and_clear():
+            races = mosaic_interpret.races
+            if races is not None:
+                races_per_call.append(bool(races.races_found))
+            orig_clear()
+
+        pltpu.reset_tpu_interpret_mode_state()
+        mosaic_interpret._clear_shared_memory = _record_and_clear
+        try:
+            with (
+                jax.default_device(cpu),
+                use_abstract_mesh(mesh),
+                pltpu.force_tpu_interpret_mode(
+                    pltpu.InterpretParams(
+                        detect_races=True,
+                        dma_execution_mode="eager",
+                        skip_floating_point_ops=False,
+                        vector_clock_size=128,
+                    )
+                ),
+            ):
+                # Null slot 0 + active slot 4: slots 0..3 and 7 untouched.
+                (conv_a, rec_a), out_a = wrapper.fused_conv1d_gdn(
+                    conv_state=jnp.array(init_conv, copy=True),
+                    recurrent_state=jnp.array(init_rec, copy=True),
+                    state_indices=jnp.array([0, 4], jnp.int32),
+                    seq_lens=jnp.array([5, 5], jnp.int32),
+                    read_offsets=jnp.array([2, 0], jnp.int32),
+                    **common,
+                )
+                (_, _), out_b = wrapper.fused_conv1d_gdn(
+                    conv_state=init_conv.at[2].set(999.0),
+                    recurrent_state=init_rec.at[2].set(999.0),
+                    state_indices=jnp.array([0, 4], jnp.int32),
+                    seq_lens=jnp.array([5, 5], jnp.int32),
+                    read_offsets=jnp.array([2, 0], jnp.int32),
+                    **common,
+                )
+                # Repeated null slots [0, 0] and OOB indices [-1, num_blocks - 1]
+                (conv_tail, rec_tail), _ = wrapper.fused_conv1d_gdn(
+                    conv_state=jnp.array(init_conv, copy=True),
+                    recurrent_state=jnp.array(init_rec, copy=True),
+                    state_indices=jnp.array([-1, num_blocks - 1], jnp.int32),
+                    seq_lens=jnp.array([3, 3], jnp.int32),
+                    read_offsets=jnp.array([0, 0], jnp.int32),
+                    **common,
+                )
+                (conv_zeros, rec_zeros), _ = wrapper.fused_conv1d_gdn(
+                    conv_state=jnp.array(init_conv, copy=True),
+                    recurrent_state=jnp.array(init_rec, copy=True),
+                    state_indices=jnp.array([0, 0], jnp.int32),
+                    seq_lens=jnp.array([3, 3], jnp.int32),
+                    read_offsets=jnp.array([0, 0], jnp.int32),
+                    **common,
+                )
+                jax.block_until_ready(
+                    (
+                        conv_a,
+                        rec_a,
+                        out_a,
+                        out_b,
+                        conv_tail,
+                        rec_tail,
+                        conv_zeros,
+                        rec_zeros,
+                    )
+                )
+        finally:
+            mosaic_interpret._clear_shared_memory = orig_clear
+            pltpu.reset_tpu_interpret_mode_state()
+
+        self.assertFalse(
+            any(races_per_call), f"DMA race per pallas_call: {races_per_call}"
+        )
+        np.testing.assert_array_equal(np.asarray(out_a[:3]), np.asarray(out_b[:3]))
+        for untouched in (0, 1, 2, 3, 7):
+            np.testing.assert_array_equal(
+                np.asarray(conv_a[untouched]), np.asarray(init_conv[untouched])
+            )
+            np.testing.assert_array_equal(
+                np.asarray(rec_a[untouched]), np.asarray(init_rec[untouched])
+            )
+        np.testing.assert_array_equal(
+            np.asarray(conv_tail[:-1]), np.asarray(init_conv[:-1])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(rec_tail[:-1]), np.asarray(init_rec[:-1])
+        )
+        np.testing.assert_array_equal(np.asarray(conv_zeros), np.asarray(init_conv))
+        np.testing.assert_array_equal(np.asarray(rec_zeros), np.asarray(init_rec))
 
 
 if __name__ == "__main__":
