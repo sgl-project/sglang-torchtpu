@@ -1605,6 +1605,9 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.node_normalization import prepare_tpu_environment
 
         prepare_tpu_environment(server_args)
+        from sglang_tpu.patches import apply_tpu_launch_patches
+
+        apply_tpu_launch_patches(tokenizer_worker_num=server_args.tokenizer_worker_num)
 
     def get_follower_serving_context(
         self, server_args: ServerArgs, *, reserved_metrics_socket=None

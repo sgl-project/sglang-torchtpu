@@ -20,8 +20,9 @@ from typing import NamedTuple, Optional
 HOOKS_SOURCE = "sglang_tpu/hooks/__init__.py"
 PATCHES_SOURCE = "sglang_tpu/patches.py"
 
-#: The function init_backend() calls; every function it calls is one patch.
-PATCH_ENTRY = "apply_tpu_patches"
+#: The functions init_backend() and prepare_launch() call; every function
+#: they call is one patch.
+PATCH_ENTRIES = ("apply_tpu_patches", "apply_tpu_launch_patches")
 
 
 class Patch(NamedTuple):
@@ -187,17 +188,20 @@ def collect_patches(repo_root: str) -> list[Patch]:
     tree = _module_tree(repo_root, PATCHES_SOURCE)
     funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     patches = []
-    for stmt in funcs[PATCH_ENTRY].body:
-        if (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Name)
-            and stmt.value.func.id in funcs
-        ):
-            func = funcs[stmt.value.func.id]
-            patches.append(
-                Patch(func.name, _summary(func), _patch_targets(repo_root, func, tree))
-            )
+    for entry in PATCH_ENTRIES:
+        for stmt in funcs[entry].body:
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id in funcs
+            ):
+                func = funcs[stmt.value.func.id]
+                patches.append(
+                    Patch(
+                        func.name, _summary(func), _patch_targets(repo_root, func, tree)
+                    )
+                )
     return patches
 
 
@@ -224,8 +228,9 @@ def collect_hooks(repo_root: str) -> list[Hook]:
 def render_patches(patches: list[Patch]) -> str:
     lines = [
         "## Runtime patches\n",
-        f"{len(patches)} patch function(s), applied in order by `{PATCH_ENTRY}()` from",
-        "`init_backend()`. Each one overwrites code SGLang or torch_tpu owns; the",
+        f"{len(patches)} patch function(s), applied in order by `{PATCH_ENTRIES[0]}()`",
+        f"from `init_backend()` and by `{PATCH_ENTRIES[1]}()` from `prepare_launch()`.",
+        "Each one overwrites code SGLang or torch_tpu owns; the",
         "count goes down as seams land upstream.\n",
         "| # | Patch | Assigns | What it does |",
         "|---|---|---|---|",

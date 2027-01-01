@@ -2,8 +2,9 @@
 """TPU compatibility patches for SGLang.
 
 Ported from https://github.com/vllm-project/vllm-torchtpu/blob/main/src/vllm_torchtpu/platforms/tpu_platform.py.
-Must run in every process (including spawned workers) because
-module-level state is re-initialized on import in spawned processes.
+``apply_tpu_patches`` must run in every process (including spawned workers)
+because module-level state is re-initialized on import in spawned processes;
+``apply_tpu_launch_patches`` runs once, in the launching process.
 All patches are idempotent.
 """
 
@@ -959,6 +960,21 @@ def _patch_host_heap_trim() -> None:
     host_heap_trim.install()
 
 
+def _patch_tokenizer_manager_heap_release(*, tokenizer_worker_num: int) -> None:
+    """Release the tokenizer manager's free heap pages after its warmup freeze.
+
+    Why: a burst of large requests leaves the tokenizer manager's process at the
+    burst's high-water mark, and core runs no TPU code in that process after launch.
+    How: wrap ``TokenizerManager.freeze_gc`` from the launch hook; see
+    ``host_heap_trim.install_tokenizer_manager``.
+    Upstream PR or issue: none yet (post-warmup hook in the tokenizer manager).
+    Remove when: core offers a platform hook after the tokenizer manager's warmup.
+    """
+    from sglang_tpu import host_heap_trim
+
+    host_heap_trim.install_tokenizer_manager(tokenizer_worker_num=tokenizer_worker_num)
+
+
 def _patch_profile_auto() -> None:
     """Arm a staged xprof capture at launch under SGLANG_TPU_ENABLE_PROFILE_AUTO.
 
@@ -1070,3 +1086,11 @@ def apply_tpu_patches() -> None:
     _patch_host_heap_trim()
     _patch_profile_auto()
     _patch_scheduler_reject_unservable_requests()
+
+
+def apply_tpu_launch_patches(*, tokenizer_worker_num: int) -> None:
+    """Install patches in the launching process, from ``prepare_launch``.
+
+    ``apply_tpu_patches`` runs only in scheduler processes.
+    """
+    _patch_tokenizer_manager_heap_release(tokenizer_worker_num=tokenizer_worker_num)

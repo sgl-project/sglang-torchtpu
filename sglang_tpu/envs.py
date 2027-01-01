@@ -44,6 +44,9 @@ class TpuEnvs:
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
     SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC = EnvFloat(0.0)
+    # After warmup, tcmalloc returns each freed span to the OS at once, in the
+    # schedulers and the tokenizer manager's process.
+    SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED = EnvBool(False)
     # Warn once per cpu_export_jax_op op when one input shape exports more than
     # this many static-arg variants (for example one per layer). 0 disables.
     # Diagnostic only (see pallas_export_stats.py).
