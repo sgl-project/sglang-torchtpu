@@ -264,8 +264,6 @@ def config_for(
             "SGLANG_TPU_RPA_ONES_V": "1",
             "SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1",
             "SGLANG_TPU_RPA_TRANSPOSED": "1",
-            # SPTP prefill: 25% of unmasked-tile exp2 rows on the VALU (<= 1 BF16 ULP).
-            "SGLANG_TPU_RPA_VALU_EXP2_UNMASKED": "1",
             # Back off the per-step TP HiCache ack reduce while no rank has a ready ack.
             "SGLANG_HICACHE_QUIET_SYNC_EVERY": "50",
             "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
