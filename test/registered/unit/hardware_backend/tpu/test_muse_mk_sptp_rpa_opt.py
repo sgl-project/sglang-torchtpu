@@ -15,6 +15,7 @@ from jax.experimental.pallas import tpu as pltpu
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.attention.pallas.batched_rpa import (
     configs,
+    kernel,
     schedule,
     transposed,
     transposed_streams,
@@ -224,6 +225,24 @@ def test_exp2_valu_quad_bf16_ref_extreme_clamping(val, expected_clamped):
     )
     assert bool(jnp.all(jnp.isfinite(got)))
     assert bool(jnp.array_equal(got, ref))
+
+
+def test_valu_exp2_unmasked_offload_is_opt_in():
+    """The VALU exp2 offload is not bit-exact vs EUP exp2: off unless the env opts in,
+    and opting in changes the kernel metadata (so compiled kernels never collide)."""
+    env = {
+        k: v for k, v in os.environ.items() if k != "SGLANG_TPU_RPA_VALU_EXP2_UNMASKED"
+    }
+    with patch.dict(os.environ, env, clear=True):
+        off = _muse_cfgs()
+    assert off.serve.transposed_valu_exp2_unmasked is False
+    assert "serve.transposed_valu_exp2_unmasked" not in kernel.get_kernel_metadata(off)
+    with patch.dict(
+        os.environ, {**env, "SGLANG_TPU_RPA_VALU_EXP2_UNMASKED": "1"}, clear=True
+    ):
+        on = _muse_cfgs()
+    assert on.serve.transposed_valu_exp2_unmasked is True
+    assert kernel.get_kernel_metadata(on)["serve.transposed_valu_exp2_unmasked"] == 1
 
 
 if __name__ == "__main__":

@@ -165,6 +165,9 @@ def rpa_configs(
         transposed_kv_loop=use_streams,
         transposed_streams_fused=use_streams,
         transposed_valu_exp2_every=int(valu_every) if use_streams else 0,
+        transposed_valu_exp2_unmasked=bool(
+            tpu_envs.SGLANG_TPU_RPA_VALU_EXP2_UNMASKED.get()
+        ),
         transposed_stream_piece=int(stream_piece) if use_streams else 32,
         guard_new_kv=True,
         skip_zero_roll_stitch=skip_zero_roll_stitch,

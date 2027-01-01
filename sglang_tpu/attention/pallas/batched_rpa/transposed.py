@@ -824,7 +824,8 @@ def tile(
                         mask = jnp.logical_and(mask, diff < window + offset - bq_start)
                     s = jnp.where(mask, s, mask_value)
                 if (
-                    not apply_mask
+                    cfgs.serve.transposed_valu_exp2_unmasked
+                    and not apply_mask
                     and not grouped
                     and kc >= _UNMASKED_EXP2_MIN_KC
                     and kc % _UNMASKED_EXP2_STRIP_ROWS == 0

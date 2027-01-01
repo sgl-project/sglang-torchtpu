@@ -123,6 +123,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "transposed_kv_loop": False,
     "transposed_streams_fused": False,
     "transposed_valu_exp2_every": 0,
+    "transposed_valu_exp2_unmasked": False,
     "transposed_stream_piece": 32,
     "guard_new_kv": False,
     "kv_cache_row0": None,
@@ -190,6 +191,10 @@ class ServingConfigs:
     # With transposed_streams_fused: offload every N-th piece's exp2 from EUP to
     # VALU using a 1-ULP BF16 cubic (0 disables VALU offload).
     transposed_valu_exp2_every: int = 0
+    # Unmasked full-Q transposed tiles (non-streams path): compute 16 of every 64
+    # exp2 rows on the VALU with a BF16 quadratic (<= 1 BF16 ULP from EUP exp2)
+    # to offload the EUP. Not bit-exact vs exp2, so opt-in.
+    transposed_valu_exp2_unmasked: bool = False
     # With transposed_streams_fused: keys per interleaved MXU piece (32 or 64).
     transposed_stream_piece: int = 32
     # SEQ_ALONG_LANE: fetch, stitch and write back new KV only in blocks holding new
