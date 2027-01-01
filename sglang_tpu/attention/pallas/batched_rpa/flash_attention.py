@@ -81,7 +81,9 @@ def flash_attention_qk_softmax(
             dimension_numbers=(([2], [2]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
-    qk = qk.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, s)
+    if not cfgs.serve.float32_softmax_state:
+        qk = qk.astype(cfgs.serve.dtype_out)
+    qk = qk.reshape(b, k_heads, tq, s)
 
     if not fold_sm_scale:
         qk *= score_scale
@@ -246,7 +248,10 @@ def _softmax_stats(
         # The PV matmul produces the row sums (ones rows in V); l is unused.
         b = qk.shape[0]
         return p, alpha_list, m_prev, jnp.stack([l_prev] * b, axis=0), m_next, l_prev
-    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
+    rowsum_dtype = (
+        l_prev.dtype if cfgs.serve.float32_softmax_state else cfgs.serve.dtype_out
+    )
+    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=rowsum_dtype)
 
     l_next_list = []
     for b_idx in range(cfgs.block.batch_size):
@@ -281,6 +286,9 @@ def flash_attention_pv(
     """Flash attention kernel."""
     b, k_heads, tq, s = p.shape
 
+    if cfgs.serve.float32_softmax_state:
+        p = p.astype(cfgs.serve.dtype_out)
+
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]
         pv = lax.dot(
@@ -297,7 +305,9 @@ def flash_attention_pv(
             dimension_numbers=(([2], [1]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
-    pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
+    if not cfgs.serve.float32_softmax_state:
+        pv = pv.astype(cfgs.serve.dtype_out)
+    pv = pv.reshape(b, k_heads, tq, h_size)
 
     if cfgs.serve.scale_v is not None:
         if cfgs.serve.ones_v:

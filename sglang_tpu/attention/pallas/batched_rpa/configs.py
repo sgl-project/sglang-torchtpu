@@ -115,6 +115,7 @@ TOK_TOKENS = 256  # tokens per slice of the token-major store (transposed_out_to
 # ServingConfigs fields added after the shared kernels shipped: left out of the kernel
 # metadata at their defaults, so existing callers keep byte-identical kernels.
 OPT_IN_SERVE_DEFAULTS = {
+    "float32_softmax_state": False,
     "no_max": False,
     "skip_pad_q": False,
     "skip_pad_q_group": 256,
@@ -180,6 +181,9 @@ class ServingConfigs:
     # new-KV pages cannot propagate through 0.0 * NaN. Defaults to True for
     # SEQ_ALONG_LANE and False for HEAD_ALONG_SUBLANE.
     mask_invalid_v: bool | None = None
+    # Carry softmax logits, weights, running max/sum, and accumulator in fp32
+    # while keeping PV matmul in dtype_out (used for DCP/return_lse).
+    float32_softmax_state: bool = False
 
     def __post_init__(self):
         if self.cache_only and self.attention_scope == AttentionScope.FULL:

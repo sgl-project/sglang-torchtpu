@@ -427,13 +427,29 @@ def calculate_block_sizes(
         # Convert to bytes.
         loaded_bq_bytes = loaded_bq_size * q_bytes
         loaded_bkv_bytes = loaded_bkv_size * kv_bytes
-        qk_bytes = qk_size * out_bytes
+        qk_bytes = qk_size * (4 if serve_cfgs.float32_softmax_state else out_bytes)
 
         # Sum up all compute memory usage.
         compute_bytes = loaded_bq_bytes + loaded_bkv_bytes + qk_bytes
 
         # Step 3: Sum up all memory usage.
         total_bytes = buffer_bytes + compute_bytes
+        if serve_cfgs.float32_softmax_state:
+            acc_elems = (
+                bq_sz
+                * model_cfgs.num_kv_heads
+                * aligned_num_q_heads_per_kv_head
+                * aligned_head_dim
+            )
+            total_bytes += acc_elems * (4 - out_bytes)
+            if not high_head_count:
+                lm_elems = (
+                    bq_sz
+                    * model_cfgs.num_kv_heads
+                    * aligned_num_q_heads_per_kv_head
+                    * num_lanes
+                )
+                total_bytes += lm_elems * 2 * (4 - out_bytes)
 
         # Account for batch size.
         total_bytes *= batch_size
@@ -928,12 +944,14 @@ def ragged_paged_attention(
             and attention_sink is None
             and not return_lse
         ),
+        float32_softmax_state=(return_lse or cp_group_size is not None),
         ones_v=(
             envs.SGLANG_TPU_RPA_ONES_V.get()
             and kv_layout == configs.KVLayout.SEQ_ALONG_LANE
             and head_dim <= 64
             and attention_sink is None
             and not return_lse
+            and cp_group_size is None
         ),
         # The transposed tile has only the causal mask of a FULL scope.
         transposed=(

@@ -394,13 +394,19 @@ def cp_lse_ag_out_rs(
     LSEs, rescale the local output to the group-wide softmax in fp32, and
     reduce-scatter across ranks (or all-reduce keeping all heads when
     ``scatter_heads=False``, used by ring-mode PCP where every rank holds every
-    head). ``rs_dtype`` defaults to ``SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE``
-    (``"bf16"``) to halve ICI wire bandwidth while keeping LSE math in fp32.
+    head). When ``scatter_heads=True``, ``rs_dtype`` defaults to
+    ``SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE`` (``"bf16"``) to halve ICI wire
+    bandwidth; when ``scatter_heads=False``, it defaults to ``torch.float32``
+    unless ``SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE`` is explicitly set, so
+    ring-mode all-reduces avoid bf16 rounding across stacked decode layers.
     """
     if world_size == 1:
         return out, lse
     if rs_dtype is None:
-        rs_dtype = _resolve_rs_dtype()
+        if scatter_heads or tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.is_set():
+            rs_dtype = _resolve_rs_dtype()
+        else:
+            rs_dtype = torch.float32
     lse = lse.to(torch.float32).contiguous()
     if _use_native_all_gather():
         lses = group.all_gather(lse.unsqueeze(0), dim=0)

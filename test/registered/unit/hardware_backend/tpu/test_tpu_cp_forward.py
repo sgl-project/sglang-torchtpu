@@ -668,6 +668,73 @@ class TestRingBuckets(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "exceeds the maximum bucket size"):
             self._prepare(0, [64, 96])
 
+    def test_prepare_updates_moe_non_padded_bound_past_ring_gaps(self):
+        """Ring layout reserves page-aligned blocks with -1 gaps, so valid local
+        rows can land at index >= sum(extend_seq_lens). Keeping
+        num_token_non_padded at sum(extend_seq_lens) zeros MoE routing on tail
+        tokens; prepare_tpu_cp_forward_batch must bump it past the last real row.
+        """
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+
+        # Extend lens [2, 2] -> sum(input_ids)=4, while CP=4 page=16 ring places
+        # rank 0's second-request tokens into block indices starting at 32 (-1 gaps
+        # at rows 1..31), so valid local rows reach index 32 (>= 4).
+        extend_lens = [2, 2]
+        n_reqs = len(extend_lens)
+        for enable_bound in (True, False):
+            with self.subTest(enable_bound=enable_bound):
+                orig_glob = torch.tensor(4, dtype=torch.int32) if enable_bound else None
+                orig_loc = torch.tensor(4, dtype=torch.int32) if enable_bound else None
+                batch = ForwardBatch(
+                    forward_mode=ForwardMode.EXTEND,
+                    batch_size=n_reqs,
+                    input_ids=torch.zeros(4, dtype=torch.long),
+                    req_pool_indices=torch.arange(n_reqs, dtype=torch.int32),
+                    seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
+                    out_cache_loc=torch.zeros(4, dtype=torch.int32),
+                    seq_lens_sum=4,
+                    extend_seq_lens_cpu=list(extend_lens),
+                    extend_prefix_lens_cpu=[0, 0],
+                    global_num_token_non_padded=orig_glob,
+                    num_token_non_padded=orig_loc,
+                    global_num_token_non_padded_cpu=4 if enable_bound else None,
+                    attn_cp_metadata=SimpleNamespace(),
+                )
+                with (
+                    patch(
+                        "sglang_tpu.compilation.compiled_forward_shim._pad_batch_fields"
+                    ),
+                    patch(
+                        f"{_CP_FORWARD}.current_platform.pcp_ring_enabled",
+                        return_value=True,
+                    ),
+                    patch(f"{_CP_FORWARD}.get_schedule", return_value=_RING_SCHEDULE),
+                ):
+                    prepare_tpu_cp_forward_batch(
+                        batch,
+                        t_bucketer=Bucketer(name="Token", buckets=[64, 160]),
+                        b_bucketer=Bucketer(name="Bs", buckets=[1, 2, 4]),
+                        extend_bs=None,
+                        cp_size=CP,
+                        cp_rank=0,
+                        device=torch.device("cpu"),
+                    )
+                host = get_tpu_cp_layout(batch).host
+                valid = np.flatnonzero(host.local_rows >= 0)
+                expected = int(valid[-1]) + 1
+                self.assertGreater(expected, 4)
+                if enable_bound:
+                    self.assertEqual(int(batch.global_num_token_non_padded), expected)
+                    self.assertEqual(int(batch.num_token_non_padded), expected)
+                    self.assertEqual(batch.global_num_token_non_padded_cpu, expected)
+                    self.assertIsNot(
+                        batch.global_num_token_non_padded, batch.num_token_non_padded
+                    )
+                else:
+                    self.assertIsNone(batch.global_num_token_non_padded)
+                    self.assertIsNone(batch.num_token_non_padded)
+                    self.assertEqual(batch.global_num_token_non_padded_cpu, expected)
+
 
 class TestRingStrategy(TestTpuZigzagStrategy):
     """Ring mode adds a capacity rule: two page-aligned blocks per request."""

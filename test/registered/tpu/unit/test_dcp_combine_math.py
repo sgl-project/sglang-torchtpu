@@ -528,6 +528,49 @@ class TestAllHeadsLocal(CustomTestCase):
                         torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
                         torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
 
+    def test_all_heads_local_defaults_to_float32_and_honors_override(self):
+        """With scatter_heads=False (ring-mode all-reduce), rs_dtype defaults to
+        fp32 when SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE is unset, and still honors
+        an explicit override."""
+        cp, num_tokens, num_keys = 4, 5, 31
+        scores, values, partials = self._partials(cp, num_tokens, num_keys, seed=29)
+        ref_out, ref_lse = _softmax_over(scores, values, torch.ones_like(scores).bool())
+
+        with patch.dict("os.environ", {}, clear=False):
+            # Ensure the env var is unset so default scatter_heads=False applies.
+            tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.clear()
+            results = _simulate_group(
+                cp,
+                lambda group: cp_lse_ag_out_rs(
+                    partials[group.rank_in_group][0].clone(),
+                    partials[group.rank_in_group][1].clone(),
+                    group,
+                    group.world_size,
+                    _rank_tensor(group.rank_in_group),
+                    scatter_heads=False,
+                ),
+            )
+        for out, lse in results:
+            self.assertEqual(out.dtype, torch.float32)
+            torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("bf16"):
+            bf16_results = _simulate_group(
+                cp,
+                lambda group: cp_lse_ag_out_rs(
+                    partials[group.rank_in_group][0].clone(),
+                    partials[group.rank_in_group][1].clone(),
+                    group,
+                    group.world_size,
+                    _rank_tensor(group.rank_in_group),
+                    scatter_heads=False,
+                ),
+            )
+        for out, _ in bf16_results:
+            self.assertEqual(out.dtype, torch.bfloat16)
+            torch.testing.assert_close(out.float(), ref_out, atol=2e-2, rtol=2e-2)
+
     def test_own_heads_crops_the_merge_to_the_rank_block(self):
         """Ranks holding different heads keep their own block of the merge."""
         cp = 2
