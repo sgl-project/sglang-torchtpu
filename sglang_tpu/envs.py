@@ -979,35 +979,9 @@ class TpuEnvs:
     # smaller ones untouched. -1 = no cap; 0 = every slot rebuilds. Same bits either way.
     SGLANG_TPU_GLM_LOOP_PREFIX_STASH_MIB = EnvInt(-1)
 
-    # With the two-level all-reduce on: TP all-reduces of more rows than it takes,
-    # up to this many, run the flat two-shot Pallas all-reduce
-    # (kernels/twoshot_all_reduce.py: column reduce-scatter + all-gather by remote
-    # DMA, f32 sums); 0 keeps XLA's. Payloads above 1 MiB per rank keep XLA's too.
-    # Not bit-exact with XLA's all-reduce (sum order); the two-shot sum is correctly
-    # rounded.
-    SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS = EnvInt(0)
-    # That all-reduce: the most rows it takes; larger batches keep XLA's all-reduce.
-    SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS = EnvInt(1)
     # Attention DP: after each warmup forward, run the eager sampler on its logits at
     # every live row count (the host-padding warmup is off under attention DP). Opt-in.
     SGLANG_TPU_DP_ATTN_SAMPLING_WARMUP = EnvBool(False)
-
-    # FP8 linear: inputs of at least this many rows are quantized by one Pallas pass
-    # (kernels/fp8_quantize_rows.py) instead of XLA's amax + divide passes; 0 = off.
-    # An input XLA lays out transposed (a bmm output) costs a relayout copy.
-    SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS = EnvInt(0)
-    # Absorbed MLA with an unsharded FP8 o_proj: batches of at least this many tokens
-    # run the w_vc bmm and o_proj's input quantize as one Pallas op (one scale per
-    # token and 8-head group), then o_proj as a Pallas FP8 GEMM; 0 = off.
-    SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS = EnvInt(0)
-    # Most rows that take that kernel; wider batches keep the XLA path.
-    SGLANG_TPU_FP8_LINEAR_SMALL_M_MAX_TOKENS = EnvInt(16)
-    # RMSNorm.forward_native calls of at most this many bf16 rows run as one Pallas
-    # op (kernels/rms_norm_small_m.py) instead of XLA's 2-4 tiny ops; 0 = off.
-    SGLANG_TPU_RMSNORM_SMALL_M_MAX_ROWS = EnvInt(0)
-    # RMSNorm.forward_native with a residual, at least this many rows (0 = off):
-    # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
-    SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
 
     # With the XLA all-to-all and page-sharded latent caches: build the query
     # ([q_nope @ w_kc, rope(q_pe)] zero-padded to 640 lanes per head) in one Pallas
@@ -1016,11 +990,6 @@ class TpuEnvs:
     # Measured only on GLM LoopLM at 2x2x2 (-32 ms per uncached 8192-token chunk at
     # TP16 and EP16), where its recipe turns it on.
     SGLANG_TPU_DSA_TOKEN_SPLIT_FUSED_QUERY = EnvBool(False)
-    # Unsharded sparse MLA (attention DP): batches of at least this many tokens build
-    # the absorbed, roped, padded query in one kernel instead of XLA's bmm, rope,
-    # concat and pad (0: off).
-    SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS = EnvInt(0)
-
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False

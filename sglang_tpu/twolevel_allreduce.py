@@ -47,11 +47,9 @@ _OPS: dict = {}
 _READY = False
 # TP world size the single-host two-shot op was built for; 0 = off. Plain int for Dynamo.
 _TWOSHOT_WORLD = 0
-# Plain int read once: Dynamo traces it as a constant.
-_MAX_ROWS = tpu_envs.SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS.get()
-# Rows above _MAX_ROWS up to this many take the flat two-shot all-reduce
-# (SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS; 0 = off). Read once like _MAX_ROWS.
-_TWOSHOT_MAX_ROWS = tpu_envs.SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS.get()
+# Row-count heuristics for the two-level and flat two-shot Pallas all-reduce.
+_MAX_ROWS = 4
+_TWOSHOT_MAX_ROWS = 48
 # TP world of the registered ops (0 before register()).
 _WORLD = 0
 # Set (while Dynamo traces / Python runs the decode forward) when a tagged
@@ -493,18 +491,6 @@ def _check_ranks_agree(enabled: bool) -> None:
     if len(set(seen)) > 1:
         raise RuntimeError(
             f"SGLANG_TPU_TWOLEVEL_ALLREDUCE_SPLIT_BARRIER differs between ranks: {seen}"
-        )
-    if not enabled:
-        return
-    # So must the row ranges each kernel takes, or ranks would enter different
-    # collectives for the same all-reduce.
-    dist.all_gather_object(
-        seen, (_MAX_ROWS, _TWOSHOT_MAX_ROWS), group=world_group.cpu_group
-    )
-    if len(set(seen)) > 1:
-        raise RuntimeError(
-            "SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS / SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS "
-            f"differ between ranks: {seen}"
         )
 
 

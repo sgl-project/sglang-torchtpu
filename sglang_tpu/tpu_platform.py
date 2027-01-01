@@ -2604,17 +2604,13 @@ class TpuSRTPlatform(SRTPlatform):
                 from sglang_tpu.fp8_linear import register_fp8_linear_small_m_op
 
                 register_fp8_linear_small_m_op()
-            if tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS.get() > 0:
-                from sglang_tpu.fp8_linear import register_fp8_quantize_rows_op
+            from sglang_tpu.fp8_linear import (
+                register_fp8_quantize_rows_op,
+                register_mla_vc_o_proj_ops,
+            )
 
-                register_fp8_quantize_rows_op()
-            if (
-                tpu_envs.SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS.get() > 0
-                or tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS.get() > 0
-            ):
-                from sglang_tpu.fp8_linear import register_mla_vc_o_proj_ops
-
-                register_mla_vc_o_proj_ops()
+            register_fp8_quantize_rows_op()
+            register_mla_vc_o_proj_ops()
             if shared is not None:
                 slice_owner.join(shared, job)
             # Set before registering: importing the model registry imports model_runner,

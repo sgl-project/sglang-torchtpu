@@ -370,11 +370,15 @@ def _quantize_activation_per_row(
     return x_q, x_scale
 
 
+_PALLAS_FP8_LINEAR_MIN_TOKENS = 256
+_MLA_FUSED_VC_O_PROJ_MIN_TOKENS = 1024
+_FP8_LINEAR_SMALL_M_MAX_TOKENS = 64
+
+
 def _pallas_quantize_applies(x_2d: torch.Tensor, weight_dtype: torch.dtype) -> bool:
-    min_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS.get()
     if not (
         _FP8_QUANTIZE_ROWS_READY
-        and 0 < min_tokens <= x_2d.shape[0]
+        and x_2d.shape[0] >= _PALLAS_FP8_LINEAR_MIN_TOKENS
         and x_2d.dtype == torch.bfloat16
         and weight_dtype == torch.float8_e4m3fn
     ):
@@ -387,12 +391,11 @@ def _pallas_quantize_applies(x_2d: torch.Tensor, weight_dtype: torch.dtype) -> b
 def _pallas_gemm_applies(
     x_q: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
 ) -> bool:
-    min_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS.get()
     m, k = x_q.shape
     n = weight.shape[1]
     if not (
         _MLA_VC_O_PROJ_READY
-        and 0 < min_tokens <= m
+        and m >= _PALLAS_FP8_LINEAR_MIN_TOKENS
         and x_q.dtype == torch.float8_e4m3fn
         and weight.dtype == torch.float8_e4m3fn
         and weight_scale.numel() == n
@@ -411,10 +414,9 @@ def fp8_rows_gemm_applies(
     x_2d = x.reshape(-1, x.shape[-1])
     m, k = x_2d.shape
     n = weight.shape[1]
-    min_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_MIN_TOKENS.get()
     if not (
         _MLA_VC_O_PROJ_READY
-        and 0 < min_tokens <= m
+        and m >= _PALLAS_FP8_LINEAR_MIN_TOKENS
         and m % 16 == 0
         and weight_scale.numel() == n
         and _stashed_quantized_input(x, weight.dtype) is None
@@ -534,9 +536,7 @@ def apply_tpu_fp8_linear(
         x_q, x_scale = stashed
     elif _pallas_quantize_applies(x_2d, weight.dtype):
         x_q, x_scale = _FP8_QUANTIZE_ROWS_OP(x_2d)
-        if not pad and (
-            tpu_envs.SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS.get() > 0
-        ):
+        if not pad:
             stash_quantized_input(x, x_q, x_scale)
     else:
         x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
@@ -582,8 +582,11 @@ def mla_vc_o_proj_applies(
 ) -> bool:  # fmt: skip
     """Whether apply_tpu_mla_vc_o_proj takes a ``[tokens, H, lat]`` latent of
     ``dtype`` for this ``w_vc`` / ``o_proj``."""
-    min_tokens = tpu_envs.SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS.get()
-    if not (_MLA_VC_O_PROJ_READY and 0 < min_tokens <= tokens and w_vc is not None):
+    if not (
+        _MLA_VC_O_PROJ_READY
+        and tokens >= _MLA_FUSED_VC_O_PROJ_MIN_TOKENS
+        and w_vc is not None
+    ):
         return False
     heads, _, v = w_vc.shape
     weight = o_proj.weight
@@ -832,8 +835,7 @@ def tpu_w8a8_block_fp8_linear(
 def _small_m_supports(tokens: int, k: int, n: int) -> bool:
     from sglang_tpu.kernels.fp8_linear_small_m import supports
 
-    max_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_SMALL_M_MAX_TOKENS.get()
-    return supports(tokens, k, n, max_tokens=max_tokens)
+    return supports(tokens, k, n, max_tokens=_FP8_LINEAR_SMALL_M_MAX_TOKENS)
 
 
 def _get_fp8_linear_small_m_op() -> Callable:
