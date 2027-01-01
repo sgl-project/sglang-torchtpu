@@ -468,6 +468,23 @@ class TestKpoolIndexerStep(CustomTestCase):
                     self.assertFalse(
                         np.array_equal(np.asarray(merged(sum(slices[1:]))), full)
                     )
+                    # The one-shot slot gather: each rank's slot range from
+                    # it, the slots outside every range left as garbage, merges
+                    # to the same rows.
+                    start, count = np.asarray(kp.context_split_slot_ranges(bounds))
+                    gathered = np.full(slices[0].shape, 0x7F7F7F7F, np.int32)
+                    owned = np.zeros(len(gathered), np.int32)
+                    for rank in range(tp):
+                        mine = slice(start[rank], start[rank] + count[rank])
+                        gathered[mine] = np.asarray(slices[rank])[mine]
+                        owned[mine] += 1
+                        rest = np.ones(len(gathered), bool)
+                        rest[mine] = False
+                        np.testing.assert_array_equal(np.asarray(slices[rank])[rest], 0)
+                    self.assertLessEqual(owned.max(), 1)  # ranges do not overlap
+                    np.testing.assert_array_equal(
+                        np.asarray(merged(jnp.asarray(gathered))), full
+                    )
 
     def test_prefill_raw_cache_matches_the_row_scatter(self):
         # Three requests (mid-page, whole-page, and empty prefix) plus bucket

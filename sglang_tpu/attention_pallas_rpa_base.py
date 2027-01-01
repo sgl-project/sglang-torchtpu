@@ -205,6 +205,10 @@ class PallasForwardMetadata:
     # boundaries of each rank's slice of each request, built by the forward's
     # first indexer layer and shared by the rest.
     context_split_bounds: torch.Tensor | None = None
+    # i32[2, attn_tp]  the slots of the split's packed candidates each rank
+    # fills (context_split_slot_ranges), built with the bounds when the one-shot
+    # slot gather moves them.
+    context_split_ranges: torch.Tensor | None = None
     # Prefill context parallelism using ring attention (SGLANG_TPU_PCP_MODE=ring)
     cp_ring: PcpRingMetadata | None = None
     # Sparse MLA under DCP only: i32[max_num_seqs * pages_per_seq * dcp]  the

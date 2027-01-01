@@ -37,6 +37,7 @@ _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP = None
 _PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP = None
+_PALLAS_DSA_KPOOL_CONTEXT_RANGES_OP = None
 _PALLAS_DSA_KPOOL_CONTEXT_SPLIT_OP = None
 _PALLAS_DSA_KPOOL_CONTEXT_MERGE_OP = None
 
@@ -941,6 +942,44 @@ def build_dsa_kpool_context_bounds_op():
     custom_op.register_fake(_fake_impl)
 
     _PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP = custom_op
+    return custom_op
+
+
+def build_dsa_kpool_context_ranges_op():
+    """Register ``context_split_slot_ranges`` as a torch custom op, once: the
+    slots of the context split's packed candidates that each rank fills (built
+    once per forward, with the bounds)."""
+    global _PALLAS_DSA_KPOOL_CONTEXT_RANGES_OP
+    if _PALLAS_DSA_KPOOL_CONTEXT_RANGES_OP is not None:
+        return _PALLAS_DSA_KPOOL_CONTEXT_RANGES_OP
+
+    import jax  # noqa: F401  (force loud failure if JAX is missing)
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.dsa_kpool_topk import context_split_slot_ranges
+
+    op_name = "sglang_tpu_pallas::dsa_kpool_context_ranges"
+
+    def _wrapped(bounds: jax.Array) -> jax.Array:
+        return context_split_slot_ranges(bounds)
+
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped, name=f"jax_{op_name}", warn_deprecated=False
+    )
+
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
+    def custom_op(bounds: torch.Tensor) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            return jax_kernel(bounds)
+
+    def _fake_impl(bounds: torch.Tensor):
+        return torch.empty(
+            (2, bounds.shape[0] - 1), dtype=torch.int32, device=bounds.device
+        )
+
+    custom_op.register_fake(_fake_impl)
+
+    _PALLAS_DSA_KPOOL_CONTEXT_RANGES_OP = custom_op
     return custom_op
 
 

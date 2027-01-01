@@ -217,7 +217,7 @@ class TestVerifyContextSplitOp(CustomTestCase):
 
     cu_q_lens = torch.arange(0, 49, 4, dtype=torch.int32)  # 12 slots x 4 rows
 
-    def _backend(self, dcp=1):
+    def _backend(self, dcp=1, ranges_op=None):
         packed = torch.ones(12 + 8 - 1, 4, 2, 512, dtype=torch.int32)
         backend = SimpleNamespace(
             _idx_split_group=SimpleNamespace(
@@ -235,6 +235,7 @@ class TestVerifyContextSplitOp(CustomTestCase):
                 MagicMock(return_value=packed),
                 MagicMock(return_value="rows"),
             ),
+            _kpool_context_ranges_op=ranges_op,
             forward_metadata=SimpleNamespace(
                 kv_lens="kv_lens",
                 page_indices="page_indices",
@@ -243,6 +244,7 @@ class TestVerifyContextSplitOp(CustomTestCase):
                 decode_query_size=4,
                 segments="all",
                 context_split_bounds=None,
+                context_split_ranges=None,
             ),
             token_to_kv_pool=SimpleNamespace(
                 get_index_key_cache=lambda layer_id: f"index{layer_id}",
@@ -255,6 +257,7 @@ class TestVerifyContextSplitOp(CustomTestCase):
             "_context_split_applies",
             "_indexer_split_rows",
             "_index_topk_kpool_context_split",
+            "_gather_context_slices",
         ):
             setattr(
                 backend,
@@ -309,6 +312,29 @@ class TestVerifyContextSplitOp(CustomTestCase):
         )
         # Verify rows are not also split by rows.
         self.assertEqual(backend._indexer_split_rows(None, 48), 0)
+
+    def test_world_group_gathers_each_ranks_slots(self):
+        # An attention-TP group that spans the world moves the packed slots
+        # with the one-shot slot gather, not the all-reduce; the ranks' slot
+        # ranges are built once per forward from the bounds.
+        ranges_op = MagicMock(return_value="ranges")
+        backend = self._backend(ranges_op=ranges_op)
+        _, split_op, merge_op = backend._kpool_context_ops
+        with patch(
+            "sglang_tpu.oneshot_collectives.oneshot_slot_gather",
+            side_effect=lambda t, ranges, rank_input, world_size: 2 * t,
+        ) as gather:
+            self.assertEqual(self._layer(backend, 2), "rows")
+            self.assertEqual(self._layer(backend, 5), "rows")
+        ranges_op.assert_called_once_with("bounds")
+        backend._idx_split_group.all_reduce.assert_not_called()
+        args, kwargs = gather.call_args
+        self.assertIs(args[0], split_op.return_value)
+        self.assertEqual(args[1], "ranges")
+        self.assertEqual(kwargs["rank_input"].tolist(), [3])
+        self.assertEqual(kwargs["world_size"], 8)
+        merged = merge_op.call_args.args[0]
+        self.assertTrue(torch.equal(merged, 2 * split_op.return_value))
 
     def test_dcp_keeps_the_row_split(self):
         self.assertFalse(self._backend(dcp=8)._context_split_applies(48))

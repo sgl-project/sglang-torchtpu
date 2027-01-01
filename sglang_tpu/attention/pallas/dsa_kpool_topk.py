@@ -644,6 +644,24 @@ def context_split_bounds(
     return jnp.clip(rel, 0, pages[None, :]).astype(jnp.int32)
 
 
+def context_split_slot_ranges(
+    bounds: jax.Array,  # i32[num_ranks + 1, max_num_seqs]; context_split_bounds
+) -> jax.Array:  # i32[2, num_ranks]
+    """The slots of the packed candidates each rank's
+    ``kpool_score_context_slice`` output fills (slot ``i + r`` for rank ``r``'s
+    slice of request ``i``): its first slot, then its slot count (0 for none).
+    A rank's run covers consecutive requests and the next rank's run starts at
+    or after its last one, so the ranges of two ranks never overlap."""
+    num_ranks, num_seqs = bounds.shape[0] - 1, bounds.shape[1]
+    covered = bounds[1:] > bounds[:-1]  # [R, S]
+    seq = jnp.arange(num_seqs, dtype=jnp.int32)[None, :]
+    first = jnp.min(jnp.where(covered, seq, num_seqs), axis=1)
+    last = jnp.max(jnp.where(covered, seq, -1), axis=1)
+    count = jnp.maximum(last - first + 1, 0)
+    start = jnp.where(count > 0, first + jnp.arange(num_ranks, dtype=jnp.int32), 0)
+    return jnp.stack([start, count]).astype(jnp.int32)
+
+
 def kpool_score_context_slice(
     query: jax.Array,  # bf16[num_tokens, n_heads, d]; wq_b(q_lora), not rotated
     head_weights: jax.Array,  # f32[num_tokens, n_heads]
@@ -674,7 +692,8 @@ def kpool_score_context_slice(
     Rows come ``decode_query_size`` per request (verify, draft extend). Slot
     ``i + rank`` of the output holds this rank's slice of request ``i``: pool
     ids + 1 (0 for none) and their f32 score bits; every other slot is 0, so
-    an all-reduce (sum) of the ranks' outputs holds every slice.
+    an all-reduce (sum) of the ranks' outputs holds every slice, and so does
+    a gather of each rank's slots from it (context_split_slot_ranges).
     """
     num_tokens = query.shape[0]
     num_seqs = kv_lens.shape[0]
@@ -742,7 +761,7 @@ def kpool_score_context_slice(
 
 
 def kpool_merge_context_slices(
-    packed: jax.Array,  # i32[max_num_seqs + num_ranks - 1, dqs, 2, n_pick]; summed
+    packed: jax.Array,  # i32[max_num_seqs + num_ranks - 1, dqs, 2, n_pick]; gathered
     bounds: jax.Array,  # i32[num_ranks + 1, max_num_seqs]
     kv_lens: jax.Array,  # i32[max_num_seqs]
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
@@ -753,7 +772,8 @@ def kpool_merge_context_slices(
     out_width: int = 0,
 ) -> jax.Array:  # i32[num_tokens, max(out_width, topk + kpool - 1)]
     """The token rows of an unsplit ``kpool_score_step`` from the ranks'
-    summed ``kpool_score_context_slice`` outputs.
+    ``kpool_score_context_slice`` outputs, summed or gathered rank by rank
+    (context_split_slot_ranges): only the slots of covered slices are read.
 
     Each row's candidates are laid out rank after rank, and the ranks' slices
     of a request follow its pages in order, so candidate columns ascend with

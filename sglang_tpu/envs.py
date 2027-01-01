@@ -140,6 +140,10 @@ class TpuEnvs:
     # indexer expands only the rank's own picked pools). Plain and pooled DSA
     # prefill batches of the per-query kernel; attention TP must span the world.
     SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT = EnvBool(False)
+    # The pooled indexer's context split moves each rank's candidates to every
+    # rank with a one-shot Pallas gather (kernels/oneshot_slot_gather.py) when
+    # attention TP spans the world; off: the XLA all-reduce of the padded buffer.
+    SGLANG_TPU_DSA_CONTEXT_SPLIT_ONESHOT_GATHER = EnvBool(True)
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)

@@ -62,6 +62,7 @@ from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_split_op,
     build_dsa_kpool_context_bounds_op,
     build_dsa_kpool_context_merge_op,
+    build_dsa_kpool_context_ranges_op,
     build_dsa_kpool_expand_op,
     build_dsa_kpool_expand_window_op,
     build_dsa_kpool_topk_context_split_op,
@@ -454,6 +455,15 @@ def _dcp_seed_select_only(
     return select
 
 
+def _group_spans_world_in_rank_order(group, attn_tp_rank: int) -> bool:
+    """Whether the attention-TP group is the whole world with TP rank = global
+    rank: the one-shot Pallas collectives address peers by mesh position, which
+    is the global rank (get_pallas_mesh is rank-aligned)."""
+    import torch.distributed as dist
+
+    return group.world_size == dist.get_world_size() and attn_tp_rank == dist.get_rank()
+
+
 def _split_pool(pool):
     """The TPU split MLA pool behind a hybrid linear-attention model's pool."""
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -626,18 +636,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._attn_split_world = 0
         if not tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.get():
             return
-        import torch.distributed as dist
-
         from sglang.srt.runtime_context import get_parallel
 
-        # The all-to-all addresses peers by mesh position, which is the global
-        # rank (get_pallas_mesh is rank-aligned): the attention-TP group must be
-        # the whole world, in order.
-        world = dist.get_world_size()
-        if (
-            self._idx_split_group is None
-            or self._idx_split_size != world
-            or get_parallel().attn_tp_rank != dist.get_rank()
+        if self._idx_split_group is None or not _group_spans_world_in_rank_order(
+            self._idx_split_group, get_parallel().attn_tp_rank
         ):
             raise RuntimeError(
                 "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT needs the DSA indexer "
@@ -652,6 +654,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
 
+        world = self._idx_split_size
         get_oneshot_all_to_all_op(world)  # build before torch.compile traces
         if self._kpool > 1:
             self._kpool_expand_window_op = build_dsa_kpool_expand_window_op()
@@ -730,6 +733,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._index_topk_split_op = None
         self._kpool_expand_op = None
         self._kpool_context_ops = None
+        self._kpool_context_ranges_op = None
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
@@ -760,6 +764,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 build_dsa_kpool_topk_context_split_op(),
                 build_dsa_kpool_context_merge_op(),
             )
+            if tpu_envs.SGLANG_TPU_DSA_CONTEXT_SPLIT_ONESHOT_GATHER.get() and (
+                _group_spans_world_in_rank_order(group, parallel.attn_tp_rank)
+            ):
+                from sglang_tpu.oneshot_collectives import get_oneshot_slot_gather_op
+
+                get_oneshot_slot_gather_op(group.world_size)  # build before tracing
+                self._kpool_context_ranges_op = build_dsa_kpool_context_ranges_op()
         else:
             self._index_topk_split_op = build_dsa_index_topk_split_op()
 
@@ -1392,8 +1403,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         (``context_split_bounds``), and each rank scores every row against its
         run only, so the ranks' scoring work is even however the context is
         spread over the requests, and one long request is shared by all of
-        them. An int32 all-reduce gathers each slice's best pools and their
-        scores, and the merge picks, per row, the pools an unsplit call picks.
+        them. Each slice's best pools and their scores reach every rank, and
+        the merge picks, per row, the pools an unsplit call picks.
         """
         from sglang.srt.layers.dp_attention import _rank_tensor
 
@@ -1431,7 +1442,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             raw_ring_pages_cnt,
             metadata.decode_query_size,
         )  # i32[max_num_seqs + attn_tp - 1, decode_query_size, 2, topk // kpool]
-        packed = self._idx_split_group.all_reduce(packed)
+        packed = self._gather_context_slices(packed, bounds, rank)
         return merge_op(
             packed,
             bounds,
@@ -1441,6 +1452,27 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._topk,
             kpool,
             self._kpool_width,
+        )
+
+    def _gather_context_slices(
+        self, packed: torch.Tensor, bounds: torch.Tensor, rank: torch.Tensor
+    ) -> torch.Tensor:
+        """Every rank's slices of the packed candidates on every rank: each
+        rank's slots straight from it, in one hop, when the attention-TP group
+        is the whole world (the XLA all-reduce of the 0-padded buffers is
+        latency-bound at these sizes); else that all-reduce."""
+        # The gather moves whole [rows, 128] tiles of each slot.
+        if self._kpool_context_ranges_op is None or packed[0].numel() % 128:
+            return self._idx_split_group.all_reduce(packed)
+        from sglang_tpu.oneshot_collectives import oneshot_slot_gather
+
+        metadata = self.forward_metadata
+        ranges = metadata.context_split_ranges
+        if ranges is None:
+            ranges = self._kpool_context_ranges_op(bounds)
+            metadata.context_split_ranges = ranges
+        return oneshot_slot_gather(
+            packed, ranges, rank_input=rank, world_size=self._idx_split_size
         )
 
     def _index_topk_kpool_dcp(
