@@ -59,6 +59,7 @@ from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
     kpool_slice_cuts,
     merge_dcp_topk,
     merge_dcp_topk_threshold,
+    take_rows_sc,
 )
 from sglang_tpu.attention.pallas.dsa_kpool_topk import (
     kpool_expand_rows,
@@ -598,6 +599,33 @@ class TestThresholdMergeTies(CustomTestCase):
         scores = -np.abs(rng.standard_normal((_DCP, self._ROWS, self._K)))
         valid = rng.random(scores.shape) > 0.9
         self._check(scores.astype(np.float32), valid)
+
+
+class TestTakeRowsSc(CustomTestCase):
+    """take_rows_sc, merge_dcp_topk's SparseCore row take, equals
+    take_along_axis with -1 at negative slots, for row counts that do not
+    fill the last wave of subcores."""
+
+    def _check(self, rows, n, k):
+        rng = np.random.default_rng(rows)
+        table = rng.integers(-1, 1 << 20, size=(rows, n), dtype=np.int32)
+        slots = np.sort(rng.integers(0, n, size=(rows, k)), axis=1).astype(np.int32)
+        slots[:, k - k // 4 :] = -1  # a -1 suffix, as the top-k writes short rows
+        slots[rows // 2] = -1  # an empty row
+        want = np.where(
+            slots >= 0, np.take_along_axis(table, np.maximum(slots, 0), axis=1), -1
+        )
+        got = np.asarray(take_rows_sc(jnp.asarray(table), jnp.asarray(slots)))
+        np.testing.assert_array_equal(got, want)
+
+    def test_prefill_rows(self):
+        self._check(4096, 4096, 512)
+
+    def test_partial_wave(self):
+        self._check(37, 4096, 512)
+
+    def test_narrow_rows(self):
+        self._check(8, 256, 64)
 
 
 class TestKpoolShardedIndex(CustomTestCase):

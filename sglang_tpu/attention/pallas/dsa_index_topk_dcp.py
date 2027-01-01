@@ -22,9 +22,15 @@ global top-k an unsharded indexer would:
 Adapted from the sparse MLA DCP stack of sglang-torchtpu (s/2243).
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.attention.pallas.dsa_index_topk import (
     _NUM_KV_PAGES_PER_BLOCK,
@@ -198,8 +204,99 @@ def merge_dcp_topk(
         row_lengths=jnp.full((num_tokens,), dcp_size * topk, dtype=jnp.int32),
         write_empty_rows=True,
     )
-    merged = jnp.take_along_axis(indices, jnp.maximum(slots, 0), axis=1)
-    return jnp.where(slots >= 0, merged, -1)
+    return take_rows_sc(indices, slots)
+
+
+def _take_rows_body(
+    table_hbm,  # i32[padded_b * n]
+    slots_hbm,  # i32[padded_b * k]
+    out_hbm,  # i32[padded_b * k]
+    *,
+    n: int,
+    k: int,
+    num_waves: int,
+    lanes: int,
+    num_subcores: int,
+    num_workers: int,
+):
+    worker = lax.axis_index("core") * num_subcores + lax.axis_index("subcore")
+
+    def pipeline_step(table_vmem, slots_vmem, out_vmem):
+        def take(i):
+            slot = slots_vmem[pl.ds(i * lanes, lanes)]
+            value = plsc.load_gather(table_vmem, [jnp.clip(slot, 0, n - 1)])
+            out_vmem[pl.ds(i * lanes, lanes)] = jnp.where(slot >= 0, value, -1)
+
+        plsc.parallel_loop(0, k // lanes, unroll=8)(take)
+
+    buffers = 1 if num_waves == 1 else 2
+
+    def row_spec(width):
+        return pl.BlockSpec(
+            (width,),
+            lambda w: (w * num_workers + worker,),
+            pipeline_mode=pl.Buffered(buffers),
+        )
+
+    pltpu.emit_pipeline(
+        pipeline_step,
+        grid=(num_waves,),
+        in_specs=(row_spec(n), row_spec(k)),
+        out_specs=row_spec(k),
+    )(table_hbm, slots_hbm, out_hbm)
+
+
+def take_rows_sc(
+    table: jax.Array,  # i32[b, n]
+    slots: jax.Array,  # i32[b, k]; column of each pick, -1 for none
+) -> jax.Array:  # i32[b, k]
+    """``table[r, slots[r, j]]`` (``-1`` where the slot is negative) on the
+    SparseCore, one row per vector subcore at a time.
+
+    The TensorCore lowers this take_along_axis to a serial element gather when
+    the SparseCore gather offload is off (the served LIBTPU_INIT_ARGS): about
+    14 ns per element, 30 ms for a 4096-token prefill's [4096, 512] picks.
+    """
+    b, n = table.shape
+    k = slots.shape[1]
+    sc = pltpu.get_tpu_info().sparse_core
+    if sc is None:
+        raise NotImplementedError("SparseCore is not available")
+    lanes = sc.num_lanes
+    if n % lanes or k % lanes:
+        raise ValueError(f"row widths {n} and {k} must be multiples of {lanes}")
+    num_workers = sc.num_cores * sc.num_subcores
+    num_waves = -(-b // num_workers)
+    padded_b = num_waves * num_workers
+    table = table.astype(jnp.int32)
+    slots = slots.astype(jnp.int32)
+    if padded_b > b:
+        table = jnp.pad(table, ((0, padded_b - b), (0, 0)))
+        slots = jnp.pad(slots, ((0, padded_b - b), (0, 0)), constant_values=-1)
+    mesh = plsc.VectorSubcoreMesh(
+        num_cores=sc.num_cores,
+        num_subcores=sc.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+    out = pl.kernel(
+        functools.partial(
+            _take_rows_body,
+            n=n,
+            k=k,
+            num_waves=num_waves,
+            lanes=lanes,
+            num_subcores=sc.num_subcores,
+            num_workers=num_workers,
+        ),
+        out_type=jax.ShapeDtypeStruct((padded_b * k,), jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True, needs_layout_passes=False
+        ),
+        mesh=mesh,
+        name=f"sc_take_rows_b{b}_n{n}_k{k}",
+    )(table.reshape(-1), slots.reshape(-1))
+    return out.reshape(padded_b, k)[:b]
 
 
 def _sortable_u32(score_bits: jax.Array) -> jax.Array:
