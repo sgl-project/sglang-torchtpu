@@ -661,11 +661,39 @@ def _pad_tensor(t: torch.Tensor, target_size: int, *, dim: int = 0) -> torch.Ten
     return F.pad(t, padding)
 
 
+def _fill_relabeled_decode_track_seqlens(forward_batch: Any) -> bool:
+    """Give a decode batch relabeled as EXTEND the seqlens its graph traced.
+
+    With DP attention a decode rank runs as 1-token extends while a peer
+    extends, keeping its decode tracking plan, which has no seqlens. The EXTEND
+    graphs were traced with them (_add_dummy_mamba_tracking), and
+    mamba_track_aligned_lens never reads them for a decode-origin row, so the
+    warmup's host zeros are inert. Returns whether it filled the field.
+    """
+    original = getattr(forward_batch, "_original_forward_mode", None)
+    mode = forward_batch.forward_mode
+    if (
+        original is None
+        or not original.is_decode()
+        or not mode.is_extend()
+        or mode.is_target_verify()
+        or getattr(forward_batch, "mamba_track_seqlens", None) is not None
+    ):
+        return False
+    indices = getattr(forward_batch, "mamba_track_indices", None)
+    if not isinstance(indices, torch.Tensor):
+        return False
+    # The scheduler builds tracking on the host as int64 (schedule_batch).
+    forward_batch.mamba_track_seqlens = torch.zeros(indices.shape[0], dtype=torch.int64)
+    return True
+
+
 def _pad_mamba_tracking(forward_batch: Any, pad_b: int) -> None:
     """Upload scheduler-owned tracking metadata only at the bucketed shape."""
     originals = getattr(forward_batch, "_tpu_mamba_tracking_cpu", None)
     if originals is None:
         originals = {}
+    filled_seqlens = _fill_relabeled_decode_track_seqlens(forward_batch)
     for field in _MAMBA_TRACK_FIELDS:
         val = getattr(forward_batch, field, None)
         if not isinstance(val, torch.Tensor):
@@ -683,6 +711,9 @@ def _pad_mamba_tracking(forward_batch: Any, pad_b: int) -> None:
             # Already-padded inputs make repeated preparation harmless. Never
             # hide an early upload by reading it back or padding it on TPU.
             raise ValueError("TPU Mamba tracking metadata must be padded on CPU")
+    if filled_seqlens:
+        # The unpad restores the scheduler's None, not the stand-in.
+        originals["mamba_track_seqlens"] = None
     forward_batch._tpu_mamba_tracking_cpu = originals
 
 

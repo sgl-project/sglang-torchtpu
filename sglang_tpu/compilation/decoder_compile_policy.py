@@ -1531,6 +1531,21 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 rows, dtype=pool_dtype, device=device
             )
             forward_batch.req_pool_indices_cpu = torch.zeros(rows, dtype=pool_dtype)
+        self._add_dp_idle_mamba_tracking(forward_batch, bs=rows)
+
+    def _add_dp_idle_mamba_tracking(
+        self, forward_batch: ForwardBatch, *, bs: int
+    ) -> None:
+        """Give an idle DP rank's dummy rows the warmup's all-False tracking plan.
+
+        The scheduler's idle batch carries none, but the compiled graphs were
+        traced with one (_add_dummy_mamba_tracking), so the direct_compile
+        guard would reject mamba_track_indices=None.
+        """
+        if forward_batch.mamba_track_indices is None:
+            self._add_dummy_mamba_tracking(
+                forward_batch, bs=bs, mode=forward_batch.forward_mode
+            )
 
     def materialize_dp_idle_extend(
         self, forward_batch: ForwardBatch, num_tokens: int
@@ -1597,6 +1612,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             if isinstance(forward_batch.req_pool_indices_cpu, torch.Tensor):
                 forward_batch.req_pool_indices_cpu = torch.zeros(1, dtype=pool_dtype)
+        self._add_dp_idle_mamba_tracking(forward_batch, bs=1)
         return True
 
     def set_recompilation_checker(self, checker: Any, model_label: str = "") -> None:

@@ -547,6 +547,93 @@ class TestPadForwardBatchInputs(CustomTestCase):
         for name, value in original.items():
             torch.testing.assert_close(getattr(fb, name), value)
 
+    def _relabeled_decode_batch(self, real_b=3):
+        # prepare_mlp_sync_batch's decode-rows-as-1-token-extend arm: decode
+        # tracking plan (indices + mask), no seqlens, extend lengths of 1.
+        fb = _forward_batch(real_t=real_b, real_b=real_b, mode="extend")
+        fb._original_forward_mode = ForwardMode.DECODE
+        fb.extend_seq_lens = torch.ones(real_b, dtype=torch.int32)
+        fb.extend_prefix_lens = (fb.seq_lens - 1).to(torch.int32)
+        fb.mamba_track_indices = torch.arange(7, 7 + real_b, dtype=torch.int64)
+        fb.mamba_track_mask = torch.ones(real_b, dtype=torch.bool)
+        fb.mamba_track_seqlens = None
+        return fb
+
+    def test_relabeled_decode_gets_traced_track_seqlens(self):
+        fb = self._relabeled_decode_batch()
+        indices, mask = fb.mamba_track_indices, fb.mamba_track_mask
+        q, b = _pad_forward_batch_inputs(
+            fb, _bucketer("Token", [16, 64]), _bucketer("Bs", [1, 4])
+        )
+        seqlens = fb.mamba_track_seqlens
+        self.assertIsInstance(seqlens, torch.Tensor)
+        self.assertEqual(seqlens.dtype, torch.int64)
+        self.assertEqual(seqlens.tolist(), [0, 0, 0, 0])
+        self.assertEqual(fb.mamba_track_indices.shape[0], 4)
+        _restore_forward_batch_inputs(fb, q, b)
+        self.assertIsNone(fb.mamba_track_seqlens)
+        torch.testing.assert_close(fb.mamba_track_indices, indices)
+        torch.testing.assert_close(fb.mamba_track_mask, mask)
+
+    def test_track_seqlens_stand_in_is_inert_for_decode_rows(self):
+        # The GDN backend's only reader: decode-origin rows track whole rows.
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=3,
+            input_ids=torch.zeros(3, dtype=torch.int64),
+            req_pool_indices=torch.zeros(3, dtype=torch.int64),
+            seq_lens=torch.tensor([256, 300, 512]),
+            out_cache_loc=torch.zeros(3, dtype=torch.int64),
+            seq_lens_sum=1068,
+        )
+        fb._original_forward_mode = ForwardMode.DECODE
+        fb.mamba_track_mask = torch.tensor([True, False, True])
+        fb.extend_seq_lens = torch.ones(3, dtype=torch.int32)
+        fb.extend_prefix_lens = (fb.seq_lens - 1).to(torch.int32)
+        expected = fb.mamba_track_aligned_lens()
+        fb.mamba_track_seqlens = torch.zeros(3, dtype=torch.int64)
+        torch.testing.assert_close(fb.mamba_track_aligned_lens(), expected)
+        self.assertEqual(expected.tolist(), [1, 1, 1])
+
+    def test_track_seqlens_left_alone_outside_the_decode_relabel(self):
+        # A true extend always carries scheduler seqlens; a missing one must
+        # still reach the direct_compile guard, not be papered over. Idle and
+        # plain decode batches keep the upstream None (decode graphs trace None).
+        cases = {
+            "extend": (None, "extend"),
+            "idle_as_extend": (ForwardMode.IDLE, "extend"),
+            "decode": (None, "decode"),
+            "verify": (ForwardMode.DECODE, "target_verify"),
+        }
+        for name, (original, mode) in cases.items():
+            with self.subTest(name):
+                fb = self._relabeled_decode_batch()
+                fb.forward_mode = _ForwardModeMock(mode)
+                if mode == "decode":
+                    fb.extend_seq_lens = fb.extend_prefix_lens = None
+                    fb.extend_seq_lens_cpu = fb.extend_prefix_lens_cpu = None
+                    fb.extend_logprob_start_lens_cpu = None
+                fb._original_forward_mode = original
+                if mode == "target_verify":
+                    fb.spec_info = SimpleNamespace(
+                        num_tokens_per_req=1, hidden_states=None
+                    )
+                _pad_forward_batch_inputs(
+                    fb, _bucketer("Token", [16, 64]), _bucketer("Bs", [1, 4])
+                )
+                self.assertIsNone(fb.mamba_track_seqlens)
+
+    def test_existing_track_seqlens_kept(self):
+        fb = self._relabeled_decode_batch()
+        stale = _t(64, 0, 128, dtype=torch.int64)
+        fb.mamba_track_seqlens = stale
+        q, b = _pad_forward_batch_inputs(
+            fb, _bucketer("Token", [16, 64]), _bucketer("Bs", [1, 4])
+        )
+        self.assertEqual(fb.mamba_track_seqlens.tolist(), [64, 0, 128, 0])
+        _restore_forward_batch_inputs(fb, q, b)
+        torch.testing.assert_close(fb.mamba_track_seqlens, stale)
+
     def test_extend_batch_cap_does_not_exceed_token_ceiling(self):
         fb = _forward_batch(real_t=4, real_b=2, mode="extend")
         _pad_forward_batch_inputs(
