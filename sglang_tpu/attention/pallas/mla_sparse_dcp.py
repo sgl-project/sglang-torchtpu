@@ -41,6 +41,10 @@ from sglang_tpu.attention.pallas.mla_sparse_fused import (
 )
 
 _MATMUL_COUNT_MAX_WIDTH = 4096
+# Tokens per gather + attention launch of the owned-rows (trimmed) pass: each
+# launch is one SparseCore gather and one MLA grid with a fixed cost, and its
+# gather holds only owned_width rows per token.
+_OWNED_ROWS_CHUNK_TOKENS = 256
 _SC_SCAN_UNROLL = 8
 # On narrow widths (W <= 256) with large batches (T > 64), TensorCore
 # compact_left beats SparseCore because 8 shift stages stay cache-resident
@@ -376,7 +380,7 @@ def sparse_mla_attention_dcp(
             sm_scale=sm_scale,
             k_scale=k_scale,
             width=owned_width,
-            chunk=chunk,
+            chunk=math.gcd(_OWNED_ROWS_CHUNK_TOKENS, num_tokens),
             gather_rope=not zero_rope,
         )
     else:

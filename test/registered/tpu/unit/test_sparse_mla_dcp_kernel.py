@@ -385,6 +385,24 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             owned_width=128,
         )
 
+    def test_extend_owned_width_in_256_token_chunks(self):
+        # A 512-token bucket runs the owned-rows pass in 256-token chunks; the
+        # second chunk mixes both requests' tokens, whose owned counts differ,
+        # and owned_width 128 sends most rows through overflow passes.
+        ext_q = [384, 128]
+        layout = _Layout(ext_q)
+        caches = self._make_caches(layout, zero_rope=True)
+        self._step(
+            layout,
+            caches,
+            ext_q,
+            ext_q,
+            is_decode=False,
+            seed=12,
+            zero_rope=True,
+            owned_width=128,
+        )
+
     def test_dcp_topk_compact_tc_matches_localize_topk(self):
         self.assertTrue(
             dcp_topk_compact_tc_supported(
