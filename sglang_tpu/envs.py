@@ -1009,6 +1009,11 @@ class TpuEnvs:
     # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
     SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
 
+    # Speculative decode: keep the draft worker on the target's TP/DP placement.
+    SGLANG_TPU_DRAFT_TARGET_PLACEMENT = EnvBool(False)
+    # Attention DP greedy decode: shard the LM head + argmax across DP ranks.
+    SGLANG_TPU_DP_GREEDY_LM_HEAD = EnvBool(False)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
