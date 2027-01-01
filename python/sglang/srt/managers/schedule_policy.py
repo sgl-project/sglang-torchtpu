@@ -724,6 +724,24 @@ class SchedulePolicy:
             reserved += charge
         return reserved, None
 
+    def has_single_pass_request(
+        self, waiting_queue: Iterable[Req], budget: Optional[int], rematched: Set[str]
+    ) -> bool:
+        """Whether a waiting request's uncached prefill fits one prefill batch
+        of `budget` tokens. A request that does not fit by its last match is
+        matched again once per `rematched` (rids, reset by the caller at each
+        prefill batch): one that arrived since the last prefill batch has not
+        been matched, and an agentic turn is mostly cached prefix."""
+        if budget is None:
+            return False
+        for req in waiting_queue:
+            if self._shortest_prefill_work(req) > budget and req.rid not in rematched:
+                rematched.add(req.rid)
+                match_kv_cache(req, self.tree_cache)
+            if self._shortest_prefill_work(req) <= budget:
+                return True
+        return False
+
     def ranks_ahead_of_chunk(
         self, req: Req, chunked_req: Req, processed_tokens: int
     ) -> bool:

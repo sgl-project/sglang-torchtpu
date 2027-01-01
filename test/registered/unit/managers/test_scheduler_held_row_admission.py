@@ -109,6 +109,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         s.yielded_chunked_reqs = IndexedReqList(ListKind.CHUNK_YIELDED)
         s.prefill_chunk_yield_depth = 0
+        s._single_pass_prefill = False
         move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
@@ -384,6 +385,67 @@ class TestSetAsidePromptKeepsItsPlace(CustomTestCase):
         self.assertEqual(built.exception.args[0], [holder, shorter])
         self.assertEqual(list(s.waiting_queue), [longer])
         self.assertEqual(list(s.yielded_chunked_reqs), [set_aside])
+
+
+class _SinglePassAdder(_Adder):
+    """Admits whole prompts up to the pass budget; the chunk must not run."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rem_chunk_tokens = 4096
+
+    def add_chunked_req(self, req):
+        raise AssertionError("a single-pass batch runs no chunk")
+
+    def add_one_req(
+        self, req, has_chunked_req, truncation_align_size, chunk_tokens_cap=None
+    ):
+        # A prompt needing a chunk would start a second chunked prefill.
+        if not has_chunked_req or len(req.origin_input_ids) > self.rem_chunk_tokens:
+            return AddReqResult.OTHER
+        self.rem_chunk_tokens -= len(req.origin_input_ids)
+        self.can_run_list.append(req)
+        return AddReqResult.CONTINUE
+
+
+class TestSinglePassBatchDuringChunkInterval(CustomTestCase):
+    _scheduler = TestHeldRowAdmission._scheduler
+
+    def test_whole_prompts_run_without_the_chunk(self):
+        running = [_Req(holds_row=True)]
+        holder = _Req(holds_row=True)
+        short, long = _Req(holds_row=False), _Req(holds_row=False)
+        short.origin_input_ids, long.origin_input_ids = [0] * 1000, [0] * 9000
+        long.kv.holds_mamba = False
+        s = self._scheduler(
+            DisaggregationMode.NULL, running, holder, [short, long], _SinglePassAdder
+        )
+        s.prefill_chunk_yield_depth = 4
+        s._chunk_yield_refused_rid = None
+        s._single_pass_prefill = True
+        built = []
+
+        def capture(can_run_list, *args, chunked_req=None, **kwargs):
+            built.append(chunked_req)
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as batch:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=running),
+                )
+
+        self.assertEqual(batch.exception.args[0], [short])
+        # The batch does not name the chunked prompt it leaves out.
+        self.assertEqual(built, [None])
+        self.assertIs(s.chunked_req, holder)
+        self.assertEqual(list(s.waiting_queue), [long])
+        s.policy.shortest_prefill_chunk_blocker.assert_not_called()
 
 
 class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):

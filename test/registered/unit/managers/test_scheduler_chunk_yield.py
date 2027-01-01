@@ -31,6 +31,7 @@ def _scheduler(*, depth: int, blocker=None) -> Scheduler:
     empty_request_lists(s)
     s.prefill_chunk_yield_depth = depth
     s._chunk_yield_refused_rid = None
+    s._single_pass_prefill = False
     s.page_size = PAGE
     s.processed_tokens_counter = 0
     s.policy = MagicMock()

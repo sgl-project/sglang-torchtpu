@@ -1512,10 +1512,20 @@ class Scheduler(
         self.prefill_decode_interval_chunked = (
             get_schedule().prefill_decode_interval_chunked
         )
+        self.prefill_decode_interval_chunked_admit_rounds = (
+            get_schedule().prefill_decode_interval_chunked_admit_rounds
+        )
         # The interval the last extend armed: rounds deferred count from it.
         self._prefill_decode_interval_armed = self.prefill_decode_interval
         self._prefill_decode_interval_chunked_armed = False
         self._prefill_decode_interval_remaining = 0
+        # Decode rounds deferred since the last prefill batch.
+        self._rounds_since_prefill = 0
+        # Waiting rids re-matched since the last prefill batch.
+        self._rematched_since_prefill: Set[str] = set()
+        # The prefill batch being built runs no chunk: the chunked interval let
+        # it through for prompts that fit one batch whole.
+        self._single_pass_prefill = False
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
@@ -1609,9 +1619,36 @@ class Scheduler(
         if small_batch_ready or (nothing_decodes and not keep_cadence):
             self._prefill_decode_interval_remaining = 0
             return False
+        if self._chunk_interval_admits_single_pass(rounds_deferred):
+            self._single_pass_prefill = True
+            return False
 
-        self._prefill_decode_interval_remaining -= 1
+        self._count_deferred_round()
         return True
+
+    def _count_deferred_round(self) -> None:
+        self._prefill_decode_interval_remaining -= 1
+        self._rounds_since_prefill += 1
+
+    def _chunk_interval_admits_single_pass(self, rounds_deferred: int) -> bool:
+        """Whether this round of a chunked interval runs a prefill batch for
+        waiting prompts that fit one batch whole, once the plain interval and
+        --prefill-decode-interval-chunked-admit-rounds rounds have run. The
+        chunked prompt's next chunk still waits out the interval."""
+        admit_rounds = self.prefill_decode_interval_chunked_admit_rounds
+        return (
+            admit_rounds > 0
+            and self._prefill_decode_interval_chunked_armed
+            # A prompt still mid-prefill keeps admission from starting another.
+            and (self.chunked_req is not None or len(self.yielded_chunked_reqs) > 0)
+            and rounds_deferred >= self.prefill_decode_interval
+            and self._rounds_since_prefill >= admit_rounds
+            and self.policy.has_single_pass_request(
+                self.waiting_queue,
+                self.chunked_prefill_size,
+                self._rematched_since_prefill,
+            )
+        )
 
     def _negotiate_prefill_delayer_while_deferring(self) -> None:
         # A DP peer below prefill_decode_interval_min_bs stops deferring sooner and
@@ -1642,12 +1679,18 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
+            self._rounds_since_prefill = 0
+            self._rematched_since_prefill.clear()
+            if self._single_pass_prefill:
+                # It ran no chunk: the chunked interval keeps counting.
+                self._single_pass_prefill = False
+                return
             interval = self.prefill_decode_interval
-            # The batch prefilled a chunk of a prompt that has more to come.
+            # The batch prefilled a chunk of a prompt that has more to come,
+            # in the chunk slot or set aside from it.
             self._prefill_decode_interval_chunked_armed = (
-                self.chunked_req is not None
-                and self.prefill_decode_interval_chunked > 0
-            )
+                self.chunked_req is not None or len(self.yielded_chunked_reqs) > 0
+            ) and self.prefill_decode_interval_chunked > 0
             if self._prefill_decode_interval_chunked_armed:
                 interval += self.prefill_decode_interval_chunked
             self._prefill_decode_interval_armed = interval
@@ -4889,6 +4932,7 @@ class Scheduler(
         req = self.chunked_req
         if (
             req is None
+            or self._single_pass_prefill
             or len(self.yielded_chunked_reqs) >= self.prefill_chunk_yield_depth
         ):
             return None
@@ -4932,6 +4976,10 @@ class Scheduler(
             prefill_delayer_single_pass=prefill_delayer_single_pass,
             running_batch=running_batch,
         )
+        if self._single_pass_prefill and ret is None:
+            # Nothing fit after all: this round decodes as a deferred one.
+            self._single_pass_prefill = False
+            self._count_deferred_round()
 
         if self.prefill_delayer:
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
@@ -5139,6 +5187,10 @@ class Scheduler(
         yielded_for = self._maybe_yield_chunked_req(adder)
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
+        if resumed_req is not None and self._single_pass_prefill:
+            # Left out; has_chunked_req still keeps any admitted prompt from
+            # starting a second chunked prefill.
+            resumed_req = None
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             adder.chunked_req_limit = self.policy.continuing_chunk_limit(
@@ -5154,7 +5206,7 @@ class Scheduler(
         # add_chunked_req parks a next chunk that does not fit: it returns the
         # request without adding it to the batch.
         memory_blocked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            resumed_req is not None and resumed_req not in adder.can_run_list
         )
 
         if self.enable_lora:
@@ -5188,9 +5240,7 @@ class Scheduler(
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
         # so no batch carries a chunked request it does not run.
-        chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
-        )
+        chunk_parked = resumed_req is not None and resumed_req not in adder.can_run_list
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
@@ -5422,7 +5472,7 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=self.chunked_req if self.chunked_req in can_run_set else None,
         )
 
         # A parked chunked request runs no chunk in this batch.
@@ -5463,7 +5513,9 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    self.chunked_req.extend_len
+                    if self.chunked_req in can_run_set
+                    else 0
                 ),
             ),
         )

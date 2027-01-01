@@ -896,6 +896,16 @@ def validate_prefill_decode_interval(server_args: Any):
             "--prefill-decode-interval-chunked is not supported with "
             "data-parallel attention."
         )
+    admit_rounds = cfg.prefill_decode_interval_chunked_admit_rounds
+    if admit_rounds < 0:
+        raise ValueError(
+            "--prefill-decode-interval-chunked-admit-rounds must be non-negative."
+        )
+    if admit_rounds > 0 and cfg.prefill_decode_interval_chunked == 0:
+        raise ValueError(
+            "--prefill-decode-interval-chunked-admit-rounds needs "
+            "--prefill-decode-interval-chunked > 0."
+        )
 
 
 def validate_prefill_chunk_yield(server_args: Any):

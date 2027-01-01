@@ -396,6 +396,31 @@ class TestShortestPrefillFirst(CustomTestCase):
                     )
                 )
 
+    def test_single_pass_request_is_found_by_its_cached_prefix(self):
+        turn = self.make_req("turn", 512, cached=100000)
+        turn.num_matched_prefix_tokens = 0  # arrived since the last match
+        cold = self.make_req("cold", 9000)
+        rematched = set()
+
+        def match(req, tree_cache):
+            req.num_matched_prefix_tokens = 100000 if req is turn else 0
+
+        with patch(
+            "sglang.srt.managers.schedule_policy.match_kv_cache", side_effect=match
+        ) as matched:
+            self.assertFalse(
+                self.policy.has_single_pass_request([cold], 4096, rematched)
+            )
+            self.assertTrue(
+                self.policy.has_single_pass_request([cold, turn], 4096, rematched)
+            )
+        # Each request is matched again once until the caller resets the set.
+        self.assertEqual(
+            [c.args[0].rid for c in matched.call_args_list], ["cold", "turn"]
+        )
+        self.assertEqual(rematched, {"cold", "turn"})
+        self.assertFalse(self.policy.has_single_pass_request([turn], None, set()))
+
     def test_ranks_ahead_of_chunk_compares_remaining_prefill(self):
         continuation = self.make_req("continuation", 16384, cached=8192)
         continuation.prefix_len = 16384

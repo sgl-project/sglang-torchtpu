@@ -26,8 +26,10 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
+    move,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.test.scheduler_test_utils import FakeReq
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
@@ -39,14 +41,26 @@ def _make_scheduler(
     require_mlp_sync: bool = False,
     below_min_bs: int = 0,
     chunked: int = 0,
+    admit_rounds: int = 0,
+    single_pass_waiting: bool = False,
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler.prefill_decode_interval_chunked = chunked
+    scheduler.prefill_decode_interval_chunked_admit_rounds = admit_rounds
     scheduler._prefill_decode_interval_armed = interval
     scheduler._prefill_decode_interval_chunked_armed = False
     scheduler._prefill_decode_interval_remaining = 0
+    scheduler._rounds_since_prefill = 0
+    scheduler._single_pass_prefill = False
+    scheduler._rematched_since_prefill = set()
     scheduler.chunked_reqs = []
+    scheduler.yielded_chunked_reqs = []
+    scheduler.waiting_queue = []
+    scheduler.chunked_prefill_size = 4096
+    scheduler.policy = SimpleNamespace(
+        has_single_pass_request=lambda waiting, budget, rematched: single_pass_waiting
+    )
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.prefill_decode_interval_below_min_bs = below_min_bs
     scheduler.require_mlp_sync = require_mlp_sync
@@ -215,6 +229,126 @@ class TestPrefillDecodeIntervalChunked(unittest.TestCase):
         self._arm_after_chunk(scheduler, prompt_continues=True)
 
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
+
+
+class TestChunkedIntervalAdmitsSinglePass(unittest.TestCase):
+    def _chunked(self, **kwargs) -> Scheduler:
+        scheduler = _make_scheduler(min_bs=0, **kwargs)
+        scheduler.chunked_reqs = [SimpleNamespace()]
+        _arm(scheduler)
+        return scheduler
+
+    def test_single_pass_batch_runs_after_admit_rounds_and_keeps_the_interval(self):
+        scheduler = self._chunked(
+            interval=0, chunked=6, admit_rounds=2, single_pass_waiting=True
+        )
+        running = _make_running_batch(4)
+
+        self.assertEqual(_deferred_rounds(scheduler, running), 2)
+        self.assertTrue(scheduler._single_pass_prefill)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
+        # The single-pass batch leaves the chunked interval running.
+        scheduler._rematched_since_prefill.add("waiting")
+        _arm(scheduler)
+        self.assertEqual(scheduler._rematched_since_prefill, set())
+        self.assertFalse(scheduler._single_pass_prefill)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
+        self.assertEqual(_deferred_rounds(scheduler, running), 2)
+        self.assertTrue(scheduler._single_pass_prefill)
+
+    def test_chunk_waits_out_the_interval_without_a_single_pass_request(self):
+        scheduler = self._chunked(interval=0, chunked=6, admit_rounds=1)
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 6)
+        self.assertFalse(scheduler._single_pass_prefill)
+
+    def test_plain_interval_rounds_run_before_a_single_pass_batch(self):
+        scheduler = self._chunked(
+            interval=3, chunked=3, admit_rounds=1, single_pass_waiting=True
+        )
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 3)
+        self.assertTrue(scheduler._single_pass_prefill)
+
+    @parameterized.expand([("off", 0, True, 5), ("after_a_last_chunk", 1, False, 2)])
+    def test_no_single_pass_batch(self, _, admit_rounds, prompt_continues, rounds):
+        scheduler = _make_scheduler(
+            interval=2,
+            min_bs=0,
+            chunked=3,
+            admit_rounds=admit_rounds,
+            single_pass_waiting=True,
+        )
+        scheduler.chunked_reqs = [SimpleNamespace()] if prompt_continues else []
+        _arm(scheduler)
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), rounds)
+        self.assertFalse(scheduler._single_pass_prefill)
+
+    def test_no_single_pass_batch_once_no_prompt_is_mid_prefill(self):
+        scheduler = self._chunked(
+            interval=0, chunked=3, admit_rounds=1, single_pass_waiting=True
+        )
+        # The chunked prompt was aborted mid-interval.
+        scheduler.chunked_reqs = []
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 3)
+        self.assertFalse(scheduler._single_pass_prefill)
+
+    def test_set_aside_prompt_arms_the_chunked_interval(self):
+        scheduler = _make_scheduler(interval=0, min_bs=0, chunked=3)
+        scheduler.yielded_chunked_reqs = [SimpleNamespace()]
+        _arm(scheduler)
+
+        self.assertEqual(_deferred_rounds(scheduler, _make_running_batch(4)), 3)
+
+    def test_single_pass_round_that_admits_nothing_counts_as_deferred(self):
+        scheduler = self._chunked(
+            interval=0, chunked=4, admit_rounds=1, single_pass_waiting=True
+        )
+        self.assertTrue(scheduler._should_defer_prefill(_make_running_batch(4)))
+        running = _DecodingBatch(4)
+        scheduler.scheduler_stage_metrics = None
+        scheduler.disaggregation_mode = DisaggregationMode.NULL
+        scheduler.process_pending_chunked_abort = Mock()
+        scheduler._process_hicache_events = Mock()
+        scheduler.dllm_config = None
+        scheduler.enable_hisparse = False
+        scheduler.invariant_checker = Mock()
+        scheduler.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        scheduler.tree_cache = Mock()
+        scheduler.prefill_delayer = None
+        scheduler._get_new_batch_prefill_raw = Mock(
+            side_effect=lambda prefill_delayer_single_pass, running_batch: (
+                None,
+                running_batch,
+            )
+        )
+        scheduler.update_running_batch = lambda batch: batch
+        scheduler.dp_attn_adapter = Mock()
+        scheduler.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = (
+            lambda b, **_: b
+        )
+        scheduler.dp_attn_adapter.maybe_convert_decode_to_extend.side_effect = (
+            lambda b: b
+        )
+        scheduler.ngram_embedding_manager = Mock()
+        scheduler.ngram_embedding_manager.prepare_for_forward.side_effect = (
+            lambda b, **_: b
+        )
+        # Between two chunks, its last chunk already stashed.
+        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        move(
+            [FakeReq(rid="chunked", extend_end=0, prefix_len=0)], scheduler.chunked_reqs
+        )
+
+        plan = scheduler.get_next_batch_to_run(running, None)
+
+        self.assertIs(plan.batch_to_run, running)
+        scheduler._get_new_batch_prefill_raw.assert_called_once()
+        self.assertFalse(scheduler._single_pass_prefill)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 2)
+        self.assertEqual(scheduler._rounds_since_prefill, 2)
 
 
 class _CpuGroup:

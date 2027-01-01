@@ -599,5 +599,6 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_state_ratio",
     "prefill_decode_interval_chunked",
     "prefill_chunk_yield_depth",
+    "prefill_decode_interval_chunked_admit_rounds",
 )
 # fmt: on

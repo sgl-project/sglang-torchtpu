@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, call, patch
 
 import msgspec
 import msgspec.structs
+from parameterized import parameterized
 
 import sglang.srt.server_args as server_args_module
 from sglang.srt.arg_groups import (
@@ -943,6 +944,35 @@ class TestPrepareServerArgs(CustomTestCase):
                 tp_size=2,
                 attn_dp_size=2,
                 prefill_decode_interval_chunked=4,
+            ).resolve_once()
+
+    def test_prefill_decode_interval_chunked_admit_rounds(self):
+        self.assertEqual(
+            ServerArgs(
+                model_path="dummy",
+                prefill_decode_interval_chunked=16,
+                prefill_decode_interval_chunked_admit_rounds=1,
+            ).prefill_decode_interval_chunked_admit_rounds,
+            1,
+        )
+
+    @parameterized.expand(
+        [
+            (-1, "--prefill-decode-interval-chunked-admit-rounds must be non-negative"),
+            (
+                1,
+                "--prefill-decode-interval-chunked-admit-rounds needs "
+                "--prefill-decode-interval-chunked > 0",
+            ),
+        ]
+    )
+    def test_invalid_prefill_decode_interval_chunked_admit_rounds(
+        self, admit_rounds, message
+    ):
+        with self.assertRaisesRegex(ValueError, message):
+            ServerArgs(
+                model_path="dummy",
+                prefill_decode_interval_chunked_admit_rounds=admit_rounds,
             ).resolve_once()
 
     def test_prefill_chunk_yield_depth(self):

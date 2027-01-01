@@ -78,6 +78,10 @@ class Schedule(msgspec.Struct):
         int,
         "The number of decode rounds added to --prefill-decode-interval after a prefill batch that leaves a prompt with more chunks to prefill. Without it, a long uncached prompt prefills its chunks at the pace of a short one, and with --prefill-decode-interval 0 back to back while every running request waits. The batch-size rules of --prefill-decode-interval apply; with nothing decoding the next chunk runs at once. Not supported with data-parallel attention. Set to 0 to disable.",
     ] = 0
+    prefill_decode_interval_chunked_admit_rounds: A[
+        int,
+        "During the decode rounds --prefill-decode-interval-chunked adds after a chunk, run a prefill batch for waiting prompts whose whole uncached prefill fits one batch once the --prefill-decode-interval rounds and this many rounds since the last prefill batch have run; the chunked prompt's next chunk still waits out the interval's decode rounds, one scheduler round later per such batch. Without it, a short prompt that arrives during a chunked prefill waits for the interval to end. Requires --prefill-decode-interval-chunked > 0. 0 disables.",
+    ] = 0
     enable_dynamic_chunking: A[
         bool,
         "Enable dynamic chunk size adjustment for pipeline parallelism. When enabled, chunk sizes are dynamically calculated based on fitted function to maintain consistent execution time across chunks.",
