@@ -945,6 +945,40 @@ class TestPrepareServerArgs(CustomTestCase):
                 prefill_decode_interval_chunked=4,
             ).resolve_once()
 
+    def test_prefill_chunk_yield_depth(self):
+        spf = {"model_path": "dummy", "schedule_policy": "shortest-prefill-first"}
+        self.assertEqual(ServerArgs(model_path="dummy").prefill_chunk_yield_depth, 0)
+        self.assertEqual(
+            ServerArgs(**spf, prefill_chunk_yield_depth=2).prefill_chunk_yield_depth, 2
+        )
+        for kwargs, message in [
+            (
+                {**spf, "prefill_chunk_yield_depth": -1},
+                "--prefill-chunk-yield-depth must be non-negative",
+            ),
+            (
+                {"model_path": "dummy", "prefill_chunk_yield_depth": 1},
+                "--prefill-chunk-yield-depth requires --schedule-policy "
+                "shortest-prefill-first",
+            ),
+            (
+                {**spf, "prefill_chunk_yield_depth": 1, "pp_size": 2},
+                "not supported with pipeline parallelism",
+            ),
+            (
+                {
+                    **spf,
+                    "prefill_chunk_yield_depth": 1,
+                    "tp_size": 2,
+                    "attn_dp_size": 2,
+                },
+                "not supported with data-parallel attention",
+            ),
+        ]:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaisesRegex(ValueError, message):
+                    ServerArgs(**kwargs).resolve_once()
+
     def test_sampling_mask_max_tokens(self):
         self.assertEqual(ServerArgs(model_path="dummy").sampling_mask_max_tokens, 4096)
         self.assertEqual(

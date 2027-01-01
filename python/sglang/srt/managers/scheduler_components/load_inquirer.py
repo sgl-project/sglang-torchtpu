@@ -62,7 +62,7 @@ class SchedulerLoadInquirer:
         """Get the total number of tokens pending prefill.
 
         This includes tokens from waiting queue requests plus remaining tokens
-        from the currently chunked request.
+        from the currently chunked request and the ones set aside from its slot.
 
         Args:
             chunk_deduct: extra tokens to subtract from the chunked request's
@@ -76,7 +76,13 @@ class SchedulerLoadInquirer:
         if self.get_chunked_req() is not None:
             req = self.get_chunked_req()
             num_pending_tokens += req.seqlen - req.prefix_len - chunk_deduct
+        num_pending_tokens += self._yielded_chunk_tokens()
         return num_pending_tokens
+
+    def _yielded_chunk_tokens(self) -> int:
+        """Prefill left on the prompts set aside from the chunk slot."""
+        yielded = self.get_request_lists().get(ListKind.CHUNK_YIELDED, ())
+        return sum(max(0, req.seqlen - req.prefix_len) for req in yielded)
 
     def get_num_waiting_uncached_tokens(self) -> int:
         """Estimate input tokens waiting for prefill compute."""
@@ -103,6 +109,7 @@ class SchedulerLoadInquirer:
         cr = self.get_chunked_req()
         if cr is not None:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
+        num_tokens += self._yielded_chunk_tokens()
         return num_tokens
 
     def get_loads(self) -> LoadSnapshot:

@@ -1522,6 +1522,10 @@ class Scheduler(
         self.prefill_decode_interval_below_min_bs = (
             get_schedule().prefill_decode_interval_below_min_bs
         )
+        self.prefill_chunk_yield_depth = get_schedule().prefill_chunk_yield_depth
+        # The rid of the waiting request the last yield was for when admission
+        # did not take it: no yield for it again until one succeeds.
+        self._chunk_yield_refused_rid: Optional[str] = None
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1539,6 +1543,9 @@ class Scheduler(
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
+        self.yielded_chunked_reqs = IndexedReqList(
+            ListKind.CHUNK_YIELDED, abort=self._abort_yielded_chunked
+        )
         self._pending_chunked_abort_req = None
         # TPU drain votes use list positions, so entries must match across TP/CP.
         self._deferred_chunked_sender_aborts: list[Req] = []
@@ -4537,6 +4544,12 @@ class Scheduler(
             self.abort_request(AbortReq(rid=req.rid))
             return
 
+        self._abort_chunk_holder(req)
+        self._pending_chunked_abort_req = None
+
+    def _abort_chunk_holder(self, req: Req) -> None:
+        """Abort a request between two chunks of its prefill: in the chunk slot
+        or set aside from it."""
         reason = req.discard_output_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
         req.time_stats.trace_ctx.abort(abort_info={"reason": reason.message})
@@ -4565,7 +4578,6 @@ class Scheduler(
             if all(held is not req for held in pending):
                 pending.append(req)
 
-        self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
 
     def _defer_aborted_page_release(self, sender) -> bool:
@@ -4864,6 +4876,38 @@ class Scheduler(
 
         return res
 
+    def _resume_yielded_chunked_req(self) -> None:
+        """Give a free chunk slot back to the prompt set aside last."""
+        if self.chunked_req is None and len(self.yielded_chunked_reqs) > 0:
+            move([self.yielded_chunked_reqs[0]], self.chunked_reqs)
+
+    def _maybe_yield_chunked_req(self, adder: PrefillAdder) -> Optional[Req]:
+        """Set the chunked request aside, keeping its KV, when a waiting request
+        ranks ahead of it but cannot share its next pass: that request then
+        takes the chunk slot through admission. Returns the request it stepped
+        aside for, or None."""
+        req = self.chunked_req
+        if (
+            req is None
+            or len(self.yielded_chunked_reqs) >= self.prefill_chunk_yield_depth
+        ):
+            return None
+        blocker = self.policy.shortest_prefill_chunk_blocker(
+            req,
+            self.waiting_queue,
+            adder.rem_chunk_tokens or 0,
+            self.page_size,
+            processed_tokens=self.processed_tokens_counter,
+        )
+        # A request admission refused once (memory, LoRA, a pending prefetch)
+        # is not yielded for again until a yield succeeds: each refusal costs
+        # the displaced prompt a pass, and a refusal tends to repeat.
+        if blocker is None or blocker.rid == self._chunk_yield_refused_rid:
+            return None
+        move([req], self.yielded_chunked_reqs, at=0)
+        self._chunk_yield_refused_rid = None
+        return blocker
+
     def _dynamic_first_chunk_cap(self, req: Req) -> Optional[int]:
         # Predicted first-chunk size for a request behind a cached prefix, or None.
         if self.dynamic_chunk_sizer is None:
@@ -4967,6 +5011,7 @@ class Scheduler(
         if self.enable_priority_preemption or self.is_hybrid_swa:
             # Reset batch_is_full to try preemption with a prefill adder.
             running_batch.batch_is_full = False
+        self._resume_yielded_chunked_req()
         if running_batch.is_empty():
             # An empty batch has no request left to leave, and only a leaving
             # request clears the flag elsewhere, so admission would stay shut.
@@ -5091,6 +5136,7 @@ class Scheduler(
             **adder_kwargs,
         )
 
+        yielded_for = self._maybe_yield_chunked_req(adder)
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
@@ -5160,6 +5206,15 @@ class Scheduler(
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+                break
+            # While a prompt is set aside, only prompts that rank ahead of it
+            # are admitted: after its yield, and when the slot frees at the
+            # holder's last chunk, where a longer prompt would otherwise start.
+            if len(self.yielded_chunked_reqs) > 0 and not (
+                self.policy.ranks_ahead_of_chunk(
+                    req, self.yielded_chunked_reqs[0], self.processed_tokens_counter
+                )
+            ):
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
@@ -5302,6 +5357,10 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+        if yielded_for is not None and yielded_for not in adder.can_run_list:
+            # The prompt set aside takes the slot back next pass; it steps
+            # aside again only for another request.
+            self._chunk_yield_refused_rid = yielded_for.rid
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5494,6 +5553,7 @@ class Scheduler(
             ListKind.WAITING: self.waiting_queue,
             ListKind.GRAMMAR: self.grammar_manager.grammar_queue,
             ListKind.CHUNKED: self.chunked_reqs,
+            ListKind.CHUNK_YIELDED: self.yielded_chunked_reqs,
             ListKind.PREFILL_LAUNCHED: self.prefill_launched_reqs,
             ListKind.DECODING: self.running_reqs,
         }
@@ -5523,14 +5583,15 @@ class Scheduler(
         return lists
 
     def still_in_batch(self, req: Req) -> bool:
-        """Whether `req` is still in the batch: in running, prefill_launched or
-        chunked. A step's result commits only on the rows still in the batch; a
-        request that left (finished, retracted, aborted) since the step launched is
-        skipped."""
+        """Whether `req` is still in the batch: in running, prefill_launched,
+        chunked or set aside from the chunk slot. A step's result commits only on
+        the rows still in the batch; a request that left (finished, retracted,
+        aborted) since the step launched is skipped."""
         return (
             req in self.running_reqs
             or req in self.prefill_launched_reqs
             or req in self.chunked_reqs
+            or req in self.yielded_chunked_reqs
         )
 
     def _on_step_launch(self, batch: ScheduleBatch) -> Optional[ForwardLaunch]:
@@ -6583,7 +6644,7 @@ class Scheduler(
 
         lists = self.request_lists()
         if for_health_check:
-            busy_lists = {ListKind.CHUNKED, ListKind.WAITING}
+            busy_lists = {ListKind.CHUNKED, ListKind.CHUNK_YIELDED, ListKind.WAITING}
             if not self.pause_state.paused:
                 busy_lists.add(ListKind.PD_RETRACTED)
         else:
@@ -7009,6 +7070,14 @@ class Scheduler(
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req
 
+    def _abort_yielded_chunked(self, recv_req: AbortReq) -> None:
+        """Abort the set-aside chunked requests it names. Unlike the chunk slot,
+        the schedule being built never holds them, so no deferral is needed; a
+        chunk one launched earlier is skipped as a row no longer in the batch."""
+        for req in list(self.yielded_chunked_reqs):
+            if recv_req.matches(req.rid):
+                self._abort_chunk_holder(req)
+
     def abort_request(self, recv_req: AbortReq):
         # Abort requests still waiting for encoder embeddings (EPD language-only)
         if self.mm_receiver is not None:
@@ -7110,6 +7179,7 @@ class Scheduler(
             and self.disaggregation_mode != DisaggregationMode.PREFILL
         ):
             retract_reqs.append(self.chunked_req)
+        retract_reqs += [r for r in self.yielded_chunked_reqs if not r.finished()]
 
         if self.hisparse_coordinator is not None:
             # Only a running loop moves a staged request on;

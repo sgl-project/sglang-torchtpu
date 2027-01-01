@@ -898,6 +898,37 @@ def validate_prefill_decode_interval(server_args: Any):
         )
 
 
+def validate_prefill_chunk_yield(server_args: Any):
+    cfg = resolving_view(server_args)
+    depth = cfg.prefill_chunk_yield_depth
+    if depth < 0:
+        raise ValueError("--prefill-chunk-yield-depth must be non-negative.")
+    if depth == 0:
+        return
+    if cfg.schedule_policy != "shortest-prefill-first":
+        raise ValueError(
+            "--prefill-chunk-yield-depth requires "
+            "--schedule-policy shortest-prefill-first, which ranks a waiting "
+            "prompt against the one being chunked."
+        )
+    # A set-aside prompt keeps its KV outside the chunk slot. A disaggregated
+    # prefill streams a chunked prompt's KV as it goes, pipeline stages share
+    # one chunked prompt across micro-batches, and DP attention ranks each
+    # chunk their own prompts: none of them expect a second prompt mid-chunk.
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            "--prefill-chunk-yield-depth is not supported with PD disaggregation."
+        )
+    if cfg.pp_size > 1:
+        raise ValueError(
+            "--prefill-chunk-yield-depth is not supported with pipeline parallelism."
+        )
+    if attn_dp_enabled_of(cfg):
+        raise ValueError(
+            "--prefill-chunk-yield-depth is not supported with data-parallel attention."
+        )
+
+
 def default_unset_prefill_decode_interval(server_args: Any):
     """Leave Qwen3-VL Hopper free to pick 22; everyone else stays disabled."""
     from sglang.srt.arg_groups.overrides import declare_resolution

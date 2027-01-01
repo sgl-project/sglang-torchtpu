@@ -91,6 +91,9 @@ def empty_request_lists(scheduler: Scheduler) -> None:
     scheduler.chunked_reqs = IndexedReqList(
         ListKind.CHUNKED, abort=scheduler._abort_chunked
     )
+    scheduler.yielded_chunked_reqs = IndexedReqList(
+        ListKind.CHUNK_YIELDED, abort=scheduler._abort_yielded_chunked
+    )
     scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
     scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
     scheduler.disagg_prefill_bootstrap_queue = None

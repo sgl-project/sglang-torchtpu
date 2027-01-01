@@ -107,6 +107,8 @@ class TestHeldRowAdmission(CustomTestCase):
         s.waiting_queue = IndexedReqList(ListKind.WAITING)
         move(waiting, s.waiting_queue)
         s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.yielded_chunked_reqs = IndexedReqList(ListKind.CHUNK_YIELDED)
+        s.prefill_chunk_yield_depth = 0
         move([final_chunk], s.chunked_reqs)
         s.min_free_slots_delayer = None
         s.invariant_checker = Mock()
@@ -257,6 +259,131 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertIs(s.chunked_req, parked)
         self.assertEqual(list(s.waiting_queue), [waiting])
+
+
+class _RefusingAdder(_Adder):
+    """Has no memory for any waiting request."""
+
+    def add_one_req(
+        self, req, has_chunked_req, truncation_align_size, chunk_tokens_cap=None
+    ):
+        return AddReqResult.NO_TOKEN
+
+    def batch_is_full_after_rejection(self, req):
+        return False
+
+
+class TestChunkYieldAdmission(CustomTestCase):
+    """After a chunked prompt steps aside, its slot goes only to waiting requests
+    that rank ahead of it."""
+
+    _scheduler = TestHeldRowAdmission._scheduler
+
+    def _yield_pass(self, adder_class=_Adder):
+        running = [_Req(holds_row=True)]
+        giant = _Req(holds_row=True)
+        blocker, longer = _Req(holds_row=False), _Req(holds_row=False)
+        blocker.rid = "blocker"
+        # What a pass that does not admit a request undoes of its match.
+        blocker.kv.holds_mamba = False
+        s = self._scheduler(
+            DisaggregationMode.NULL, running, giant, [blocker, longer], adder_class
+        )
+        s.prefill_chunk_yield_depth = 1
+        s._chunk_yield_refused_rid = None
+        s.policy.shortest_prefill_chunk_blocker.return_value = blocker
+        s.policy.ranks_ahead_of_chunk = lambda req, chunked, processed: (
+            req is blocker and chunked is giant
+        )
+        s.is_hybrid_swa = False
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            try:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=running),
+                )
+                admitted = []
+            except _BatchBuilt as built:
+                admitted = built.args[0]
+        return s, admitted, giant, blocker
+
+    def test_slot_goes_to_the_request_ahead_not_the_one_behind(self):
+        s, admitted, giant, blocker = self._yield_pass()
+
+        self.assertEqual(admitted, [blocker])
+        self.assertEqual(list(s.yielded_chunked_reqs), [giant])
+        self.assertIsNone(s._chunk_yield_refused_rid)
+
+    def test_a_request_not_admitted_is_not_yielded_for_again(self):
+        s, admitted, giant, blocker = self._yield_pass(_RefusingAdder)
+
+        self.assertEqual(admitted, [])
+        self.assertEqual(s._chunk_yield_refused_rid, blocker.rid)
+        s._resume_yielded_chunked_req()
+        self.assertIs(s.chunked_req, giant)
+        self.assertIsNone(
+            s._maybe_yield_chunked_req(SimpleNamespace(rem_chunk_tokens=1))
+        )
+
+
+class _LastChunkAdder(_Adder):
+    """The chunked request's last chunk runs in this pass."""
+
+    def add_chunked_req(self, req):
+        self.can_run_list.append(req)
+        return None
+
+
+class TestSetAsidePromptKeepsItsPlace(CustomTestCase):
+    """When the chunk slot frees at the holder's last chunk, a prompt that ranks
+    behind the one set aside does not take it."""
+
+    _scheduler = TestHeldRowAdmission._scheduler
+
+    def test_last_chunk_pass_admits_only_prompts_ahead_of_the_set_aside_one(self):
+        running = [_Req(holds_row=True)]
+        holder, set_aside = _Req(holds_row=True), _Req(holds_row=True)
+        shorter, longer = _Req(holds_row=False), _Req(holds_row=False)
+        s = self._scheduler(
+            DisaggregationMode.NULL,
+            running,
+            holder,
+            [shorter, longer],
+            _LastChunkAdder,
+        )
+        move([set_aside], s.yielded_chunked_reqs)
+        s.prefill_chunk_yield_depth = 1
+        s._chunk_yield_refused_rid = None
+        s.policy.shortest_prefill_chunk_blocker.return_value = None
+        s.policy.ranks_ahead_of_chunk = lambda req, chunked, processed: (
+            req is shorter and chunked is set_aside
+        )
+
+        def capture(can_run_list, *args, **kwargs):
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=running),
+                )
+
+        self.assertEqual(built.exception.args[0], [holder, shorter])
+        self.assertEqual(list(s.waiting_queue), [longer])
+        self.assertEqual(list(s.yielded_chunked_reqs), [set_aside])
 
 
 class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):

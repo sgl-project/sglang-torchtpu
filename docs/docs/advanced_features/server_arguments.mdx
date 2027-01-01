@@ -509,6 +509,12 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-chunk-yield-depth`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--schedule-policy shortest-prefill-first`, a prompt being prefilled in chunks steps aside for a waiting prompt that ranks ahead of it but cannot share its prefill batch, keeping the KV it has computed, and resumes once no other prompt is mid-chunk. Without it, only one prompt is prefilled in chunks at a time and shorter multi-chunk prompts wait for all of its chunks. The number of prompts that can be set aside at once; a set-aside prompt keeps its KV while it waits, and `--shortest-prefill-aging-factor` bounds how long shorter prompts can pass it over. Not supported with PD disaggregation, pipeline parallelism or data-parallel attention. Set to 0 to disable.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-max-requests`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The maximum number of requests in a prefill batch. If not specified, there is no limit.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>

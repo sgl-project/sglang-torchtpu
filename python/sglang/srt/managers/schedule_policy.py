@@ -46,7 +46,17 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Set, Union
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import torch
 
@@ -685,6 +695,45 @@ class SchedulePolicy:
             )
         )
 
+    def _shortest_prefill_walk(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+    ) -> Tuple[int, Optional[Req]]:
+        """Walk the waiting requests that rank ahead of the chunked prompt, in
+        queue order. Returns the tokens they take from a pass of `budget`
+        tokens beside its chunk, and the one the walk stopped at because it
+        ranks ahead but does not fit the rest of the pass, if any."""
+        reserved = 0
+        for req in waiting_queue:
+            if not self.ranks_ahead_of_chunk(req, chunked_req, processed_tokens):
+                return reserved, None
+            work = self._shortest_prefill_work(req)
+            charge = _ceil_div(work, page_size) * page_size
+            # Admission also charges the chunk a hit's encoder replay rows. It
+            # re-matches the prefix, but a longer page-aligned match adds at most
+            # as many replay rows as it drops extend tokens, so this still fits.
+            cached = len(req.origin_input_ids) + len(req.output_ids) - work
+            charge += PrefillAdder._replay_len(req, cached)
+            if reserved + charge > budget - page_size:
+                return reserved, req
+            reserved += charge
+        return reserved, None
+
+    def ranks_ahead_of_chunk(
+        self, req: Req, chunked_req: Req, processed_tokens: int
+    ) -> bool:
+        """Whether waiting `req` ranks ahead of the chunked prompt's remaining
+        prefill under shortest-prefill-first."""
+        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
+        chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
+        chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
+        return self._shortest_prefill_rank(req, processed_tokens) < chunked_rank
+
     def shortest_prefill_chunk_limit(
         self,
         chunked_req: Req,
@@ -700,28 +749,43 @@ class SchedulePolicy:
             or budget < 2 * page_size
         ):
             return None
-        remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
-        chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
-        chunked_rank = remaining - self.shortest_prefill_aging_factor * chunked_waited
-        reserved = 0
-        for req in waiting_queue:
-            work = self._shortest_prefill_work(req)
-            charge = _ceil_div(work, page_size) * page_size
-            # Admission also charges the chunk a hit's encoder replay rows. It
-            # re-matches the prefix, but a longer page-aligned match adds at most
-            # as many replay rows as it drops extend tokens, so this still fits.
-            cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
-            if (
-                self._shortest_prefill_rank(req, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
-            ):
-                break
-            reserved += charge
+        reserved, _ = self._shortest_prefill_walk(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+        )
         if not reserved:
             return None
         # Page alignment keeps continuation boundaries allocator-compatible.
         return (budget - reserved) // page_size * page_size
+
+    def shortest_prefill_chunk_blocker(
+        self,
+        chunked_req: Req,
+        waiting_queue: List[Req],
+        budget: int,
+        page_size: int,
+        *,
+        processed_tokens: int,
+    ) -> Optional[Req]:
+        """The first waiting request that ranks ahead of the chunked prompt but
+        cannot share its next pass, or None: the chunked prompt steps aside
+        for it when chunk yield is on."""
+        if (
+            self.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            or budget < 2 * page_size
+        ):
+            return None
+        _, blocker = self._shortest_prefill_walk(
+            chunked_req,
+            waiting_queue,
+            budget,
+            page_size,
+            processed_tokens=processed_tokens,
+        )
+        return blocker
 
     def continuing_chunk_limit(
         self,

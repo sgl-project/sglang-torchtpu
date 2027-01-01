@@ -23,6 +23,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_hicache_ratio_default",
         "handle_offload_compatibility",
         "validate_prefill_decode_interval",
+        "validate_prefill_chunk_yield",
         "default_unset_prefill_decode_interval",
         "validate_response_store",
         "validate_uocr_document_config",

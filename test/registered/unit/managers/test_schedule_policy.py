@@ -360,6 +360,68 @@ class TestShortestPrefillFirst(CustomTestCase):
             )
         )
 
+    def test_chunk_blocker_is_a_shorter_prompt_that_cannot_share_its_pass(self):
+        continuation = self.make_req("continuation", 16384)
+        multi_chunk = self.make_req("multi-chunk", 8192)
+        a, b = self.make_req("a", 2048), self.make_req("b", 2048)
+        for waiting, blocker in [
+            ([multi_chunk], multi_chunk),
+            # Fits alone, but not after the shorter prompts reserved ahead of it.
+            ([a, b], b),
+        ]:
+            with self.subTest(waiting=[req.rid for req in waiting]):
+                self.assertIs(
+                    self.policy.shortest_prefill_chunk_blocker(
+                        continuation, waiting, 4096, 256, processed_tokens=0
+                    ),
+                    blocker,
+                )
+
+    def test_no_chunk_blocker_among_prompts_that_share_or_rank_behind(self):
+        continuation = self.make_req("continuation", 8192)
+        for waiting, budget in [
+            ([], 4096),
+            # Reserved beside the continuing chunk instead.
+            ([self.make_req("short", 1024)], 4096),
+            ([self.make_req("same", 8192)], 4096),
+            ([self.make_req("longer", 12288)], 4096),
+            # The walk stops at the first prompt that ranks behind.
+            ([self.make_req("short", 1024), self.make_req("longer", 9000)], 4096),
+            ([self.make_req("short", 1)], 256),
+        ]:
+            with self.subTest(budget=budget, waiting=[req.rid for req in waiting]):
+                self.assertIsNone(
+                    self.policy.shortest_prefill_chunk_blocker(
+                        continuation, waiting, budget, 256, processed_tokens=0
+                    )
+                )
+
+    def test_ranks_ahead_of_chunk_compares_remaining_prefill(self):
+        continuation = self.make_req("continuation", 16384, cached=8192)
+        continuation.prefix_len = 16384
+        self.assertTrue(
+            self.policy.ranks_ahead_of_chunk(
+                self.make_req("shorter", 8000), continuation, processed_tokens=0
+            )
+        )
+        self.assertFalse(
+            self.policy.ranks_ahead_of_chunk(
+                self.make_req("same", 8192), continuation, processed_tokens=0
+            )
+        )
+
+    def test_other_policy_has_no_chunk_blocker(self):
+        self.policy.policy = CacheAwarePolicy.HRRN
+        self.assertIsNone(
+            self.policy.shortest_prefill_chunk_blocker(
+                self.make_req("continuation", 16384),
+                [self.make_req("multi-chunk", 8192)],
+                4096,
+                256,
+                processed_tokens=0,
+            )
+        )
+
     def test_staged_storage_prefix_counts_as_cached(self):
         # A buffer-mode storage hit stays outside the tree until admission.
         staged = self.make_req("staged", 4096, cached=512)

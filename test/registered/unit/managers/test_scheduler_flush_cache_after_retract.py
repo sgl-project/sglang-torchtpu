@@ -53,6 +53,7 @@ class TestSchedulerFlushCacheAfterRetract(unittest.TestCase):
         scheduler.last_batch = None
         scheduler.cur_batch = None
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        scheduler.yielded_chunked_reqs = IndexedReqList(ListKind.CHUNK_YIELDED)
         scheduler._deferred_chunked_sender_aborts = []
         scheduler.disaggregation_mode = DisaggregationMode.NULL
         scheduler.running_batch = MagicMock()

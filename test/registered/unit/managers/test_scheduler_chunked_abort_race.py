@@ -157,6 +157,30 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         self.assertEqual(calls, [("hisparse", req), ("kv", req)])
 
 
+class TestYieldedChunkedAbort(CustomTestCase):
+    def setUp(self):
+        enter_scope(self, published_topology())
+
+    def test_abort_releases_a_prompt_set_aside_from_the_chunk_slot(self):
+        yielded = _FakeReq("yielded")
+        chunked = _FakeReq("chunked")
+        sched = _make_scheduler(None, chunked_req=chunked, running_reqs=[])
+        move([yielded], sched.yielded_chunked_reqs)
+
+        with (
+            patch.object(sched.request_retirer, "_detach"),
+            patch.object(retirer_mod, "release_kv_cache") as release_kv_cache,
+        ):
+            sched.abort_request(AbortReq(rid=yielded.rid))
+
+        self.assertIsInstance(yielded.finished_reason, FINISH_ABORT)
+        self.assertEqual(len(sched.yielded_chunked_reqs), 0)
+        release_kv_cache.assert_called_once()
+        self.assertIs(release_kv_cache.call_args.args[0], yielded)
+        self.assertIs(sched.chunked_req, chunked)
+        self.assertIsNone(sched._pending_chunked_abort_req)
+
+
 class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
     def setUp(self):
         enter_scope(self, published_topology(pp_size=2))

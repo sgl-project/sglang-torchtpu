@@ -112,6 +112,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.last_batch = None
         scheduler.cur_batch_for_debug = None
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        scheduler.yielded_chunked_reqs = IndexedReqList(ListKind.CHUNK_YIELDED)
         scheduler._deferred_chunked_sender_aborts = []
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)

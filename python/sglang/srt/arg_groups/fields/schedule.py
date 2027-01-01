@@ -101,6 +101,10 @@ class Schedule(msgspec.Struct):
         int,
         "While a prompt is prefilled in chunks, waiting requests whose uncached prefill fits share each prefill batch with it, in queue order, passing over longer ones; the chunked prompt keeps at least this many tokens of each batch. Cuts the wait of short turns behind a long cold prompt. Not for --schedule-policy shortest-prefill-first, which reserves room for shorter prefills itself. 0 disables.",
     ] = 0
+    prefill_chunk_yield_depth: A[
+        int,
+        "With --schedule-policy shortest-prefill-first, a prompt being prefilled in chunks steps aside for a waiting prompt that ranks ahead of it but cannot share its prefill batch, keeping the KV it has computed, and resumes once no other prompt is mid-chunk. Without it, only one prompt is prefilled in chunks at a time and shorter multi-chunk prompts wait for all of its chunks. The number of prompts that can be set aside at once; a set-aside prompt keeps its KV while it waits, and --shortest-prefill-aging-factor bounds how long shorter prompts can pass it over. Not supported with PD disaggregation, pipeline parallelism or data-parallel attention. 0 disables.",
+    ] = 0
     schedule_policy: A[
         str,
         Arg(

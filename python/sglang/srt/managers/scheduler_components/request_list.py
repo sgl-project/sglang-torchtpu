@@ -26,6 +26,8 @@ class ListKind(enum.Enum):
     # The running requests.
     DECODING = enum.auto()
     CHUNKED = enum.auto()
+    # Prompts set aside mid-prefill for a shorter one, newest first.
+    CHUNK_YIELDED = enum.auto()
     PD_BOOTSTRAP = enum.auto()
     PREFILL_LAUNCHED = enum.auto()
     PD_SENDING = enum.auto()

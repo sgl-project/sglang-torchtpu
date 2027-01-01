@@ -74,7 +74,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_chunked_req=lambda: chunked_req,
             get_recent_cache_hit_rate=lambda: 0.75,
             get_stats=None,
-            get_request_lists=None,
+            get_request_lists=dict,
             get_disagg_decode_prealloc_queue=None,
             get_spec_total_num_accept_tokens=None,
             get_spec_total_num_forward_ct=None,
@@ -194,6 +194,18 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
                 self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 65)
                 inquirer.get_waiting_storage_span.assert_not_called()
 
+    def test_prompts_set_aside_from_the_chunk_slot_are_pending(self):
+        yielded = SimpleNamespace(seqlen=300, prefix_len=100)
+        inquirer = replace(
+            self.make_inquirer(),
+            get_waiting_queue=lambda: [],
+            get_request_lists=lambda: {ListKind.CHUNK_YIELDED: [yielded]},
+        )
+
+        # The chunked prompt's 40 tokens left plus the set-aside one's 200.
+        self.assertEqual(inquirer._get_num_pending_tokens(), 240)
+        self.assertEqual(inquirer.get_num_waiting_uncached_tokens(), 240)
+
     def test_historical_estimate_already_includes_storage_hits(self):
         requests = [
             SimpleNamespace(seqlen=100, cache_request_handle=CacheRequestHandle(rid, 0))
@@ -241,7 +253,7 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             metrics_reporter=SimpleNamespace(recent_cache_hit_rate=0.75),
             waiting_queue=[req],
             chunked_req=None,
-            request_lists=None,
+            request_lists=dict,
         )
 
         Scheduler.init_load_inquirer(scheduler)

@@ -128,6 +128,7 @@ class TestAsyncShmIdleAccounting(CustomTestCase):
         scheduler.running_batch = MagicMock()
         scheduler.running_batch.is_empty.return_value = True
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        scheduler.yielded_chunked_reqs = IndexedReqList(ListKind.CHUNK_YIELDED)
         scheduler._deferred_chunked_sender_aborts = []
         scheduler.dllm_manager = MagicMock()
         scheduler.last_batch = None
