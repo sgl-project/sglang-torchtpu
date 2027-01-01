@@ -166,6 +166,13 @@ def _store_step(
     )
 
 
+def _kernel_query(ql_nope: jax.Array, q_pe: jax.Array) -> jax.Array:
+    """Return ``ql_nope`` directly if already padded (query_prep), else concatenate."""
+    if ql_nope.shape[-1] > NOPE_DIM:
+        return ql_nope
+    return jnp.concatenate([ql_nope, q_pe], axis=-1)
+
+
 def sparse_mla_attention_fused(
     ql_nope: jax.Array,  # bf16[max_num_tokens, num_q_heads, 512]
     q_pe: jax.Array,  # bf16[max_num_tokens, num_q_heads, 64]
@@ -184,6 +191,7 @@ def sparse_mla_attention_fused(
     qblock_kpool: int = 0,
     gather_chunk_tokens: int = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     zero_rope: bool = False,
+    head_major: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run one step: store the new tokens in the cache, then attend.
 
@@ -199,6 +207,26 @@ def sparse_mla_attention_fused(
     Returns ``(output, cache_nope, cache_rope)``: the attention output
     ``[max_num_tokens, num_q_heads, 512]`` and the two updated buffers.
     """
+    if head_major:
+        out, cache_nope, cache_rope = sparse_mla_attention_fused(
+            jnp.swapaxes(ql_nope, 0, 1),
+            q_pe,
+            new_kv_c,
+            new_k_pe,
+            cache_nope,
+            cache_rope,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            topk_indices,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            qblock_kpool=qblock_kpool,
+            gather_chunk_tokens=gather_chunk_tokens,
+            zero_rope=zero_rope,
+        )
+        return jnp.swapaxes(out, 0, 1), cache_nope, cache_rope
     if new_kv_c.shape[-1] != NOPE_DIM or new_k_pe.shape[-1] != ROPE_DIM:
         raise ValueError(
             f"sparse MLA needs a {NOPE_DIM}-wide latent and a {ROPE_DIM}-wide rope, "
@@ -255,7 +283,7 @@ def sparse_mla_attention_fused(
 
     # out: bf16[max_num_tokens, num_q_heads, 576].
     out = sparse_ragged_paged_attention(
-        jnp.concatenate([ql_nope, q_pe], axis=-1),
+        _kernel_query(ql_nope, q_pe),
         cache_nope,
         cache_rope,
         topk_indices,
@@ -329,7 +357,7 @@ def sparse_mla_prefill_window(
         distribution,
     )
     out = sparse_ragged_paged_attention(
-        jnp.concatenate([ql_nope, q_pe], axis=-1),
+        _kernel_query(ql_nope, q_pe),
         cache_nope,
         cache_rope,
         topk_indices,

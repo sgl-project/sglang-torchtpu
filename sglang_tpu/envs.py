@@ -1009,6 +1009,18 @@ class TpuEnvs:
     # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
     SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
 
+    # With the XLA all-to-all and page-sharded latent caches: build the query
+    # ([q_nope @ w_kc, rope(q_pe)] zero-padded to 640 lanes per head) in one Pallas
+    # kernel straight in the all-to-all's layout, instead of XLA's rope / W_UK /
+    # concat plus relayout copies and the 640 pad after the exchange. Same bits.
+    # Measured only on GLM LoopLM at 2x2x2 (-32 ms per uncached 8192-token chunk at
+    # TP16 and EP16), where its recipe turns it on.
+    SGLANG_TPU_DSA_TOKEN_SPLIT_FUSED_QUERY = EnvBool(False)
+    # Unsharded sparse MLA (attention DP): batches of at least this many tokens build
+    # the absorbed, roped, padded query in one kernel instead of XLA's bmm, rope,
+    # concat and pad (0: off).
+    SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS = EnvInt(0)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
