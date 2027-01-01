@@ -699,6 +699,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # owning stripe before attending. The global lengths must count the rows
     # (_build_metadata_host).
     runs_dcp_target_verify = True
+    _attn_split_pg = None
+    _split_xla_a2a = False
     _padded_query_op = None
     _padded_query_attn = None
     _window_query_unpack_op = None
