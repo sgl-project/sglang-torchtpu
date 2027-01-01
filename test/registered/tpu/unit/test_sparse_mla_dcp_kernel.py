@@ -37,6 +37,9 @@ from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
     dcp_topk_compact_tc,
     dcp_topk_compact_tc_supported,
 )
+from sglang_tpu.attention.pallas.mla_sparse.kernel import (
+    sparse_attention_owned_rows_dcp,
+)
 from sglang_tpu.attention.pallas.mla_sparse_dcp import (
     compact_left,
     compact_left_sc,
@@ -402,6 +405,50 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             zero_rope=True,
             owned_width=128,
         )
+
+    def test_owned_rows_512_lane_queries_match_zero_rope_lane(self):
+        # gather_rope=False attends 512-lane queries against the nope latent
+        # alone; with a zero rope lane on both sides the 640-lane path
+        # (gather_rope=True over a zeroed rope cache) computes the same sums.
+        rng = np.random.default_rng(13)
+        tokens, width, passes, kv_len = 512, 128, 2, 1024
+        pages = kv_len // _PAGE
+        nope_spec, rope_spec = _split_specs(pages + 1, _PAGE)  # page 0 unused
+        nope = rng.integers(0, 256, size=nope_spec.shape, dtype=np.uint8)
+        nope[(nope & 0x7F) == 0x7F] = 0  # no fp8 NaN bytes
+        rope = jnp.zeros(rope_spec.shape, rope_spec.jax_dtype)
+        rows = np.full((tokens, passes * width), -1, np.int32)
+        for t in range(tokens):
+            causal = kv_len - tokens + t + 1
+            count = rng.integers(1, passes * width + 1)
+            rows[t, :count] = np.sort(rng.permutation(causal)[:count])
+        ql_nope = jnp.asarray(
+            rng.normal(size=(tokens, _HEADS, NOPE_DIM)).astype(ml_dtypes.bfloat16)
+        )
+        q_pe = jnp.zeros((tokens, _HEADS, ROPE_DIM), jnp.bfloat16)
+        args = (
+            ql_nope,
+            q_pe,
+            jnp.asarray(nope.view(nope_spec.jax_dtype)),
+            rope,
+            jnp.asarray(rows),
+            jnp.arange(1, pages + 1, dtype=jnp.int32),
+            jnp.asarray([0, tokens], jnp.int32),
+            jnp.asarray([0, 0, 1], jnp.int32),
+        )
+        kwargs = dict(sm_scale=_SM_SCALE, k_scale=1.0, width=width, chunk=256)
+        out_640, lse_640 = sparse_attention_owned_rows_dcp(
+            *args, gather_rope=True, **kwargs
+        )
+        out_512, lse_512 = sparse_attention_owned_rows_dcp(
+            *args, gather_rope=False, **kwargs
+        )
+        self.assertEqual(out_512.shape[-1], NOPE_DIM)
+        np.testing.assert_array_equal(
+            np.asarray(out_512, np.float32),
+            np.asarray(out_640[..., :NOPE_DIM], np.float32),
+        )
+        np.testing.assert_array_equal(np.asarray(lse_512), np.asarray(lse_640))
 
     def test_dcp_topk_compact_tc_matches_localize_topk(self):
         self.assertTrue(

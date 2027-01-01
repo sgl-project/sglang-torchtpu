@@ -564,6 +564,11 @@ def _attention_kernel(
 
     assert head_dim % 128 == 0
     assert num_q_heads % q_packing == 0
+    # 512-lane queries: the caller dropped an identically-zero rope lane
+    # (gather_rope=False), so keys are the nope latent alone and the gathered
+    # rope rows are never read.
+    nope_only = head_dim == nope_dim
+    assert not (nope_only and sparsecore_layout)
 
     start_seq_idx = start_end_seq_idx_ref[0]
     end_seq_idx = start_end_seq_idx_ref[1]
@@ -652,17 +657,19 @@ def _attention_kernel(
                 sem_nope,
                 wait,
             )
-            _async_copy(
-                cache_kv_rope_hbm_ref.at[pl.ds(page_idx_start, batch_size)],
-                bkv_rope_vmem_ref,
-                sem_rope,
-                wait,
-            )
+            if not nope_only:
+                _async_copy(
+                    cache_kv_rope_hbm_ref.at[pl.ds(page_idx_start, batch_size)],
+                    bkv_rope_vmem_ref,
+                    sem_rope,
+                    wait,
+                )
         else:
             dst_nope = bkv_nope_vmem_ref
             _async_copy(src=dst_nope, dst=dst_nope, sem=sem_nope, wait=True)
-            dst_rope = bkv_rope_vmem_ref
-            _async_copy(src=dst_rope, dst=dst_rope, sem=sem_rope, wait=True)
+            if not nope_only:
+                dst_rope = bkv_rope_vmem_ref
+                _async_copy(src=dst_rope, dst=dst_rope, sem=sem_rope, wait=True)
 
     def _fetch_bq_batch(seq_idx_start, bq_sem_idx, *, wait=False):
         sem = sems.at[1, bq_sem_idx]
@@ -759,6 +766,8 @@ def _attention_kernel(
             bkv_nope = pltpu.bitcast(bkv_nope, jnp.uint8)
         bkv_nope = bkv_nope.reshape(bkv_sz, nope_dim)
         bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
+        if nope_only:
+            return _mask_kv_tail(bkv_nope, get_kv_len())
 
         bkv_rope = bkv_rope_ref[...]
         if sparsecore_layout:
@@ -775,13 +784,14 @@ def _attention_kernel(
         if bkv.shape[-1] < head_dim:
             bkv = jnp.pad(bkv, ((0, 0), (0, head_dim - bkv.shape[-1])))
 
+        return _mask_kv_tail(bkv, get_kv_len())
+
+    def _mask_kv_tail(bkv, kv_len):
         # Zero keys beyond kv_len: the "-1" tail is gathered from scattered
         # pages and can decode to fp8 NaN; score masking zeroes the weights,
         # but 0 * NaN = NaN in the PV einsum, so the data must be finite too.
-        kv_len = get_kv_len()
         k_span = lax.broadcasted_iota(jnp.int32, bkv.shape, 0)
-        bkv = jnp.where(k_span < kv_len, bkv, 0)
-        return bkv
+        return jnp.where(k_span < kv_len, bkv, 0)
 
     def fixup_capped_overflow(bi_sem_idx, bo_sem_idx):
         """Recompute tokens with more than `bkv_sz` live rows (capped mode).
@@ -1464,10 +1474,14 @@ def sparse_attention_owned_rows_dcp(
 
     Every chunk of ``chunk`` tokens attends its first ``width`` entries; any
     chunk whose tokens hold more runs overflow ``width``-slices and merges
-    them by log-sum-exp. Returns ``(output [T, heads, 576], lse f32[T, heads])``.
+    them by log-sum-exp. Returns ``(output [T, heads, 576], lse f32[T, heads])``,
+    the output 512 lanes wide when ``gather_rope`` is False.
     """
     num_tokens, heads, _ = ql_nope.shape
-    head_dim = ql_nope.shape[-1] + q_pe.shape[-1]
+    # gather_rope=False gathers zero rope keys, so q_pe never contributes: the
+    # queries stay at the latent's 512 lanes (no pad to 640, no rope rows read).
+    nope_only = not gather_rope
+    head_dim = ql_nope.shape[-1] + (0 if nope_only else q_pe.shape[-1])
     if num_tokens % chunk:
         raise ValueError(f"{num_tokens} tokens are not whole {chunk}-token chunks")
     if rows.shape[1] % width:
@@ -1500,6 +1514,8 @@ def sparse_attention_owned_rows_dcp(
 
     def q_of(start, size):
         part = lambda x: lax.dynamic_slice_in_dim(x, start, size)  # noqa: E731
+        if nope_only:
+            return prepare_q_inputs(part(ql_nope))
         return prepare_q_inputs(jnp.concatenate([part(ql_nope), part(q_pe)], axis=-1))
 
     q = q_of(0, num_tokens)
@@ -1635,6 +1651,13 @@ def sparse_attention_chunk(
     if preserve_suffix and (return_lse or sparsecore_layout):
         raise ValueError("Prefix stores require TensorCore caches without LSE")
     _, num_q_heads, head_dim = q.shape
+    if head_dim == kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES and (
+        gather_rope or sparsecore_layout
+    ):
+        raise ValueError(
+            "512-lane queries attend the nope latent alone: they need the "
+            "TensorCore layout with gather_rope=False"
+        )
     chunk_size = end_pos - start_pos
     capped_windows = None if topk_cap is None else topk // topk_cap
 
