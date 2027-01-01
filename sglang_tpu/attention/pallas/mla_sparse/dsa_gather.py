@@ -355,7 +355,9 @@ def dsa_gather(
     row_chunk_size = row_subchunk_size * num_row_subchunks
     block_size = row_chunk_size * num_cores
     out_pad_size = ((out_size + block_size - 1) // block_size) * block_size - out_size
-    indices = jnp.pad(indices, ((0, out_pad_size)))
+    # Padding steps still gather their rows. Repeat real indices: zeros would read
+    # row 0 from every lane and serialize on its HBM bank.
+    indices = jnp.pad(indices, (0, out_pad_size), mode="wrap")
     # Exact-size outputs need every pipeline step to lie fully inside or fully
     # past out_size (see the docstring); with no padding there is nothing to do.
     step_rows = num_streams * row_subchunk_size
