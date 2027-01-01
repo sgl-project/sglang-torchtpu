@@ -107,9 +107,12 @@ def _topk_body(
     write_empty: bool,
     return_scores: bool,
     local_idxs_hbm: Any = None,
+    local_width: int = 0,
     row_stride: int | None = None,
 ):
     dcp_merge = local_idxs_hbm is not None
+    # DCP merge: columns per rank block, each emitted as its local_idxs value.
+    block_chunks = (local_width or k) // LANES
     num_subcores = 16
     num_sc_cores = 2
     core = lax.axis_index("core")
@@ -382,8 +385,8 @@ def _topk_body(
             whole_bucket = take_all_ties | (my_take <= 0)
 
         if dcp_merge:
-            score_chunk_base = vec_at(len_slice_vmem, 0) * (k // LANES)
-            emit_chunks = jnp.where(active, k // LANES, 0)
+            score_chunk_base = vec_at(len_slice_vmem, 0) * block_chunks
+            emit_chunks = jnp.where(active, block_chunks, 0)
 
             def count_prior_ties(i, rank):
                 key = scores_vmem[pl.ds(i * LANES, LANES)]
@@ -607,6 +610,11 @@ def _topk_body(
                 pipeline_mode=pl.Buffered(buf_count),
             ),
         )
+        idx_spec = pl.BlockSpec(
+            (block_chunks * LANES,),
+            lambda w: (w * cores_per_chip + flat,),
+            pipeline_mode=pl.Buffered(buf_count),
+        )
 
         def pipeline_step_merge(scores_vmem, rank_vmem, local_idxs_vmem, out_vmem):
             _run_step(scores_vmem, rank_vmem, out_vmem, None, local_idxs_vmem)
@@ -614,7 +622,7 @@ def _topk_body(
         pltpu.emit_pipeline(
             pipeline_step_merge,
             grid=(num_waves,),
-            in_specs=(*in_specs, *out_specs),
+            in_specs=(*in_specs, idx_spec),
             out_specs=out_specs,
         )(scores_hbm, lengths_hbm, local_idxs_hbm, out_hbm)
         return
@@ -763,7 +771,7 @@ def _sc_topk_direct(
     k: int,
     row_lengths: jax.Array,  # i32[b]
     *,
-    local_idxs: jax.Array | None = None,  # i32[b, k]
+    local_idxs: jax.Array | None = None,  # i32[b, k] or i32[b, n]
     p: int = 1,
     write_empty: bool = True,
     return_scores: bool = True,
@@ -881,7 +889,13 @@ def _sc_topk_direct(
         orig_body = body_fn
 
         def body_fn(scores, lengths, idx, *rest):
-            return orig_body(scores, lengths, *rest, local_idxs_hbm=idx)
+            return orig_body(
+                scores,
+                lengths,
+                *rest,
+                local_idxs_hbm=idx,
+                local_width=local_idxs.shape[1],
+            )
 
     out = pl.kernel(
         body_fn,
@@ -1095,6 +1109,38 @@ def sparsecore_topk_dcp_merge(
         k,
         ranks,
         local_idxs=local_idxs,
+        p=1,
+        write_empty=True,
+        return_scores=False,
+        scheduling_group_id=scheduling_group_id,
+    )
+    assert isinstance(out, jax.Array)
+    return out
+
+
+@functools.partial(jax.jit, static_argnames=("k", "scheduling_group_id"))
+def sparsecore_topk_values(
+    scores: jax.Array,  # f32[b, n] or i32[b, n] of f32 bits
+    values: jax.Array,  # i32[b, n]
+    k: int,
+    *,
+    scheduling_group_id: int | None = None,
+) -> jax.Array:  # i32[b, k]
+    """``values`` at each row's exact top-k columns, in column order, -1
+    suffix-padded: ``take_along_axis(values, sparsecore_topk(scores, k))``
+    without the gather. A column whose value is negative is never emitted, so
+    give such columns a -inf score. Full rows of at most 2 * MAX_SLICE_WORDS
+    words (one subcore per row); ties go to the lowest columns."""
+    b, n = scores.shape
+    if values.shape != (b, n):
+        raise ValueError(f"Expected values {(b, n)}, got {values.shape}")
+    if n % LANES != 0 or _pick_partition(b, n, k) != 1:
+        raise ValueError(f"{n=} must be a multiple of {LANES} and fit one subcore")
+    out = _sc_topk_direct(
+        scores,
+        k,
+        jnp.zeros((b,), jnp.int32),  # the one block starts at column 0
+        local_idxs=values,
         p=1,
         write_empty=True,
         return_scores=False,

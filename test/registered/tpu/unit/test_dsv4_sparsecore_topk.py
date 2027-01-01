@@ -77,6 +77,7 @@ from sglang_tpu.dsv4.sparsecore_topk import (
     _align_to,
     _pick_partition,
     sparsecore_topk,
+    sparsecore_topk_values,
 )
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -444,6 +445,34 @@ def test_return_scores(b: int, n: int, k: int):
                 np.testing.assert_allclose(score_val, scores[r, idx], rtol=1e-5)
             else:
                 assert score_val == -np.inf
+
+
+@pytest.mark.parametrize("kind", ["gaussian", "bf16_ties"])
+def test_values_are_the_gathered_top_k(kind):
+    """`sparsecore_topk_values` emits `values` at exactly the columns, and in
+    the order, that `sparsecore_topk` selects; a column with a negative value
+    (and a -inf score) is never emitted."""
+    b, n, k = 48, 4096, 512
+    rng = np.random.default_rng(SEED + 7)
+    scores = rng.standard_normal((b, n)).astype(np.float32)
+    if kind == "bf16_ties":  # equal scores at every boundary
+        scores = (scores.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
+    values = rng.integers(0, 1 << 20, size=(b, n), dtype=np.int32)
+    # Rows with fewer valid columns than k, and one with none.
+    invalid = rng.random((b, n)) < np.linspace(0.0, 1.0, b)[:, None]
+    values[invalid] = -1
+    scores[invalid] = -np.inf
+    slots = np.asarray(
+        sparsecore_topk(jnp.asarray(scores), k, jnp.full((b,), n, jnp.int32))
+    )
+    want = np.where(
+        slots >= 0, np.take_along_axis(values, np.maximum(slots, 0), axis=1), -1
+    )
+    got = np.asarray(
+        sparsecore_topk_values(jnp.asarray(scores), jnp.asarray(values), k)
+    )
+    np.testing.assert_array_equal(got, want)
+    assert (got[-1] == -1).all()
 
 
 # --------------------------------------------------------------------------- #
