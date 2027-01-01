@@ -65,6 +65,8 @@ _CHUNK_TOKENS = 2048
 # Row-chunk only when one pass's f32 score buffer would exceed this; an
 # unchunked 8k prefill at 10k context is ~84 MiB.
 _MAX_UNCHUNKED_SCORE_BYTES = 512 << 20
+# f32 -inf as int32 bits: a score the SparseCore top-k never picks.
+_BITS_NEG_INF = int(np.array(-np.inf, np.float32).view(np.int32))
 
 
 def _hadamard_matrix(n: int) -> np.ndarray:
@@ -474,34 +476,32 @@ def _window_kwargs(row_start, row_count: int, decode_query_size: int) -> dict:
     return window
 
 
-def kpool_score_step(
-    query: jax.Array,  # bf16[num_tokens, n_heads, d]; wq_b(q_lora), not rotated
-    head_weights: jax.Array,  # f32[num_tokens, n_heads]; weights_proj(x)
-    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
-    kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
-    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
-    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
-    distribution: jax.Array,  # i32[3]; [2] is the number of real requests
+def _pick_pools(
+    query: jax.Array,
+    head_weights: jax.Array,
+    pooled_cache: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
     *,
     weight_scale: float,
-    topk: int,
+    n_pick: int,
     kpool: int,
-    out_width: int = 0,
-    decode_query_size: int = 1,
-    row_start: jax.Array | None = None,  # i32[1]; first scored row (token split)
-    row_count: int = 0,
-) -> jax.Array:
-    """Score queries against an already-populated unsharded ``pooled_cache``
-    and return expanded token rows (or picked pools when ``row_count > 0``)."""
+    decode_query_size: int,
+    row_start: jax.Array | None,
+    row_count: int,
+    return_scores: bool = False,
+    decode_req_batch_size: int | None = None,
+):
+    """streamindex_topk over the pooled cache: each query row's best ``n_pick``
+    closed pools, ascending, then -1 (and their f32 score bits with
+    ``return_scores``)."""
     num_tokens = query.shape[0]
     pool_page_size = pooled_cache.shape[1] * pooled_cache.shape[2]
     num_seqs = kv_lens.shape[0]
-    if topk % kpool != 0:
-        raise ValueError(f"topk ({topk}) must be a multiple of kpool ({kpool})")
-    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, num_tokens)
-
-    # 3. Score each query against its request's closed pools and keep the best
-    # topk // kpool. The pooled cache is paged like the raw cache with
+    # Score each query against its request's closed pools and keep the best
+    # n_pick. The pooled cache is paged like the raw cache with
     # page_size // kpool pools per page, so the kernel reads the request's own
     # page table. Pad each row to whole kernel blocks so no block reads past it;
     # page 0 is never a real page and kv_lens masks the padding.
@@ -522,7 +522,6 @@ def kpool_score_step(
     query = hadamard_rotate(query).astype(jnp.bfloat16)
     q_fp8, q_scale, _ = quantize_ue8m0(query)
     w = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale  # [T, H]
-    n_pick = topk // kpool
     # A token split window scores few rows; the kernel takes no row chunks
     # with a window.
     chunked = (
@@ -533,7 +532,7 @@ def kpool_score_step(
     )
     # causal_offset = kpool - 1: a query at pos sees pools < (pos + 1) // kpool,
     # the ones closed at or before it.
-    picked = streamindex_topk(
+    return streamindex_topk(
         q_fp8,
         w,
         pooled_cache,
@@ -553,10 +552,233 @@ def kpool_score_step(
         page_table_in_hbm=page_table_in_hbm,
         chunk_tokens=_CHUNK_TOKENS if chunked else None,
         overlap_chunks=False,
+        return_scores=return_scores,
         **_window_kwargs(row_start, row_count, decode_query_size),
+        **(
+            {}
+            if decode_req_batch_size is None
+            else {"decode_req_batch_size": decode_req_batch_size}
+        ),
+    )
+
+
+def kpool_score_step(
+    query: jax.Array,  # bf16[num_tokens, n_heads, d]; wq_b(q_lora), not rotated
+    head_weights: jax.Array,  # f32[num_tokens, n_heads]; weights_proj(x)
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
+    kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]; [2] is the number of real requests
+    *,
+    weight_scale: float,
+    topk: int,
+    kpool: int,
+    out_width: int = 0,
+    decode_query_size: int = 1,
+    row_start: jax.Array | None = None,  # i32[1]; first scored row (token split)
+    row_count: int = 0,
+) -> jax.Array:
+    """Score queries against an already-populated unsharded ``pooled_cache``
+    and return expanded token rows (or picked pools when ``row_count > 0``)."""
+    if topk % kpool != 0:
+        raise ValueError(f"topk ({topk}) must be a multiple of kpool ({kpool})")
+    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, query.shape[0])
+    picked = _pick_pools(
+        query,
+        head_weights,
+        pooled_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        weight_scale=weight_scale,
+        n_pick=topk // kpool,
+        kpool=kpool,
+        decode_query_size=decode_query_size,
+        row_start=row_start,
+        row_count=row_count,
     )  # i32[T or row_count, n_pick], chosen pools first, then -1
     if row_count:
         return picked
+    return expand_picked(
+        picked, pos, valid, topk=topk, kpool=kpool, out_width=out_width
+    )
+
+
+# Context split (attention_pallas_mla_sparse._index_topk_kpool_context_split):
+# the ranks' slices of a request start on whole groups of this many pages, the
+# page runs the StreamIndex kernel fetches with one DMA (_PAGE_GROUP there).
+_CONTEXT_SPLIT_PAGE_ALIGN = 8
+
+
+def context_split_bounds(
+    kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
+    distribution: jax.Array,  # i32[3]; [2] is the number of real requests
+    *,
+    num_ranks: int,
+    page_size: int,
+) -> jax.Array:  # i32[num_ranks + 1, max_num_seqs]
+    """Page boundaries of the ranks' slices of every request: rank ``r`` scores
+    pages ``[bounds[r, i], bounds[r + 1, i])`` of request ``i``.
+
+    The real requests' pages, laid end to end in request order, are cut into
+    ``num_ranks`` equal runs (each cut rounded up to a page group within its
+    request), so every rank scores about the same number of pages however the
+    context is spread over the requests. A rank's run covers consecutive
+    requests, so rank ``r``'s slice of request ``i`` is the only one at
+    ``i + r`` (context_split_slot_pack).
+    """
+    num_seqs = kv_lens.shape[0]
+    align = _CONTEXT_SPLIT_PAGE_ALIGN
+    live = jnp.arange(num_seqs) < distribution[2]
+    pages = jnp.where(live, -(-kv_lens // page_size), 0).astype(jnp.int32)
+    ends = jnp.cumsum(pages)
+    starts = ends - pages
+    ranks = jnp.arange(num_ranks + 1, dtype=jnp.int32)
+    cuts = (ranks * ends[-1] + num_ranks - 1) // num_ranks  # [R + 1]
+    rel = cuts[:, None] - starts[None, :]
+    rel = -(-rel // align) * align
+    return jnp.clip(rel, 0, pages[None, :]).astype(jnp.int32)
+
+
+def kpool_score_context_slice(
+    query: jax.Array,  # bf16[num_tokens, n_heads, d]; wq_b(q_lora), not rotated
+    head_weights: jax.Array,  # f32[num_tokens, n_heads]
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // kpool // 4, 4, record_bytes]
+    kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    bounds: jax.Array,  # i32[num_ranks + 1, max_num_seqs]; context_split_bounds
+    rank: jax.Array,  # i32[1]
+    *,
+    weight_scale: float,
+    topk: int,
+    kpool: int,
+    decode_query_size: int,
+) -> jax.Array:  # i32[max_num_seqs + num_ranks - 1, decode_query_size, 2, n_pick]
+    """Every verify row's best ``topk // kpool`` pools among this rank's slice
+    of its request (``bounds``), packed for ``kpool_merge_context_slices``.
+
+    The slice is scored as a request of its own: its page-table row starts at
+    the slice, and its length is the request's (rows keep their causal limit)
+    or, for a slice that ends before the rows' closed pools do, the slice plus
+    ``decode_query_size - 1`` tokens (every row sees the whole slice). Pools the
+    rows then see past the slice's end belong to the next rank and are
+    dropped; the slice's own best pools are still all picked, since a pool
+    past the end only ever displaces a pool that ranks below it.
+
+    Rows come ``decode_query_size`` per request (verify, draft extend). Slot
+    ``i + rank`` of the output holds this rank's slice of request ``i``: pool
+    ids + 1 (0 for none) and their f32 score bits; every other slot is 0, so
+    an all-reduce (sum) of the ranks' outputs holds every slice.
+    """
+    num_tokens = query.shape[0]
+    num_seqs = kv_lens.shape[0]
+    num_ranks = bounds.shape[0] - 1
+    dqs = decode_query_size
+    if num_tokens != num_seqs * dqs:
+        raise ValueError(
+            f"context split needs {dqs} rows per request slot, got {num_tokens}"
+            f" rows for {num_seqs} slots"
+        )
+    if topk % kpool != 0:
+        raise ValueError(f"topk ({topk}) must be a multiple of kpool ({kpool})")
+    n_pick = topk // kpool
+    pool_page_size = pooled_cache.shape[1] * pooled_cache.shape[2]
+    page_size = pool_page_size * kpool
+    lo_hi = jax.lax.dynamic_slice_in_dim(bounds, rank.reshape(()), 2, axis=0)
+    lo, hi = lo_hi[0], lo_hi[1]
+    live = jnp.arange(num_seqs) < distribution[2]
+    local_lens = jnp.where(
+        hi > lo,
+        jnp.minimum(kv_lens - lo * page_size, (hi - lo) * page_size + dqs - 1),
+        dqs - 1,
+    )
+    local_lens = jnp.where(live, local_lens, kv_lens)
+    # Each row of the table shifted to its slice: static rows, one dynamic
+    # slice each (an XLA gather here may be offloaded to the SparseCore).
+    pages_per_seq = page_indices.shape[0] // num_seqs
+    table = jnp.pad(
+        page_indices.reshape(num_seqs, pages_per_seq), ((0, 0), (0, pages_per_seq))
+    )
+    local_table = jnp.stack(
+        [
+            jax.lax.dynamic_slice_in_dim(table[i], lo[i], pages_per_seq)
+            for i in range(num_seqs)
+        ]
+    ).reshape(-1)
+    picked, scores = _pick_pools(
+        query,
+        head_weights,
+        pooled_cache,
+        local_lens,
+        local_table,
+        cu_q_lens,
+        distribution,
+        weight_scale=weight_scale,
+        n_pick=n_pick,
+        kpool=kpool,
+        decode_query_size=dqs,
+        row_start=None,
+        row_count=0,
+        return_scores=True,
+        # One request per decode block: a rank's slices sit in few requests,
+        # and a block of 4 requests costs its longest member's steps for all 4.
+        decode_req_batch_size=1,
+    )  # i32[T, n_pick] slice-relative pools, ascending, then -1
+    slice_pools = jnp.repeat((hi - lo) * pool_page_size, dqs)[:, None]
+    first_pool = jnp.repeat(lo * pool_page_size, dqs)[:, None]
+    keep = (picked >= 0) & (picked < slice_pools)
+    ids = jnp.where(keep, picked + first_pool + 1, 0)
+    scores = jnp.where(keep, scores, jnp.int32(_BITS_NEG_INF))
+    block = jnp.stack([ids, scores], axis=1).reshape(num_seqs, dqs, 2, n_pick)
+    block = jnp.where((hi > lo)[:, None, None, None], block, 0)
+    packed = jnp.zeros((num_seqs + num_ranks - 1, dqs, 2, n_pick), jnp.int32)
+    return jax.lax.dynamic_update_slice(packed, block, (rank.reshape(()), 0, 0, 0))
+
+
+def kpool_merge_context_slices(
+    packed: jax.Array,  # i32[max_num_seqs + num_ranks - 1, dqs, 2, n_pick]; summed
+    bounds: jax.Array,  # i32[num_ranks + 1, max_num_seqs]
+    kv_lens: jax.Array,  # i32[max_num_seqs]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    *,
+    topk: int,
+    kpool: int,
+    out_width: int = 0,
+) -> jax.Array:  # i32[num_tokens, max(out_width, topk + kpool - 1)]
+    """The token rows of an unsplit ``kpool_score_step`` from the ranks'
+    summed ``kpool_score_context_slice`` outputs.
+
+    Each row's candidates are laid out rank after rank, and the ranks' slices
+    of a request follow its pages in order, so candidate columns ascend with
+    the pool id. The SparseCore top-k takes the best ``topk // kpool`` of them,
+    ties to the lowest column, in column order: the pools, and their order,
+    that the unsplit call's top-k over the whole row picks, and emits their
+    pool ids itself (sparsecore_topk_values), with no XLA gather.
+    """
+    from sglang_tpu.dsv4.sparsecore_topk import sparsecore_topk_values
+
+    num_seqs = kv_lens.shape[0]
+    num_ranks = bounds.shape[0] - 1
+    _, dqs, _, n_pick = packed.shape
+    num_tokens = num_seqs * dqs
+    # [S, R, dqs, 2, n_pick]: slot i + r of every request i.
+    win = jnp.stack([packed[i : i + num_ranks] for i in range(num_seqs)])
+    covered = (bounds[1:] > bounds[:-1]).T[:, :, None, None]  # [S, R, 1, 1]
+    ids = win[:, :, :, 0] - 1
+    ok = covered & (ids >= 0)
+    ids = jnp.where(ok, ids, -1).transpose(0, 2, 1, 3)
+    scores = jnp.where(ok, win[:, :, :, 1], jnp.int32(_BITS_NEG_INF))
+    scores = scores.transpose(0, 2, 1, 3)
+    width = num_ranks * n_pick
+    picked = sparsecore_topk_values(
+        scores.reshape(num_tokens, width), ids.reshape(num_tokens, width), n_pick
+    )
+    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, num_tokens)
     return expand_picked(
         picked, pos, valid, topk=topk, kpool=kpool, out_width=out_width
     )
@@ -633,6 +855,65 @@ def kpool_indexer_step(
         row_count=row_count,
     )
     return out, raw_cache, pooled_cache
+
+
+def kpool_indexer_context_slice(
+    query: jax.Array,  # bf16[num_tokens, n_heads, d]; not rotated
+    key: jax.Array,  # bf16[num_tokens, d]
+    gate: jax.Array,  # bf16[num_tokens, d]
+    head_weights: jax.Array,  # f32[num_tokens, n_heads]
+    ape: jax.Array,  # f32[kpool, d]
+    raw_cache: jax.Array,  # bf16[num_pages, page_size, 2 * d]: key | gate
+    pooled_cache: jax.Array,  # u8[num_pages, page_size // 4, 4, record_bytes]
+    kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    bounds: jax.Array,  # i32[num_ranks + 1, max_num_seqs]; context_split_bounds
+    rank: jax.Array,  # i32[1]
+    *,
+    weight_scale: float,
+    topk: int,
+    kpool: int,
+    decode_query_size: int,
+    max_query_length: int | None = None,
+    raw_page_base: jax.Array | None = None,
+    raw_ring_pages_cnt: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``kpool_indexer_step`` under the context split: store every token's raw
+    key and close every pool, then score this rank's slices
+    (``kpool_score_context_slice``). Returns (packed, raw_cache, pooled_cache)."""
+    raw_cache, pooled_cache = store_pooled_keys(
+        key,
+        gate,
+        ape,
+        raw_cache,
+        pooled_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        kpool=kpool,
+        max_query_length=max_query_length,
+        raw_page_base=raw_page_base,
+        raw_ring_pages_cnt=raw_ring_pages_cnt,
+    )
+    packed = kpool_score_context_slice(
+        query,
+        head_weights,
+        pooled_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        bounds,
+        rank,
+        weight_scale=weight_scale,
+        topk=topk,
+        kpool=kpool,
+        decode_query_size=decode_query_size,
+    )
+    return packed, raw_cache, pooled_cache
 
 
 def expand_picked(

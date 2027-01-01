@@ -171,6 +171,7 @@ class TestVerifySplitOp(CustomTestCase):
         for name in (
             "_kv_lens",
             "_raw_ring_args",
+            "_context_split_applies",
             "_indexer_split_rows",
             "_verify_split_rows",
             "_attention_split_rows",
@@ -208,6 +209,116 @@ class TestVerifySplitOp(CustomTestCase):
         self.assertEqual(args[-4:], (4, rows, 0, 4))
         picked = backend._kpool_expand_op.call_args.args[0]
         self.assertEqual(tuple(picked.shape), (num_tokens, n_pick))
+
+
+class TestVerifyContextSplitOp(CustomTestCase):
+    """With the context split ops built, a pooled verify batch scores this
+    rank's page slices, all-reduces the packed candidates and merges them."""
+
+    cu_q_lens = torch.arange(0, 49, 4, dtype=torch.int32)  # 12 slots x 4 rows
+
+    def _backend(self, dcp=1):
+        packed = torch.ones(12 + 8 - 1, 4, 2, 512, dtype=torch.int32)
+        backend = SimpleNamespace(
+            _idx_split_group=SimpleNamespace(
+                world_size=8, all_reduce=MagicMock(side_effect=lambda t: 8 * t)
+            ),
+            _idx_split_size=8,
+            _kpool=4,
+            _topk=2048,
+            _kpool_width=2051,
+            _dcp=dcp,
+            page_size=128,
+            raw_ring_pages_cnt=0,
+            _kpool_context_ops=(
+                MagicMock(return_value="bounds"),
+                MagicMock(return_value=packed),
+                MagicMock(return_value="rows"),
+            ),
+            forward_metadata=SimpleNamespace(
+                kv_lens="kv_lens",
+                page_indices="page_indices",
+                cu_q_lens=self.cu_q_lens,
+                distribution="distribution",
+                decode_query_size=4,
+                segments="all",
+                context_split_bounds=None,
+            ),
+            token_to_kv_pool=SimpleNamespace(
+                get_index_key_cache=lambda layer_id: f"index{layer_id}",
+                get_kpool_raw_cache=lambda layer_id: f"raw{layer_id}",
+            ),
+        )
+        for name in (
+            "_kv_lens",
+            "_raw_ring_args",
+            "_context_split_applies",
+            "_indexer_split_rows",
+            "_index_topk_kpool_context_split",
+        ):
+            setattr(
+                backend,
+                name,
+                functools.partial(
+                    getattr(TpuPallasSparseMlaAttnBackend, name), backend
+                ),
+            )
+        return backend
+
+    def _layer(self, backend, layer_id, rank=3):
+        q = torch.zeros(48, 1)
+        with patch(
+            "sglang.srt.layers.dp_attention._rank_tensor",
+            return_value=torch.tensor(rank),
+        ):
+            return TpuPallasSparseMlaAttnBackend.index_topk_kpool(
+                backend,
+                forward_batch=SimpleNamespace(
+                    spec_info=None, forward_mode=SimpleNamespace()
+                ),
+                layer_id=layer_id,
+                query=q,
+                key=q,
+                gate=q,
+                head_weights=q,
+                ape=q,
+                weight_scale=1.0,
+                kpool=4,
+            )
+
+    def test_verify_splits_the_context(self):
+        backend = self._backend()
+        bounds_op, split_op, merge_op = backend._kpool_context_ops
+        self.assertEqual(self._layer(backend, 2), "rows")
+        self.assertEqual(self._layer(backend, 5), "rows")
+        # The bounds are built once per forward, for 8 ranks of 128-token pages.
+        bounds_op.assert_called_once_with("kv_lens", "distribution", 8, 128)
+        args = split_op.call_args.args
+        self.assertEqual(args[5:7], ("raw5", "index5"))
+        self.assertEqual(args[11], "bounds")
+        self.assertEqual(args[12].dtype, torch.int32)
+        self.assertEqual(args[12].tolist(), [3])
+        # (..., max_query_length, raw_ring_pages_cnt, decode_query_size)
+        self.assertEqual(args[-3:], (4, 0, 4))
+        merge_args = merge_op.call_args.args
+        self.assertTrue(torch.equal(merge_args[0], 8 * split_op.return_value))
+        self.assertIs(merge_args[3], self.cu_q_lens)
+        self.assertEqual(
+            merge_args[1:3] + merge_args[4:],
+            ("bounds", "kv_lens", "distribution", 2048, 4, 2051),
+        )
+        # Verify rows are not also split by rows.
+        self.assertEqual(backend._indexer_split_rows(None, 48), 0)
+
+    def test_dcp_keeps_the_row_split(self):
+        self.assertFalse(self._backend(dcp=8)._context_split_applies(48))
+
+    def test_needs_decode_query_size_rows_per_slot(self):
+        backend = self._backend()
+        self.assertTrue(backend._context_split_applies(48))
+        self.assertFalse(backend._context_split_applies(40))
+        backend.forward_metadata.decode_query_size = 1
+        self.assertFalse(backend._context_split_applies(12))
 
 
 if __name__ == "__main__":

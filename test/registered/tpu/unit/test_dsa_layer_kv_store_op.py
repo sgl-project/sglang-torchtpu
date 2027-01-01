@@ -211,6 +211,7 @@ def _backend(step, *, qblock_prefill):
         "_kv_cache_buffers",
         "_kv_lens",
         "_attention_split_rows",
+        "_context_split_applies",
         "_raw_ring_args",
         "_latents_for_store",
     ):

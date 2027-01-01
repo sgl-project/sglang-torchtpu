@@ -200,6 +200,11 @@ class PallasForwardMetadata:
     # i64[max_num_seqs]  each row's request slot (device), whose ring starts at
     # slot * raw_ring_pages_cnt
     raw_ring_slots: torch.Tensor | None = None
+    # Pooled DSA indexer context split of verify rows (attention_pallas_mla_sparse
+    # ._index_topk_kpool_context_split): i32[attn_tp + 1, max_num_seqs]  page
+    # boundaries of each rank's slice of each request, built by the forward's
+    # first indexer layer and shared by the rest.
+    context_split_bounds: torch.Tensor | None = None
     # Prefill context parallelism using ring attention (SGLANG_TPU_PCP_MODE=ring)
     cp_ring: PcpRingMetadata | None = None
     # Sparse MLA under DCP only: i32[max_num_seqs * pages_per_seq * dcp]  the

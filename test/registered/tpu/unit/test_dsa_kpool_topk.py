@@ -8,10 +8,12 @@ prefill, decode and speculative-verify steps. Scoring runs on the StreamIndex
 Pallas kernel, so this needs a TPU.
 """
 
+import itertools
 import os
 import sys
 import unittest
 from functools import partial
+from unittest import mock
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
@@ -303,25 +305,20 @@ class TestKpoolIndexerStep(CustomTestCase):
                 self.assertTrue((full[sum(new) :] == -1).all())
                 raw, pooled = raw_next, pooled_next
 
-    def test_verify_token_split_matches_unsplit(self):
-        # The token split of a speculative-verify batch (4 rows per request) on
-        # one device: every rank's window of whole requests, at least 9 rows,
-        # put together in rank order and expanded, must be the unsplit rows bit
-        # for bit. Eight requests prefill to different lengths, then each
-        # verifies 4 tokens.
-        dqs, topk, width = 4, 256, 256 + KPOOL - 1
-        lens = np.asarray([300, 2000, 77, 1500, 900, 1024, 640, 1800])
-        num_seqs, pages_per_seq = len(lens), 16
+    def _verify_batch(self, lens, dqs, topk, width, pages_per_seq=16, dead=0):
+        """Prefill requests of ``lens`` tokens, then one verify step of ``dqs``
+        rows each, in a bucket with ``dead`` more request slots (length 3, no
+        rows). Returns (run, verify args, unsplit rows, pooled cache after)."""
+        live = len(lens)
+        num_seqs = live + dead
         rng = np.random.default_rng(3)
 
         def f(*shape, dtype=jnp.bfloat16):
             return jnp.asarray(rng.standard_normal(shape), jnp.float32).astype(dtype)
 
-        def run(args, **kw):
+        def run(args, step=kp.kpool_indexer_step, **kw):
             return jax.jit(
-                lambda *a: kp.kpool_indexer_step(
-                    *a, weight_scale=1.0, topk=topk, kpool=KPOOL, out_width=width, **kw
-                )
+                lambda *a: step(*a, weight_scale=1.0, topk=topk, kpool=KPOOL, **kw)
             )(*args)
 
         pages = jnp.asarray(1 + np.arange(num_seqs * pages_per_seq), jnp.int32)
@@ -332,7 +329,8 @@ class TestKpoolIndexerStep(CustomTestCase):
         )
         # Prefill every request's prompt in one 16384-token bucket.
         tokens = 16384
-        cu = jnp.asarray(np.concatenate([[0], np.cumsum(lens)]), jnp.int32)
+        cu = np.concatenate([[0], np.cumsum(lens)])
+        cu = jnp.asarray(np.pad(cu, (0, dead), mode="edge"), jnp.int32)
         prefill = [
             f(tokens, HEADS, D),
             f(tokens, D),
@@ -341,17 +339,15 @@ class TestKpoolIndexerStep(CustomTestCase):
             f(KPOOL, D, dtype=jnp.float32),
             raw,
             pooled,
-            jnp.asarray(lens, jnp.int32),
+            jnp.asarray(np.pad(lens, (0, dead)), jnp.int32),
             pages,
             cu,
-            jnp.asarray([0, 0, num_seqs], jnp.int32),
+            jnp.asarray([0, 0, live], jnp.int32),
         ]
-        _, raw, pooled = run(prefill)
-        # Verify: 4 rows per request, every request in the decode range.
+        _, raw, pooled = run(prefill, out_width=width)
+        # Verify: dqs rows per request, every request in the decode range; the
+        # dead slots' rows pad the bucket.
         tokens = dqs * num_seqs
-        kv_lens = jnp.asarray(lens + dqs, jnp.int32)
-        cu = jnp.asarray(dqs * np.arange(num_seqs + 1), jnp.int32)
-        dist = jnp.asarray([num_seqs] * 3, jnp.int32)
         args = [
             f(tokens, HEADS, D),
             f(tokens, D),
@@ -360,13 +356,28 @@ class TestKpoolIndexerStep(CustomTestCase):
             prefill[4],
             raw,
             pooled,
-            kv_lens,
+            jnp.asarray(
+                np.pad(np.asarray(lens) + dqs, (0, dead), constant_values=3),
+                jnp.int32,
+            ),
             pages,
-            cu,
-            dist,
+            jnp.asarray(dqs * np.minimum(np.arange(num_seqs + 1), live), jnp.int32),
+            jnp.asarray([live] * 3, jnp.int32),
         ]
-        full, _, pooled_next = run(args, decode_query_size=dqs)
-        full = np.asarray(full)
+        full, _, pooled_next = run(args, out_width=width, decode_query_size=dqs)
+        return run, args, np.asarray(full), pooled_next
+
+    def test_verify_token_split_matches_unsplit(self):
+        # The token split of a speculative-verify batch (4 rows per request) on
+        # one device: every rank's window of whole requests, at least 9 rows,
+        # put together in rank order and expanded, must be the unsplit rows bit
+        # for bit. Eight requests prefill to different lengths, then each
+        # verifies 4 tokens.
+        dqs, topk, width = 4, 256, 256 + KPOOL - 1
+        lens = [300, 2000, 77, 1500, 900, 1024, 640, 1800]
+        run, args, full, pooled_next = self._verify_batch(lens, dqs, topk, width)
+        tokens = dqs * len(lens)
+        kv_lens, cu, dist = args[7], args[9], args[10]
         rows = 12  # _verify_split_rows: 32 verify rows at TP8 and TP4
         for tp in (8, 4):
             with self.subTest(tp=tp):
@@ -402,6 +413,61 @@ class TestKpoolIndexerStep(CustomTestCase):
                         row_count=rows,
                     )
                     self.assertFalse(np.array_equal(np.asarray(wrong), slices[0]))
+
+    def test_verify_context_split_matches_unsplit(self):
+        # The context split of a verify batch on one device: every rank scores
+        # its page slices of the requests; the sum of the ranks' packed slices
+        # (the all-reduce), merged, must be the unsplit rows bit for bit. With
+        # page-group cuts, then with cuts at any page: those lengths put a cut
+        # right before a request's last page holding fewer than dqs - 1 tokens,
+        # where the rows see fewer of the slice's pools than it has, at each dqs
+        # and tp. 7 rows per request see one pool past a slice's end.
+        topk, width = 256, 256 + KPOOL - 1
+        # (lens, cut alignment, dead request slots of the bucket)
+        cases = (
+            ([300, 2000, 77, 1500, 900, 128, 640, 1800], 8, 0),
+            ([1213, 125, 725, 1260, 1527, 637, 1, 1405], 1, 0),
+            ([300, 2000, 77, 1500, 900, 128], 8, 2),
+        )
+        for (lens, align, dead), dqs in itertools.product(cases, (4, 7)):
+            run, args, full, pooled_next = self._verify_batch(
+                lens, dqs, topk, width, dead=dead
+            )
+            kv_lens, cu, dist = args[7], args[9], args[10]
+            for tp in (8, 4):
+                with (
+                    self.subTest(align=align, dead=dead, dqs=dqs, tp=tp),
+                    mock.patch.object(kp, "_CONTEXT_SPLIT_PAGE_ALIGN", align),
+                ):
+                    bounds = kp.context_split_bounds(
+                        kv_lens, dist, num_ranks=tp, page_size=PAGE
+                    )
+                    slices = []
+                    for rank in range(tp):
+                        packed, _, pooled_r = run(
+                            [*args[:11], bounds, jnp.asarray([rank], jnp.int32)],
+                            step=kp.kpool_indexer_context_slice,
+                            decode_query_size=dqs,
+                        )
+                        np.testing.assert_array_equal(
+                            np.asarray(pooled_r), np.asarray(pooled_next)
+                        )
+                        slices.append(packed)
+                    merged = partial(
+                        kp.kpool_merge_context_slices,
+                        bounds=bounds,
+                        kv_lens=kv_lens,
+                        cu_q_lens=cu,
+                        distribution=dist,
+                        topk=topk,
+                        kpool=KPOOL,
+                        out_width=width,
+                    )
+                    np.testing.assert_array_equal(np.asarray(merged(sum(slices))), full)
+                    # A rank's slices missing from the sum change the rows.
+                    self.assertFalse(
+                        np.array_equal(np.asarray(merged(sum(slices[1:]))), full)
+                    )
 
     def test_prefill_raw_cache_matches_the_row_scatter(self):
         # Three requests (mid-page, whole-page, and empty prefix) plus bucket

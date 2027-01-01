@@ -36,6 +36,9 @@ _PALLAS_DSA_KPOOL_TOPK_OP = None
 _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP = None
+_PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP = None
+_PALLAS_DSA_KPOOL_CONTEXT_SPLIT_OP = None
+_PALLAS_DSA_KPOOL_CONTEXT_MERGE_OP = None
 
 
 def build_dsa_index_topk_op():
@@ -883,6 +886,296 @@ def build_dsa_kpool_expand_window_op():
     custom_op.register_fake(_fake_impl)
 
     _PALLAS_DSA_KPOOL_EXPAND_WINDOW_OP = custom_op
+    return custom_op
+
+
+def build_dsa_kpool_context_bounds_op():
+    """Register ``context_split_bounds`` as a torch custom op, once: the page
+    range each attention-TP rank scores of every request under the pooled
+    indexer's context split (built once per forward)."""
+    global _PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP
+    if _PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP is not None:
+        return _PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP
+
+    import jax  # noqa: F401  (force loud failure if JAX is missing)
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.dsa_kpool_topk import context_split_bounds
+
+    op_name = "sglang_tpu_pallas::dsa_kpool_context_bounds"
+
+    def _wrapped(
+        kv_lens: jax.Array, distribution: jax.Array, num_ranks: int, page_size: int
+    ) -> jax.Array:
+        return context_split_bounds(
+            kv_lens, distribution, num_ranks=num_ranks, page_size=page_size
+        )
+
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped,
+        name=f"jax_{op_name}",
+        static_argnums=argnums(_wrapped, "num_ranks", "page_size"),
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
+    def custom_op(
+        kv_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        num_ranks: int,
+        page_size: int,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            return jax_kernel(kv_lens, distribution, num_ranks, page_size)
+
+    def _fake_impl(
+        kv_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        num_ranks: int,
+        page_size: int,
+    ):
+        return torch.empty(
+            (num_ranks + 1, kv_lens.shape[0]), dtype=torch.int32, device=kv_lens.device
+        )
+
+    custom_op.register_fake(_fake_impl)
+
+    _PALLAS_DSA_KPOOL_CONTEXT_BOUNDS_OP = custom_op
+    return custom_op
+
+
+def build_dsa_kpool_topk_context_split_op():
+    """Register the pooled indexer step under the context split as a torch
+    custom op, once: like ``dsa_kpool_topk`` it stores every token's raw key
+    and closes every pool, then it scores only this rank's page slice of each
+    request (``kpool_score_context_slice``) and returns the candidates packed
+    for the all-reduce that ``dsa_kpool_context_merge`` reads."""
+    global _PALLAS_DSA_KPOOL_CONTEXT_SPLIT_OP
+    if _PALLAS_DSA_KPOOL_CONTEXT_SPLIT_OP is not None:
+        return _PALLAS_DSA_KPOOL_CONTEXT_SPLIT_OP
+
+    import jax  # noqa: F401  (force loud failure if JAX is missing)
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+        kpool_indexer_context_slice,
+    )
+
+    op_name = "sglang_tpu_pallas::dsa_kpool_topk_context_split"
+
+    # Positional jax.Array tensors, as in build_dsa_index_topk_op.
+    def _wrapped(
+        query: jax.Array,
+        key: jax.Array,
+        gate: jax.Array,
+        head_weights: jax.Array,
+        ape: jax.Array,
+        raw_cache: jax.Array,
+        pooled_cache: jax.Array,
+        kv_lens: jax.Array,
+        page_indices: jax.Array,
+        cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        bounds: jax.Array,
+        rank: jax.Array,
+        raw_page_base: jax.Array,
+        weight_scale: float,
+        topk: int,
+        kpool: int,
+        max_query_length: int,
+        raw_ring_pages_cnt: int,
+        decode_query_size: int,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return kpool_indexer_context_slice(
+            query,
+            key,
+            gate,
+            head_weights,
+            ape,
+            raw_cache,
+            pooled_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            bounds,
+            rank,
+            weight_scale=weight_scale,
+            topk=topk,
+            kpool=kpool,
+            decode_query_size=decode_query_size,
+            max_query_length=max_query_length or None,
+            raw_page_base=raw_page_base,
+            raw_ring_pages_cnt=raw_ring_pages_cnt,
+        )
+
+    raw_argnum, pooled_argnum = argnums(_wrapped, "raw_cache", "pooled_cache")
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped,
+        name=f"jax_{op_name}",
+        static_argnums=argnums(
+            _wrapped,
+            "weight_scale",
+            "topk",
+            "kpool",
+            "max_query_length",
+            "raw_ring_pages_cnt",
+            "decode_query_size",
+        ),
+        donate_argnums=(raw_argnum, pooled_argnum),
+        input_output_aliases={raw_argnum: 1, pooled_argnum: 2},
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(
+        op_name,
+        mutates_args=("raw_cache", "pooled_cache"),
+        device_types=["tpu"],
+    )
+    def custom_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        ape: torch.Tensor,
+        raw_cache: torch.Tensor,
+        pooled_cache: torch.Tensor,
+        kv_lens: torch.Tensor,
+        page_indices: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        bounds: torch.Tensor,
+        rank: torch.Tensor,
+        raw_page_base: torch.Tensor,
+        weight_scale: float,
+        topk: int,
+        kpool: int,
+        max_query_length: int,
+        raw_ring_pages_cnt: int,
+        decode_query_size: int,
+    ) -> torch.Tensor:
+        # See build_dsa_index_topk_op: JAX needs the TPU info to compile here.
+        with tpu_info_for_cpu_export():
+            packed, _raw, _pooled = jax_kernel(
+                query,
+                key,
+                gate,
+                head_weights,
+                ape,
+                raw_cache,
+                pooled_cache,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                bounds,
+                rank,
+                raw_page_base,
+                weight_scale,
+                topk,
+                kpool,
+                max_query_length,
+                raw_ring_pages_cnt,
+                decode_query_size,
+            )
+        return packed
+
+    def _fake_impl(query: torch.Tensor, *args, **kwargs):
+        kv_lens, bounds = args[6], args[10]
+        topk, kpool = args[14:16]
+        decode_query_size = args[18]
+        slots = kv_lens.shape[0] + bounds.shape[0] - 2
+        return torch.empty(
+            (slots, decode_query_size, 2, topk // kpool),
+            dtype=torch.int32,
+            device=query.device,
+        )
+
+    custom_op.register_fake(_fake_impl)
+
+    _PALLAS_DSA_KPOOL_CONTEXT_SPLIT_OP = custom_op
+    return custom_op
+
+
+def build_dsa_kpool_context_merge_op():
+    """Register ``kpool_merge_context_slices`` as a torch custom op, once: the
+    last step of the pooled indexer's context split, from the all-reduced
+    candidates of every rank to the token rows of an unsplit call."""
+    global _PALLAS_DSA_KPOOL_CONTEXT_MERGE_OP
+    if _PALLAS_DSA_KPOOL_CONTEXT_MERGE_OP is not None:
+        return _PALLAS_DSA_KPOOL_CONTEXT_MERGE_OP
+
+    import jax  # noqa: F401  (force loud failure if JAX is missing)
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.dsa_kpool_topk import kpool_merge_context_slices
+
+    op_name = "sglang_tpu_pallas::dsa_kpool_context_merge"
+
+    def _wrapped(
+        packed: jax.Array,
+        bounds: jax.Array,
+        kv_lens: jax.Array,
+        cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ) -> jax.Array:
+        return kpool_merge_context_slices(
+            packed,
+            bounds,
+            kv_lens,
+            cu_q_lens,
+            distribution,
+            topk=topk,
+            kpool=kpool,
+            out_width=out_width,
+        )
+
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped,
+        name=f"jax_{op_name}",
+        static_argnums=argnums(_wrapped, "topk", "kpool", "out_width"),
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
+    def custom_op(
+        packed: torch.Tensor,
+        bounds: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            return jax_kernel(
+                packed, bounds, kv_lens, cu_q_lens, distribution, topk, kpool, out_width
+            )
+
+    def _fake_impl(
+        packed: torch.Tensor,
+        bounds: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ):
+        width = max(out_width, topk + kpool - 1)
+        return torch.empty(
+            (kv_lens.shape[0] * packed.shape[1], width),
+            dtype=torch.int32,
+            device=packed.device,
+        )
+
+    custom_op.register_fake(_fake_impl)
+
+    _PALLAS_DSA_KPOOL_CONTEXT_MERGE_OP = custom_op
     return custom_op
 
 

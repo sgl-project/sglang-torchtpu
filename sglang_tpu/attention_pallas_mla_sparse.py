@@ -59,8 +59,11 @@ from sglang_tpu.dsa_index_dcp import (
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
     build_dsa_index_topk_split_op,
+    build_dsa_kpool_context_bounds_op,
+    build_dsa_kpool_context_merge_op,
     build_dsa_kpool_expand_op,
     build_dsa_kpool_expand_window_op,
+    build_dsa_kpool_topk_context_split_op,
     build_dsa_kpool_topk_op,
     build_dsa_kpool_topk_split_op,
     indexer_forward,
@@ -665,6 +668,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         self._idx_split_min_tokens = 0
         self._index_topk_split_op = None
         self._kpool_expand_op = None
+        self._kpool_context_ops = None
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
@@ -690,6 +694,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             # per row), not token rows, and expand them after the all-reduce.
             self._index_topk_split_op = build_dsa_kpool_topk_split_op()
             self._kpool_expand_op = build_dsa_kpool_expand_op()
+            self._kpool_context_ops = (
+                build_dsa_kpool_context_bounds_op(),
+                build_dsa_kpool_topk_context_split_op(),
+                build_dsa_kpool_context_merge_op(),
+            )
         else:
             self._index_topk_split_op = build_dsa_index_topk_split_op()
 
@@ -705,6 +714,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             return 0
         decode_query_size = self.forward_metadata.decode_query_size
         if decode_query_size > 1:
+            if self._context_split_applies(num_tokens):
+                return 0  # index_topk_kpool splits the context instead
             return self._verify_split_rows(num_tokens, decode_query_size)
         if not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed():
             return 0  # decode, idle
@@ -736,6 +747,19 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # Fewer than two full windows would save less scoring than the
         # all-reduce the split adds.
         return rows if 2 * rows <= num_tokens else 0
+
+    def _context_split_applies(self, num_tokens: int) -> bool:
+        """Whether this forward's pooled indexer splits the context of its
+        verify or draft-extend rows over attention TP
+        (_index_topk_kpool_context_split) instead of splitting the rows: a
+        static decision, like _indexer_split_rows. The split's packing takes
+        decode_query_size rows for every request slot."""
+        # getattr: tests build the backend without __init__.
+        if getattr(self, "_kpool_context_ops", None) is None or self._dcp > 1:
+            return False
+        metadata = self.forward_metadata
+        dqs = metadata.decode_query_size
+        return dqs > 1 and num_tokens == (metadata.cu_q_lens.shape[0] - 1) * dqs
 
     def _attention_split_rows(
         self, forward_batch: ForwardBatch, num_tokens: int
@@ -1115,6 +1139,18 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 weight_scale=weight_scale,
                 kpool=kpool,
             )
+        if self._context_split_applies(query.shape[0]):
+            return self._index_topk_kpool_context_split(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                query=query,
+                key=key,
+                gate=gate,
+                head_weights=head_weights,
+                ape=ape,
+                weight_scale=weight_scale,
+                kpool=kpool,
+            )
         metadata = self.forward_metadata
         pool = self.token_to_kv_pool
         split_rows = self._indexer_split_rows(forward_batch, query.shape[0])
@@ -1255,6 +1291,79 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if rows < _TOKEN_SPLIT_MIN_ROWS_PER_RANK:
             return 0
         return rows
+
+    def _index_topk_kpool_context_split(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        ape: torch.Tensor,
+        weight_scale: float,
+        kpool: int,
+    ) -> torch.Tensor:
+        """index_topk_kpool of verify and draft-extend rows with the context
+        split.
+
+        Every rank stores all tokens' raw keys and closes all pools, as
+        unsplit. Scoring is split by context, not by rows: the requests' pages,
+        end to end, are cut into one equal run per attention-TP rank
+        (``context_split_bounds``), and each rank scores every row against its
+        run only, so the ranks' scoring work is even however the context is
+        spread over the requests, and one long request is shared by all of
+        them. An int32 all-reduce gathers each slice's best pools and their
+        scores, and the merge picks, per row, the pools an unsplit call picks.
+        """
+        from sglang.srt.layers.dp_attention import _rank_tensor
+
+        metadata = self.forward_metadata
+        pool = self.token_to_kv_pool
+        kv_lens = _index_kv_lens(self, forward_batch)
+        bounds_op, split_op, merge_op = self._kpool_context_ops
+        bounds = metadata.context_split_bounds
+        if bounds is None:
+            bounds = bounds_op(
+                kv_lens, metadata.distribution, self._idx_split_size, self.page_size
+            )
+            metadata.context_split_bounds = bounds
+        rank = _rank_tensor("attn_tp", query.device).to(torch.int32).reshape(1)
+        raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
+        packed = split_op(
+            query.contiguous(),
+            key.contiguous(),
+            gate.contiguous(),
+            head_weights.contiguous(),
+            ape.contiguous(),
+            pool.get_kpool_raw_cache(layer_id),
+            pool.get_index_key_cache(layer_id),
+            kv_lens,
+            _index_page_indices(self),
+            metadata.cu_q_lens,
+            metadata.distribution,
+            bounds,
+            rank,
+            raw_page_base,
+            weight_scale,
+            self._topk,
+            kpool,
+            _kpool_query_bound(metadata, num_tokens=query.shape[0]),
+            raw_ring_pages_cnt,
+            metadata.decode_query_size,
+        )  # i32[max_num_seqs + attn_tp - 1, decode_query_size, 2, topk // kpool]
+        packed = self._idx_split_group.all_reduce(packed)
+        return merge_op(
+            packed,
+            bounds,
+            kv_lens,
+            metadata.cu_q_lens,
+            metadata.distribution,
+            self._topk,
+            kpool,
+            self._kpool_width,
+        )
 
     def _index_topk_kpool_dcp(
         self,
