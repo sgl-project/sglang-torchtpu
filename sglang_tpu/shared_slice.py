@@ -16,6 +16,8 @@ import logging
 import math
 import os
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Callable, Optional
@@ -60,23 +62,22 @@ def spec() -> Optional[SharedSlice]:
     return SharedSlice(int(offset), int(size), host, int(port))
 
 
-def _check_world_groups() -> None:
+def check_world_groups(context: str = "multi-engine shared slices") -> None:
+    """Refuse features that build groups over the default world, which other
+    engines or the caller share."""
     # Verification creates a slice-wide Gloo group before exiting. Other
     # engines may be serving rather than verifying and will never join it.
     if os.environ.get("VERIFY_SPMD_SAFE") == "1":
-        raise ValueError("Disable VERIFY_SPMD_SAFE for multi-engine shared slices")
+        raise ValueError(f"Disable VERIFY_SPMD_SAFE for {context}")
     # Node fan-out creates Gloo groups over the default world. Independent
     # engines would reuse group names in the same slice-wide store.
     if core_envs.SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST.get():
         raise ValueError(
-            "Disable SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST for "
-            "multi-engine shared slices"
+            f"Disable SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST for {context}"
         )
     # The checker discovers its Gloo groups with a default-world gather.
     if core_envs.SGLANG_ENABLE_RANK_CONSENSUS_CHECKER.get():
-        raise ValueError(
-            "Disable SGLANG_ENABLE_RANK_CONSENSUS_CHECKER for multi-engine shared slices"
-        )
+        raise ValueError(f"Disable SGLANG_ENABLE_RANK_CONSENSUS_CHECKER for {context}")
 
 
 class SharedSliceStorageGuard:
@@ -111,7 +112,7 @@ def validate_multi_engine_launch(cfg) -> None:
     shared = spec()
     if shared is None:
         raise ValueError(f"Multi-engine serving requires {ENV_VAR}")
-    _check_world_groups()
+    check_world_groups()
     # Ray builds fresh engine-local endpoints instead of inheriting the slice's.
     if cfg.use_ray:
         raise ValueError("Disable --use-ray for multi-engine shared slices")
@@ -181,7 +182,7 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
     if multi_engine:
         # The worker's LOCAL_WORLD_SIZE is engine-local: two engines on the
         # same host would otherwise both start binding devices at zero.
-        _check_world_groups()
+        check_world_groups()
         local_world = _host_width(shared)
         os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
     os.environ["RANK"] = str(slice_rank)
@@ -338,6 +339,21 @@ def default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
 
     _state.original_pallas_mesh = original
     torch.tpu.pallas.get_pallas_mesh = get_pallas_mesh
+
+
+@contextmanager
+def process_pallas_mesh() -> Iterator[None]:
+    """Give code outside the engine the process's own Pallas mesh default."""
+    original = _state.original_pallas_mesh
+    if original is None:
+        yield
+        return
+    engine_mesh = torch.tpu.pallas.get_pallas_mesh
+    torch.tpu.pallas.get_pallas_mesh = original
+    try:
+        yield
+    finally:
+        torch.tpu.pallas.get_pallas_mesh = engine_mesh
 
 
 def _validate_engine_placements(

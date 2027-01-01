@@ -38,7 +38,8 @@ Measured against the fork at the wave-0 move; re-audit after every sync.
 
 Closed: hybrid-SWA MHA models (the OOT pool and allocator arms mirror the TPU
 arms); the import-time `init_backend()` call (`TpuOOTPlatform.init_backend`
-defers to the worker bootstrap); MLA and sparse attention (DSA) pool
+defers to the worker bootstrap, or to `init_embedded_backend` in an embedded
+engine's process); MLA and sparse attention (DSA) pool
 construction (`TpuOOTPlatform` inherits `TpuSRTPlatform`'s pool builders);
 `get_device_memory_capacity`, which reports nothing for TPU in both modes.
 

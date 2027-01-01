@@ -1707,8 +1707,13 @@ class TpuSRTPlatform(SRTPlatform):
         # (localhost) env that never applies to the actual ranks. Still apply
         # the libtpu/env overrides now so actors inherit them before importing
         # torch_tpu.
+        # An embedded engine's caller already built its TorchTPU world, so its
+        # resolution only applies the overrides: no DP session, no slicebuilder.
+        embedded = self._embedded_launch
+        if embedded:
+            self._embedded_defaults_applied = True
         # One device per scheduler process across all pipeline stages.
-        if cfg.dp_size > 1:
+        if cfg.dp_size > 1 and not embedded:
             dp_replicas.validate_dp_replicas(cfg)
             dp_replicas.prepare_host_session(
                 cfg.dp_size,
@@ -1718,7 +1723,7 @@ class TpuSRTPlatform(SRTPlatform):
             )
         _prepare_tpu_env(
             cfg.dp_size * cfg.tp_size * cfg.pp_size,
-            setup_slicebuilder=not cfg.use_ray,
+            setup_slicebuilder=not cfg.use_ray and not embedded,
         )
 
         from sglang_tpu.env_override import (
@@ -2442,6 +2447,8 @@ class TpuSRTPlatform(SRTPlatform):
     # ------------------------------------------------------------------
 
     _dp_replica_session: Optional[dp_replicas.ReplicaSession] = None
+    # Set by init_backend once the plugin's backend setup ran in this process.
+    _backend_initialized: bool = False
 
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
@@ -2501,15 +2508,73 @@ class TpuSRTPlatform(SRTPlatform):
         # so no executor replaces it.
         return None
 
+    # Set by init_embedded_backend: the caller started TorchTPU and owns its environment.
+    _embedded: bool = False
+    # Set while an embedded engine resolves its server args (apply_server_args_defaults).
+    _embedded_launch: bool = False
+    # Set by apply_server_args_defaults inside that scope; a resolved record skips it.
+    _embedded_defaults_applied: bool = False
+
+    @contextmanager
+    def embedded_launch(self):
+        """Scope server-args resolution for an engine in a running TorchTPU process."""
+        self._embedded_launch = True
+        self._embedded_defaults_applied = False
+        try:
+            yield
+        finally:
+            self._embedded_launch = False
+        # Resolution runs the platform defaults unless the record was already
+        # resolved or names no model (model path "none" or "dummy").
+        if not self._embedded_defaults_applied:
+            raise ValueError(
+                "An embedded TPU engine resolves its server args itself and needs "
+                "a model path; pass unresolved ones"
+            )
+
+    def init_embedded_backend(self) -> None:
+        """Initialize the plugin in a process whose TorchTPU runtime is already running.
+
+        For an engine embedded in its caller's process (``sglang_tpu.embedded_engine``).
+        The caller owns the runtime and its launch environment, so this sets no
+        slice-builder, topology or rank variables and joins no shared slice.
+        """
+        from sglang_tpu.env_override import missing_tpu_env_overrides
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if self._backend_initialized:
+            raise RuntimeError(
+                "The TPU backend is already initialized in this process: "
+                "one embedded engine per process"
+            )
+        if (
+            self._dp_replica_session is not None
+            or shared_slice.spec() is not None
+            or tpu_envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get()
+        ):
+            raise RuntimeError(
+                "An embedded TPU engine cannot use DP replicas or a shared slice"
+            )
+        # libtpu read its flags once, when the caller's runtime started.
+        missing = missing_tpu_env_overrides()
+        if missing:
+            raise RuntimeError(
+                f"TorchTPU started without the libtpu flags {' '.join(missing)}. "
+                "Call sglang_tpu.embedded_engine.prepare_process_env() before the "
+                "process first imports torch_tpu."
+            )
+        self._embedded = True
+        self.init_backend()
+
     def init_backend(self) -> None:
-        if getattr(self, "_backend_initialized", False):
+        if self._backend_initialized:
             return
 
         session = self._dp_replica_session
         context = session.initialize() if session is not None else nullcontext()
         with context:
             world_size = os.environ.get("WORLD_SIZE")
-            if world_size is None:
+            if world_size is None and not self._embedded:
                 raise RuntimeError(
                     "TorchTPU backend initialization requires worker WORLD_SIZE. "
                     "Initialize it from the scheduler worker bootstrap."
@@ -2538,30 +2603,35 @@ class TpuSRTPlatform(SRTPlatform):
                 job = slice_owner.enter_slice_env(shared)
                 world_size = os.environ["WORLD_SIZE"]
 
-            # Keep c10d_functional collectives inside the compiled graph. torch_tpu
-            # defaults to materializing collective tensors by forcing graph breaks, which
-            # crashes under torch.compile(fullgraph=True) at TP>1. Setting this to 0/false
-            # disables that guardrail for SPMD TP graphs.
-            os.environ.setdefault(
-                "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", "false"
-            )
+            # An embedded engine shares a runtime and collectives the caller already
+            # configured: it leaves the collective-materialization guard and the
+            # premapped staging pool below to the caller's TorchTPU and libtpu.
+            if not self._embedded:
+                # Keep c10d_functional collectives inside the compiled graph. torch_tpu
+                # defaults to materializing collective tensors by forcing graph breaks,
+                # which crashes under torch.compile(fullgraph=True) at TP>1. Setting
+                # this to 0/false disables that guardrail for SPMD TP graphs.
+                os.environ.setdefault(
+                    "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS", "false"
+                )
             # Allow legacy torch.tpu device APIs (e.g. set_device, is_available,
             # synchronize) called by SGLang's generic runtime bootstrap.
             os.environ.setdefault("TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS", "1")
 
             # Size libtpu's premapped (pinned, DMA-mapped) host staging pool. This is
             # read by libtpu at init, so it MUST be set before `import torch_tpu`.
-            os.environ.setdefault(
-                "TPU_PREMAPPED_BUFFER_SIZE", str(_DEFAULT_TPU_PREMAPPED_BUFFER_SIZE)
-            )
-            premapped_bytes = int(os.environ["TPU_PREMAPPED_BUFFER_SIZE"])
-            # Log the effective size so it's in hand when debugging KV-offload OOMs.
-            logger.info(
-                "libtpu premapped host staging pool: %.2f GiB "
-                "(TPU_PREMAPPED_BUFFER_SIZE=%d); raise it if KV-offload H2D OOMs.",
-                premapped_bytes / (1024 * 1024 * 1024),
-                premapped_bytes,
-            )
+            if not self._embedded:
+                os.environ.setdefault(
+                    "TPU_PREMAPPED_BUFFER_SIZE", str(_DEFAULT_TPU_PREMAPPED_BUFFER_SIZE)
+                )
+                premapped_bytes = int(os.environ["TPU_PREMAPPED_BUFFER_SIZE"])
+                # Log the effective size so it's in hand when debugging KV-offload OOMs.
+                logger.info(
+                    "libtpu premapped host staging pool: %.2f GiB "
+                    "(TPU_PREMAPPED_BUFFER_SIZE=%d); raise it if KV-offload H2D OOMs.",
+                    premapped_bytes / (1024 * 1024 * 1024),
+                    premapped_bytes,
+                )
 
             from sglang_tpu.patches import (
                 _prepare_tpu_env,
@@ -2571,7 +2641,8 @@ class TpuSRTPlatform(SRTPlatform):
             # WORLD_SIZE is authoritative only inside a scheduler worker. Validate
             # the inherited launch environment here; any TorchTPU-dependent
             # topology discovery is therefore confined to the worker.
-            _prepare_tpu_env(int(world_size), resolve_single_host_topology=True)
+            if not self._embedded:
+                _prepare_tpu_env(int(world_size), resolve_single_host_topology=True)
 
             from sglang_tpu.compile_cache import (
                 add_tpu_kernel_inputs_to_compile_cache_key,
@@ -2709,14 +2780,14 @@ class TpuSRTPlatform(SRTPlatform):
         # sharing (2 cores split a chip's HBM) — no cores-per-chip math needed.
         # Guard against premature PjRt initialization in the parent/tokenizer
         # process before init_backend() runs in worker subprocesses.
-        if not getattr(self, "_backend_initialized", False):
+        if not self._backend_initialized:
             return 0
         # The worker rank is a label; PJRT exposes its bound chiplet at index 0.
         _, limit = torch.accelerator.get_memory_info(self.get_device(0))
         return int(limit)
 
     def get_current_memory_usage(self, device: Optional[torch.device] = None) -> float:
-        if not getattr(self, "_backend_initialized", False):
+        if not self._backend_initialized:
             return 0.0
         free, total = torch.accelerator.get_memory_info(self.get_device(0))
         return float(total - free)

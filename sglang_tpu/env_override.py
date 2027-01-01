@@ -86,8 +86,22 @@ ASYNC_ALL_TO_ALL_FLAGS = (
 )
 
 
+_DEFAULT_OVERRIDES = (
+    _SPARSE_CORE_OFFLOAD_OVERRIDES
+    + _ASSOCIATIVE_SCAN_OVERRIDES
+    + _EXECUTABLE_METADATA_OVERRIDES
+)
+
+
 def _flag_name(flag: str) -> str:
     return flag.split("=", 1)[0]
+
+
+def _missing_libtpu_flags(flags: tuple[str, ...]) -> list[str]:
+    existing_names = {
+        _flag_name(f) for f in os.environ.get(_LIBTPU_INIT_ARGS, "").split()
+    }
+    return [f for f in flags if _flag_name(f) not in existing_names]
 
 
 def _override_libtpu_flags(flags: tuple[str, ...]) -> list[str]:
@@ -96,25 +110,25 @@ def _override_libtpu_flags(flags: tuple[str, ...]) -> list[str]:
     A flag already present under the same name — even with a different
     value — is left untouched, so users can override any default here.
     """
-    existing = os.environ.get(_LIBTPU_INIT_ARGS, "")
-    existing_names = {_flag_name(f) for f in existing.split()}
-    to_append = [f for f in flags if _flag_name(f) not in existing_names]
+    to_append = _missing_libtpu_flags(flags)
     if not to_append:
         return []
 
+    existing = os.environ.get(_LIBTPU_INIT_ARGS, "")
     os.environ[_LIBTPU_INIT_ARGS] = f"{existing} {' '.join(to_append)}".strip()
     return to_append
+
+
+def missing_tpu_env_overrides() -> list[str]:
+    """The default override flags whose names LIBTPU_INIT_ARGS lacks."""
+    return _missing_libtpu_flags(_DEFAULT_OVERRIDES)
 
 
 def apply_tpu_env_overrides() -> None:
     """Apply TPU env overrides."""
     os.environ.setdefault("TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS", "1")
 
-    appended = _override_libtpu_flags(
-        _SPARSE_CORE_OFFLOAD_OVERRIDES
-        + _ASSOCIATIVE_SCAN_OVERRIDES
-        + _EXECUTABLE_METADATA_OVERRIDES
-    )
+    appended = _override_libtpu_flags(_DEFAULT_OVERRIDES)
     if appended:
         logger.info(
             "TPU env_override appended %d LIBTPU_INIT_ARGS flag(s): %s",
