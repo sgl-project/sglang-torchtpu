@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -1807,3 +1808,7 @@ def test_stratz_fast_duty_tp8_deterministic_and_default_off_byte_identical():
         is True
     )
     assert st_off.stratz_fast_clear_count == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
