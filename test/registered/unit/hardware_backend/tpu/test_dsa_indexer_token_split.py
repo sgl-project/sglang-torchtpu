@@ -173,6 +173,7 @@ class TestVerifySplitOp(CustomTestCase):
             "_raw_ring_args",
             "_indexer_split_rows",
             "_verify_split_rows",
+            "_attention_split_rows",
             "_index_topk_kpool_token_split",
         ):
             setattr(
