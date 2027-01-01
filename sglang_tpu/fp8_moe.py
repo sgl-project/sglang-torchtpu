@@ -382,11 +382,18 @@ def apply_tpu_fp8_moe(
     w1_scale = layer.w13_weight_scale_inv if block_quant else layer.w13_weight_scale
     w2_scale = layer.w2_weight_scale_inv if block_quant else layer.w2_weight_scale
 
+    w13, w2 = layer.w13_weight, layer.w2_weight
     global_num_experts = 0
     expert_group_offset = 0
     ep_size = get_parallel().moe_ep_size
     ep_rank = get_parallel().moe_ep_rank
-    if ep_size > 1:
+    from sglang_tpu.moe.small_batch_expert_tp import expert_tp_weights_for
+
+    expert_tp = expert_tp_weights_for(layer, x.shape[0])
+    if expert_tp is not None:
+        # Every expert's slice of this rank: no EP window, same reduction after.
+        w13, w1_scale, w2, w2_scale = expert_tp
+    elif ep_size > 1:
         global_num_experts = layer.num_local_experts * ep_size
         expert_group_offset = ep_rank * layer.num_local_experts
 
@@ -407,8 +414,8 @@ def apply_tpu_fp8_moe(
         activation = f"silu_and_mul_clamp:{float(swiglu_limit)}"
     output = fused_moe_call(
         hidden_states=x,
-        w1=layer.w13_weight,
-        w2=layer.w2_weight,
+        w1=w13,
+        w2=w2,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         topk=int(topk_ids.shape[-1]),

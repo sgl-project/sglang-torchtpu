@@ -267,6 +267,11 @@ class TpuFp8MoEMethod(Fp8MoEMethod):
                     "--moe-runner-backend pallas_tpu_fused_rs is not supported by "
                     f"this model or parallel layout: {reason}"
                 )
+        from sglang_tpu.moe.small_batch_expert_tp import maybe_add_expert_tp_copy
+
+        maybe_add_expert_tp_copy(
+            layer, runs_apply_tpu_fp8_moe=not self.handles_moe_reduction
+        )
 
     def apply(self, layer, dispatch_output):
         moe_runner_config = self.moe_runner_config

@@ -64,7 +64,8 @@ def prepare_tpu_online_fp8_moe_weights(
 def finalize_tpu_fp8_moe_after_loading(method: Any, layer: torch.nn.Module) -> None:
     """Run fused-RS selection and dispatcher quant config setup after online TPU FP8 MoE.
 
-    Mirrors the fused-RS selection of TpuFp8MoEMethod._prepare_weights_for_backend
+    Mirrors the fused-RS selection and expert-TP copy of
+    TpuFp8MoEMethod._prepare_weights_for_backend
     and the dispatcher setup of Fp8MoEMethod.process_weights_after_loading, which
     this path replaces; keep them in sync.
     """
@@ -90,6 +91,11 @@ def finalize_tpu_fp8_moe_after_loading(method: Any, layer: torch.nn.Module) -> N
                 "--moe-runner-backend pallas_tpu_fused_rs is not supported by "
                 f"this model or parallel layout: {reason}"
             )
+    from sglang_tpu.moe.small_batch_expert_tp import maybe_add_expert_tp_copy
+
+    maybe_add_expert_tp_copy(
+        layer, runs_apply_tpu_fp8_moe=not method.handles_moe_reduction
+    )
 
     if hasattr(layer, "dispatcher"):
         from sglang.srt.layers.moe.token_dispatcher.base import (

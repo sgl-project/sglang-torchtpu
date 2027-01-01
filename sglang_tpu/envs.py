@@ -489,6 +489,12 @@ class TpuEnvs:
     # runs with the fused MoE decode kernel (`sglang_tpu/moe/pallas/fused_moe_decode`);
     # larger batches use gmm_v2.
     SGLANG_TPU_FUSED_MOE_DECODE_MAX_TOKENS = EnvInt(256)
+    # FP8 MoE under EP == TP: the first N MoE layers loaded keep an expert-TP copy
+    # of their routed experts, which calls of at most ..._MAX_TOKENS tokens use
+    # (moe/small_batch_expert_tp.py). Each copy takes one layer's EP share of
+    # expert bytes from the KV pool. 0 keeps only the EP weights.
+    SGLANG_TPU_MOE_EXPERT_TP_COPY_LAYERS = EnvInt(0)
+    SGLANG_TPU_MOE_EXPERT_TP_COPY_MAX_TOKENS = EnvInt(256)
 
     # DSA indexer, decode-sized batches: quantize and store the index keys with
     # one Pallas kernel (attention/pallas/dsa_key_store.py, same bytes as the
