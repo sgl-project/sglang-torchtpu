@@ -18,6 +18,7 @@ _RANK_MAX_EXPERTS = 1024
 # Tokens per grid step, measured on tpu7x over 128-1024 for 256, 288 and 896
 # experts.
 _BLOCK_TOKENS = 512
+TILE_TOKENS = _BLOCK_TOKENS
 # Tile elements (tokens x experts) that fit the 32 MiB VMEM limit; 512x896
 # compiles. Larger expert counts shrink the tile, down to 128 tokens.
 _BLOCK_ELEMS = 512 * 1024

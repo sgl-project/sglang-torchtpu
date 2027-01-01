@@ -139,9 +139,9 @@ def _check_case(
     x_small = torch.empty((16, h), dtype=torch.bfloat16, device=device)
     x_257 = torch.empty((257, h), dtype=torch.bfloat16, device=device)
     assert not should_use_fused_moe_decode(moe, x_257, _DECODE_BATCH), name
-    # Small non-decode batches keep the gmm_v2 path.
+    # Small extend/None batches keep gmm_v2; TARGET_VERIFY uses fused_moe_decode.
     assert not should_use_fused_moe_decode(moe, x_small, _EXTEND_BATCH), name
-    assert not should_use_fused_moe_decode(moe, x_small, _VERIFY_BATCH), name
+    assert should_use_fused_moe_decode(moe, x_small, _VERIFY_BATCH), name
     assert not should_use_fused_moe_decode(moe, x_small, None), name
 
     compiled_moe = torch.compile(

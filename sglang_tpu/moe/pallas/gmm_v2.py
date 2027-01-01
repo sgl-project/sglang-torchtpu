@@ -576,6 +576,7 @@ class GmmConfigs:
     # out_row_tiles via the bf16 tile staged in acc_ref, packed per 16-row strip in a loop (whole
     # tile stores, no strided ones in the matmul's schedule)
     out_row_tiles_staged: bool = False
+    out_pack_u32: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -786,11 +787,12 @@ def generate_block_specs(
             lambda n_id, gm_id, k_id: index_map.out_index_map(n_id, gm_id, k_id) + (0,),
         )
     else:
+        out_tile_n = cfgs.tiles.tile_n // 2 if cfgs.out_pack_u32 else cfgs.tiles.tile_n
         out_block_spec = pl.BlockSpec(
             (
                 bounded_slice_gm,
                 cfgs.dims.size_lhs_sublane,
-                cfgs.tiles.tile_n,
+                out_tile_n,
             ),
             index_map.out_index_map,
         )
@@ -1115,38 +1117,69 @@ def inner_kernel(
             acc = apply_act_fn(acc, cfgs.tiles.tile_n, cfgs.fuse_act)
             iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
             mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
-            out_shape = (n_sub,) + tuple(tiled_out_ref.shape[1:])
-            acc_masked = jnp.where(mask, acc, 0).reshape(out_shape)
-            # Write the final output to the output ref; rows past a short body's rows are past the
-            # group and get written by a later tile (or are never read).
-            tiled_out_ref[:n_sub] = acc_masked.astype(tiled_out_ref.dtype)
-
-            # If this is the first tile for grid[n_id, :, :], we initialize the
-            # partial out to zeros. Otherwise, partial out from last tile of
-            # grid[n_id-1, :, :] can be used and cause numeric issues.
+            sub = cfgs.dims.size_lhs_sublane
+            bf_shape = (n_sub, sub, cfgs.tiles.tile_n)
+            acc_masked = jnp.where(mask, acc, 0).reshape(bf_shape)
             partial_out_zeros = jnp.zeros_like(partial_out_ref)
-
-            # Accumulate the partial output from the previous step.
-            tiled_out_ref[0] += jnp.where(
-                gm_id == 0, partial_out_zeros, partial_out_ref[...]
-            )
-
-            # Consider following case where size_lhs_sublane = 4, number denotes group
-            # id and | denotes boundaries between sublanes:
-            # | 0 0 1 2 | 2 2 2 2 | 3 3 4 4 |
-            #
-            # Assuming group id of current step is 1, current step will not completely
-            # fill size_lhs_sublane rows and will be revisited at the next step. By
-            # storing the partial rows into the partial_out_ref, the next step can
-            # read them and accumulate to them.  Additionally, for group id of 2,
-            # since it completely fills the size_lhs_sublane rows, we need to zero out
-            # partial_out_ref to avoid numeric error for group 3.
-            last_row = m_end_local // cfgs.dims.size_lhs_sublane
-            partial_out_ref[...] = jnp.where(
-                m_end_local % cfgs.dims.size_lhs_sublane == 0,
-                partial_out_zeros,
-                tiled_out_ref[last_row],
-            )
+            last_row = m_end_local // sub
+            if cfgs.out_pack_u32:
+                bf = acc_masked.astype(jnp.bfloat16)
+                prev = jnp.where(gm_id == 0, partial_out_zeros, partial_out_ref[...])
+                # Pack directly to u32 in tiled_out_ref, then add prev into row-block 0
+                # and read last_row from tiled_out_ref.
+                half = cfgs.tiles.tile_n // 2
+                lo = lax.bitcast_convert_type(bf[:, :, :half], jnp.uint16).astype(
+                    jnp.uint32
+                )
+                hi = lax.bitcast_convert_type(bf[:, :, half:], jnp.uint16).astype(
+                    jnp.uint32
+                )
+                tiled_out_ref[:n_sub] = lax.bitwise_or(
+                    lo, lax.shift_left(hi, jnp.uint32(16))
+                )
+                u0 = tiled_out_ref[0]
+                b0_lo = (
+                    lax.bitcast_convert_type(
+                        lax.shift_left(u0, jnp.uint32(16)), jnp.float32
+                    ).astype(jnp.bfloat16)
+                    + prev[:, :half]
+                )
+                b0_hi = (
+                    lax.bitcast_convert_type(
+                        lax.bitwise_and(u0, jnp.uint32(0xFFFF0000)), jnp.float32
+                    ).astype(jnp.bfloat16)
+                    + prev[:, half:]
+                )
+                tiled_out_ref[0] = lax.bitwise_or(
+                    lax.bitcast_convert_type(b0_lo, jnp.uint16).astype(jnp.uint32),
+                    lax.shift_left(
+                        lax.bitcast_convert_type(b0_hi, jnp.uint16).astype(jnp.uint32),
+                        jnp.uint32(16),
+                    ),
+                )
+                ul = tiled_out_ref[last_row]
+                bl_lo = lax.bitcast_convert_type(
+                    lax.shift_left(ul, jnp.uint32(16)), jnp.float32
+                ).astype(jnp.bfloat16)
+                bl_hi = lax.bitcast_convert_type(
+                    lax.bitwise_and(ul, jnp.uint32(0xFFFF0000)), jnp.float32
+                ).astype(jnp.bfloat16)
+                last_block = jnp.concatenate([bl_lo, bl_hi], axis=-1)
+                partial_out_ref[...] = jnp.where(
+                    m_end_local % sub == 0, partial_out_zeros, last_block
+                )
+            else:
+                # Write the final output to the output ref; rows past a short body's rows are past the
+                # group and get written by a later tile (or are never read).
+                tiled_out_ref[:n_sub] = acc_masked.astype(tiled_out_ref.dtype)
+                tiled_out_ref[0] += jnp.where(
+                    gm_id == 0, partial_out_zeros, partial_out_ref[...]
+                )
+                partial_out_ref[...] = jnp.where(
+                    m_end_local % sub == 0,
+                    partial_out_zeros,
+                    tiled_out_ref[last_row],
+                )
         else:
             acc_ref[...] = acc
 
@@ -1910,6 +1943,7 @@ def make_gmm_configs(
     lhs_row_tiles: bool = False,
     out_row_tiles: bool = False,
     out_row_tiles_staged: bool = False,
+    out_pack_u32: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -2214,6 +2248,7 @@ def make_gmm_configs(
         fuse_act=fuse_act,
         out_row_tiles=out_row_tiles,
         out_row_tiles_staged=out_row_tiles_staged,
+        out_pack_u32=out_pack_u32,
     )
 
 
@@ -2258,6 +2293,7 @@ def get_metadata(cfgs: GmmConfigs):
         "lhs_packed_rows",
         "out_row_tiles",
         "out_row_tiles_staged",
+        "out_pack_u32",
     ]
 )
 def gmm_v2(
@@ -2287,6 +2323,7 @@ def gmm_v2(
     out_row_tiles: bool = False,
     out_prev: jax.Array | None = None,
     out_row_tiles_staged: bool = False,
+    out_pack_u32: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2386,6 +2423,7 @@ def gmm_v2(
         lhs_row_tiles=lhs_row_scales is not None,
         out_row_tiles=out_row_tiles,
         out_row_tiles_staged=out_row_tiles_staged,
+        out_pack_u32=out_pack_u32,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -2434,25 +2472,34 @@ def gmm_v2(
         # (which is smallest allowed column size for DMA) and reuse the buffer by
         # size_n//num_lanes times in a single tile, we can significantly increase
         # tile_zero_m without triggering OOM.
-        out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
+        z_dtype = jnp.uint32 if cfgs.out_pack_u32 else cfgs.out_dtype
+        out_bytes = jnp.dtype(z_dtype).itemsize
         tile_zero_m = target_zero_ref_bytes // num_lanes // out_bytes
         tile_zero_m = min(tile_zero_m, dims.size_m)
 
         scratch_shapes += [
-            pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_dtype),
+            pltpu.VMEM((tile_zero_m, num_lanes), z_dtype),
             pltpu.SemaphoreType.DMA((1,)),
         ]
     else:
         scratch_shapes += [None, None]
 
     aligned_n = align_to(dims.size_n, num_lanes)
-    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     if out_row_tiles:
         out_init = jax.ShapeDtypeStruct(
             (dims.size_m, dims.size_n // (2 * num_lanes), num_lanes), jnp.uint32
         )
     elif out_prev is not None:
         raise ValueError("out_prev needs out_row_tiles")
+    elif cfgs.out_pack_u32:
+        assert (
+            cfgs.out_dtype == jnp.bfloat16
+            and cfgs.tiles.tile_n == dims.size_n
+            and (dims.size_n // 2) % num_lanes == 0
+        )
+        out_init = jax.ShapeDtypeStruct((dims.size_m, dims.size_n // 2), jnp.uint32)
+    else:
+        out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(
         weight=rhs,
         scale=rhs_scale,
@@ -2512,7 +2559,9 @@ def gmm_v2(
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
     )(*operands)
-    return out if out_row_tiles else out[:, : dims.size_n]
+    if out_row_tiles:
+        return out
+    return out[:, : (dims.size_n // 2 if cfgs.out_pack_u32 else dims.size_n)]
 
 
 def prequant_supported(
@@ -2524,6 +2573,7 @@ def prequant_supported(
     tile_info: TileSizes | TileFn = calculate_tiling,
     fuse_act: str | None = None,
     out_dtype: jnp.dtype | None = jnp.bfloat16,
+    vmem_limit_bytes: int | None = None,
 ) -> bool:
     """Whether ``gmm_v2(lhs_scale=...)`` runs this GMM (trace-time, no device work).
 
@@ -2536,6 +2586,8 @@ def prequant_supported(
     size_k = rhs.shape[1]
     if size_k % PREQUANT_BLOCK:
         return False
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = default_vmem_limit_bytes()
     try:
         make_gmm_configs(
             jax.ShapeDtypeStruct((size_m, size_k // 4), jnp.uint32),
@@ -2545,7 +2597,7 @@ def prequant_supported(
             jax.ShapeDtypeStruct((num_lhs_groups,), jnp.int32),
             jax.ShapeDtypeStruct((1,), jnp.int32),
             tile_info=tile_info,
-            vmem_limit_bytes=default_vmem_limit_bytes(),
+            vmem_limit_bytes=vmem_limit_bytes,
             out_dtype=out_dtype,
             acc_dtype=None,
             maybe_quantize_lhs=True,
@@ -2558,8 +2610,11 @@ def prequant_supported(
     return True
 
 
-def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
+def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype, zero_non_finite=False):
     x = x_ref[...]
+    if zero_non_finite:
+        # NaN and +-inf fail the compare.
+        x = jnp.where(jnp.abs(x) <= jnp.finfo(x.dtype).max, x, 0)
     rows, size_k = x.shape
     dtype_max = float(jnp.finfo(q_dtype).max)
     lane = lax.broadcasted_iota(jnp.int32, (rows, PREQUANT_SCALE_LANES), 1)
@@ -2578,13 +2633,16 @@ def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
 _PREQUANT_ROW_TILE = 256
 
 
-@jax.jit
-def prequantize_lhs_fp8(x: jax.Array):
+@functools.partial(jax.jit, static_argnames=("tile_m", "zero_non_finite"))
+def prequantize_lhs_fp8(
+    x: jax.Array, tile_m: int = _PREQUANT_ROW_TILE, zero_non_finite: bool = False
+):
     """Quantize bf16 activations [M, K] once per row for ``gmm_v2(lhs_scale=...)``.
 
     Same per-row, per-512-column fp8 e4m3 quantization as the GMM's in-kernel one
     (``_quantize_lhs_block``), so quantizing before a row gather gives bit-identical GMM
     results while the gather moves half the bytes and the GMM skips the quantization.
+    ``zero_non_finite`` quantizes NaN and +-inf elements as zeros.
 
     Returns (u32 [M, K // 4] fp8 container, f32 [M, 128] scales in lanes 0..K/512-1).
     """
@@ -2592,9 +2650,12 @@ def prequantize_lhs_fp8(x: jax.Array):
     assert x.dtype == jnp.bfloat16, x.dtype
     assert size_k % PREQUANT_BLOCK == 0, size_k
     assert size_k // PREQUANT_BLOCK <= PREQUANT_SCALE_LANES, size_k
-    tile_m = min(_PREQUANT_ROW_TILE, m)
+    tile_m = min(tile_m, m)
+    kernel = functools.partial(_prequantize_kernel, q_dtype=jnp.float8_e4m3fn)
+    if zero_non_finite:
+        kernel = functools.partial(kernel, zero_non_finite=True)
     return pl.pallas_call(
-        functools.partial(_prequantize_kernel, q_dtype=jnp.float8_e4m3fn),
+        kernel,
         out_shape=(
             jax.ShapeDtypeStruct((m, size_k // 4), jnp.uint32),
             jax.ShapeDtypeStruct((m, PREQUANT_SCALE_LANES), jnp.float32),
