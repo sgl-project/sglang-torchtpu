@@ -317,18 +317,21 @@ class TestNativeNvfp4FusedMoE(unittest.TestCase):
                             None,
                         ),
                     )
-                    native_no_combine = (
-                        apply_tpu_nvfp4_moe(
-                            layer=layer,
-                            dispatch_output=dispatch_output,
-                            activation="silu",
-                            apply_router_weight_on_input=False,
-                            no_combine=True,
-                            use_fused_rs=False,
+                    from sglang.srt.runtime_context import get_parallel
+
+                    with get_parallel().override(moe_ep_size=1, moe_ep_rank=0):
+                        native_no_combine = (
+                            apply_tpu_nvfp4_moe(
+                                layer=layer,
+                                dispatch_output=dispatch_output,
+                                activation="silu",
+                                apply_router_weight_on_input=False,
+                                no_combine=True,
+                                use_fused_rs=False,
+                            )
+                            .hidden_states.cpu()
+                            .float()
                         )
-                        .hidden_states.cpu()
-                        .float()
-                    )
                     torch.accelerator.synchronize()
                     self.assertEqual(native_no_combine.shape, ref_no_combine.shape)
                     nc_denom = ref_no_combine.abs().mean().item() + 1e-6

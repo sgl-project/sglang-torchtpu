@@ -30,7 +30,6 @@ from sglang_tpu.fused_rs_sequence_parallel import (
     prepare_tpu_fused_rs_post_expert_norm,
 )
 from sglang_tpu.moe.activation import pallas_moe_activation
-from sglang_tpu.moe.ep_rank import mask_tpu_moe_non_local_experts, traced_moe_ep_rank
 from sglang_tpu.moe.mxfp4_tpu_util import (
     _pad_gate_up_halves_axis1,
     _pad_last_axis,
@@ -701,15 +700,22 @@ def apply_tpu_nvfp4_moe(
     x = dispatch_output.hidden_states
     topk_weights, topk_ids, _ = dispatch_output.topk_output
     topk_weights = topk_weights.to(x.dtype)
+    # Padded rows carry expert id -1, which the kernel drops.
     topk_ids = topk_ids.to(torch.int32)
 
-    topk_weights, topk_ids = mask_tpu_moe_non_local_experts(
-        topk_weights,
-        topk_ids,
-        layer.num_local_experts,
-        layer.moe_ep_rank,
-        traced_ep_rank=traced_moe_ep_rank(),
-    )
+    from sglang.srt.runtime_context import get_parallel
+
+    # Pass global expert ids and this rank's local window (matching the FP8 and
+    # W4A16 paths) so fused_moe_call enables local-only EP counting routing and
+    # ragged SparseCore combine while _resolve_expert_group_offset lifts the
+    # traced EP rank automatically.
+    global_num_experts = 0
+    expert_group_offset = 0
+    parallel = get_parallel()
+    ep_size = parallel.moe_ep_size
+    if ep_size > 1:
+        global_num_experts = layer.num_local_experts * ep_size
+        expert_group_offset = parallel.moe_ep_rank * layer.num_local_experts
 
     output = fused_moe_call(
         hidden_states=x,
@@ -722,5 +728,11 @@ def apply_tpu_nvfp4_moe(
         w1_scale=layer.w13_weight_scale,
         w2_scale=layer.w2_weight_scale,
         no_combine=no_combine,
+        global_num_experts=global_num_experts,
+        expert_group_offset=expert_group_offset,
     )
+    if no_combine and ep_size > 1:
+        # The EP kernel masks by ownership only; keep zero-weight slots zero
+        # for callers doing per-expert normalization with original weights.
+        output = torch.where(topk_weights.unsqueeze(-1) != 0, output, 0)
     return StandardCombineInput(hidden_states=output)

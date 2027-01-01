@@ -539,43 +539,56 @@ class TestNvfp4Block512Contract(CustomTestCase):
                 ],
             )
 
-    def test_non_rs_no_combine_passes_masked_routing_to_pallas(self):
+    def test_non_rs_passes_ep_metadata_and_unmasked_routing(self):
+        from sglang.srt.runtime_context import get_parallel
         from sglang_tpu import fp4_moe
 
         hidden_states = torch.randn(2, HIDDEN_SIZE, dtype=torch.bfloat16)
-        topk_weights = torch.tensor([[0.75, 0.25], [0.60, 0.40]], dtype=torch.bfloat16)
-        topk_ids = torch.tensor([[0, 2], [3, 1]], dtype=torch.int64)
+        topk_weights = torch.tensor([[0.75, 0.0], [0.60, 0.40]], dtype=torch.bfloat16)
+        topk_ids = torch.tensor([[0, 2], [3, -1]], dtype=torch.int64)
         dispatch_output = types.SimpleNamespace(
             hidden_states=hidden_states,
             topk_output=(topk_weights, topk_ids, None),
         )
         layer = _make_block512_layer(include_unused_params=False)
         layer.num_local_experts = 2
-        layer.moe_ep_rank = 0
-        fused_moe_call = mock.Mock(
-            return_value=torch.empty(2, 2, HIDDEN_SIZE, dtype=torch.bfloat16)
-        )
 
-        with mock.patch.object(fp4_moe, "fused_moe_call", fused_moe_call):
-            result = fp4_moe.apply_tpu_nvfp4_moe(
-                layer=layer,
-                dispatch_output=dispatch_output,
-                activation="silu",
-                apply_router_weight_on_input=False,
-                no_combine=True,
-            )
+        cases = [
+            # (ep_size, ep_rank, no_combine, expected_global, expected_offset)
+            (1, 0, False, 0, 0),
+            (4, 2, False, 8, 4),
+            (2, 1, True, 4, 2),
+        ]
+        for ep_size, ep_rank, no_combine, exp_global, exp_offset in cases:
+            with self.subTest(ep_size=ep_size, ep_rank=ep_rank, no_combine=no_combine):
+                ret = (
+                    torch.ones(2, 2, HIDDEN_SIZE, dtype=torch.bfloat16)
+                    if no_combine
+                    else torch.ones(2, HIDDEN_SIZE, dtype=torch.bfloat16)
+                )
+                fused_moe_call = mock.Mock(return_value=ret)
+                with (
+                    get_parallel().override(moe_ep_size=ep_size, moe_ep_rank=ep_rank),
+                    mock.patch.object(fp4_moe, "fused_moe_call", fused_moe_call),
+                ):
+                    result = fp4_moe.apply_tpu_nvfp4_moe(
+                        layer=layer,
+                        dispatch_output=dispatch_output,
+                        activation="silu",
+                        apply_router_weight_on_input=False,
+                        no_combine=no_combine,
+                    )
 
-        call = fused_moe_call.call_args.kwargs
-        self.assertTrue(call["no_combine"])
-        torch.testing.assert_close(
-            call["topk_weights"],
-            torch.tensor([[0.75, 0.0], [0.0, 0.40]], dtype=torch.bfloat16),
-        )
-        torch.testing.assert_close(
-            call["topk_ids"],
-            torch.tensor([[0, -1], [-1, 1]], dtype=torch.int32),
-        )
-        self.assertEqual(tuple(result.hidden_states.shape), (2, 2, HIDDEN_SIZE))
+                call = fused_moe_call.call_args.kwargs
+                self.assertEqual(call["no_combine"], no_combine)
+                self.assertEqual(call["global_num_experts"], exp_global)
+                self.assertEqual(call["expert_group_offset"], exp_offset)
+                torch.testing.assert_close(call["topk_weights"], topk_weights)
+                torch.testing.assert_close(call["topk_ids"], topk_ids.to(torch.int32))
+                self.assertEqual(tuple(result.hidden_states.shape), tuple(ret.shape))
+                if no_combine and ep_size > 1:
+                    self.assertEqual(result.hidden_states[0, 1].abs().max().item(), 0.0)
+                    self.assertEqual(result.hidden_states[0, 0].abs().min().item(), 1.0)
 
     def test_fused_backend_prepares_layer_eagerly(self):
         from sglang_tpu import fp4_moe
