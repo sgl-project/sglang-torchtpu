@@ -22,11 +22,15 @@ from jax.experimental.pallas import tpu as pltpu
 
 # Prefill token block; smaller batches run as one block.
 _MAX_BLOCK_TOKENS = 128
+# hc_post-only tile: one bf16 row tile by up to 512 lanes of every stream.
+_POST_TILE_ROWS = 16
+_POST_TILE_COLS = (512, 256, 128)
 _PREFILL_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 
-def _remix(x_ref, res_ref, post_ref, comb_ref, new_res_ref, *, hc, d):
-    """hc_post: returns the new streams as f32 values of their bf16 rounding."""
+def _remix(x_ref, res_ref, post_ref, comb_ref, new_res_ref, stored, *, hc, d):
+    """hc_post: returns the new streams as f32 values of their bf16 rounding;
+    stored(j) runs once stream j is in new_res_ref."""
     x = x_ref[...].astype(jnp.float32)
     post = post_ref[...]
     comb = comb_ref[...]
@@ -38,8 +42,39 @@ def _remix(x_ref, res_ref, post_ref, comb_ref, new_res_ref, *, hc, d):
             acc = acc + comb[:, i * hc + j : i * hc + j + 1] * old[i]
         rounded = acc.astype(new_res_ref.dtype)
         new_res_ref[:, j * d : (j + 1) * d] = rounded
+        stored(j)
         streams.append(rounded.astype(jnp.float32))
     return streams
+
+
+def _remix_tiles(x_ref, res_ref, post_ref, comb_ref, new_res_ref, stored, *, hc, d):
+    """hc_post alone, the same arithmetic as _remix in [rows, cols] tiles of
+    every stream: a tile's inputs and sums stay in registers, where whole
+    [T, d] f32 streams spill to VMEM. stored(r0, n) runs once rows
+    [r0, r0 + n) of every stream are in new_res_ref."""
+    rows = _POST_TILE_ROWS
+    cols = next(c for c in _POST_TILE_COLS if d % c == 0)
+    bt = x_ref.shape[0]
+    post = post_ref[...]
+    comb = comb_ref[...]
+    for r0 in range(0, bt, rows):
+        n = min(rows, bt - r0)
+        post_t = [post[r0 : r0 + n, j : j + 1] for j in range(hc)]
+        comb_t = [comb[r0 : r0 + n, k : k + 1] for k in range(hc * hc)]
+        for c0 in range(0, d, cols):
+            x = x_ref[r0 : r0 + n, c0 : c0 + cols].astype(jnp.float32)
+            old = [
+                res_ref[r0 : r0 + n, i * d + c0 : i * d + c0 + cols].astype(jnp.float32)
+                for i in range(hc)
+            ]
+            for j in range(hc):
+                acc = post_t[j] * x
+                for i in range(hc):
+                    acc = acc + comb_t[i * hc + j] * old[i]
+                new_res_ref[r0 : r0 + n, j * d + c0 : j * d + c0 + cols] = acc.astype(
+                    new_res_ref.dtype
+                )
+        stored(r0, n)
 
 
 def _gates_and_collapse(
@@ -51,6 +86,7 @@ def _gates_and_collapse(
     layer_ref,
     post_ref,
     comb_ref,
+    stored,
     *,
     hc,
     d,
@@ -60,7 +96,9 @@ def _gates_and_collapse(
     norm_eps,
 ):
     """hc_pre on f32 streams: writes the collapsed layer input (RMS-normalized
-    by the sublayer's input norm when norm_ref is given), post and comb."""
+    by the sublayer's input norm when norm_ref is given), post and comb.
+    stored() runs once the layer input is in layer_ref, before the Sinkhorn
+    iterations, which only comb waits for."""
     mix = (2 + hc) * hc
     sq = functools.reduce(
         jnp.add, [jnp.sum(s * s, axis=-1, keepdims=True) for s in streams]
@@ -90,6 +128,19 @@ def _gates_and_collapse(
         mixes[:, hc : 2 * hc] * s1 + base[:, hc : 2 * hc]
     )
 
+    layer = functools.reduce(
+        jnp.add, [pre[:, i : i + 1] * s for i, s in enumerate(streams)]
+    ).astype(layer_ref.dtype)
+    if norm_ref is not None:
+        # Matches RMSNorm.forward_native on the bf16 collapse.
+        x = layer.astype(jnp.float32)
+        x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + norm_eps)
+        layer = (x * norm_ref[...].astype(jnp.float32).reshape(1, -1)).astype(
+            layer_ref.dtype
+        )
+    layer_ref[...] = layer
+    stored()
+
     # Tokens on lanes: row and column sums are elementwise adds of hc rows.
     logits = (mixes[:, 2 * hc :] * s2 + base[:, 2 * hc :]).T  # [hc * hc, bt]
     c = [[logits[i * hc + j : i * hc + j + 1] for j in range(hc)] for i in range(hc)]
@@ -113,22 +164,24 @@ def _gates_and_collapse(
         c = col_norm(c)
     comb_ref[...] = jnp.concatenate([v for r in c for v in r], axis=0).T
 
-    layer = functools.reduce(
-        jnp.add, [pre[:, i : i + 1] * s for i, s in enumerate(streams)]
-    ).astype(layer_ref.dtype)
-    if norm_ref is not None:
-        # Matches RMSNorm.forward_native on the bf16 collapse.
-        x = layer.astype(jnp.float32)
-        x = x * jax.lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + norm_eps)
-        layer = (x * norm_ref[...].astype(jnp.float32).reshape(1, -1)).astype(
-            layer_ref.dtype
-        )
-    layer_ref[...] = layer
-
 
 def _site_kernel(
-    *refs, hc, d, has_post, has_pre, has_norm, iters, rms_eps, hc_eps, norm_eps
+    *refs,
+    hc,
+    d,
+    has_post,
+    has_pre,
+    has_norm,
+    write_back,
+    iters,
+    rms_eps,
+    hc_eps,
+    norm_eps,
 ):
+    """With write_back (one token block with hc_post), new_res and the layer
+    input are HBM outputs written from VMEM scratch, each part copied out as
+    soon as it is final, under the compute that follows rather than after
+    the whole body."""
     refs = list(refs)
     if has_post:
         x_ref, res_ref, post_in_ref, comb_in_ref = refs[:4]
@@ -141,18 +194,58 @@ def _site_kernel(
         refs = refs[3:]
         if has_norm:
             norm_ref = refs.pop(0)
-    outs = refs
-    if has_post:
-        new_res_ref = outs.pop(0)
+    new_res_out = refs.pop(0) if has_post else None
+    if has_pre:
+        layer_out, post_ref, comb_ref = refs[:3]
+        refs = refs[3:]
+    copies = []
+
+    def copy_out(src, dst):
+        if write_back:
+            copy = pltpu.make_async_copy(src, dst, refs[-1].at[len(copies)])
+            copy.start()
+            copies.append(copy)
+
+    new_res_ref = refs[0] if write_back and has_post else new_res_out
+    layer_ref = refs[int(has_post)] if write_back and has_pre else None
+    if has_pre and layer_ref is None:
+        layer_ref = layer_out
+
+    def stream_stored(j):
+        cols = pl.ds(j * d, d)
+        copy_out(new_res_ref.at[:, cols], new_res_out.at[:, cols])
+
+    def rows_stored(r0, n):
+        rows = pl.ds(r0, n)
+        copy_out(new_res_ref.at[rows], new_res_out.at[rows])
+
+    if has_post and not has_pre:
+        _remix_tiles(
+            x_ref,
+            res_ref,
+            post_in_ref,
+            comb_in_ref,
+            new_res_ref,
+            rows_stored,
+            hc=hc,
+            d=d,
+        )
+    elif has_post:
         streams = _remix(
-            x_ref, res_ref, post_in_ref, comb_in_ref, new_res_ref, hc=hc, d=d
+            x_ref,
+            res_ref,
+            post_in_ref,
+            comb_in_ref,
+            new_res_ref,
+            stream_stored,
+            hc=hc,
+            d=d,
         )
     else:
         streams = [
             res_ref[:, i * d : (i + 1) * d].astype(jnp.float32) for i in range(hc)
         ]
     if has_pre:
-        layer_ref, post_ref, comb_ref = outs
         _gates_and_collapse(
             streams,
             fn_ref,
@@ -162,6 +255,7 @@ def _site_kernel(
             layer_ref,
             post_ref,
             comb_ref,
+            lambda: copy_out(layer_ref, layer_out),
             hc=hc,
             d=d,
             iters=iters,
@@ -169,6 +263,16 @@ def _site_kernel(
             hc_eps=hc_eps,
             norm_eps=norm_eps,
         )
+    for copy in copies:
+        copy.wait()
+
+
+def _write_back_copies(tokens, hc, has_pre):
+    """The DMAs a write_back body starts: one per stream for the seam (or
+    per row tile for hc_post alone), plus the layer input."""
+    if has_pre:
+        return hc + 1
+    return pl.cdiv(tokens, _POST_TILE_ROWS)
 
 
 def mhc_site(
@@ -210,12 +314,16 @@ def mhc_site(
     def vector_spec(n):
         return pl.BlockSpec((n,), lambda t: (0,))
 
-    operands, in_specs, out_shape, out_specs = [], [], [], []
+    write_back = has_post and bt == tokens
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    operands, in_specs, out_shape, out_specs, scratch = [], [], [], [], []
     if has_post:
         operands += [x, res, post.astype(jnp.float32), comb.astype(jnp.float32)]
         in_specs += [rows_spec(d), rows_spec(width), rows_spec(hc), rows_spec(hc * hc)]
         out_shape.append(jax.ShapeDtypeStruct((tokens, width), res.dtype))
-        out_specs.append(rows_spec(width))
+        out_specs.append(hbm if write_back else rows_spec(width))
+        if write_back:
+            scratch.append(pltpu.VMEM((tokens, width), res.dtype))
     else:
         operands.append(res)
         in_specs.append(rows_spec(width))
@@ -236,7 +344,16 @@ def mhc_site(
             jax.ShapeDtypeStruct((tokens, hc), jnp.float32),
             jax.ShapeDtypeStruct((tokens, hc * hc), jnp.float32),
         ]
-        out_specs += [rows_spec(d), rows_spec(hc), rows_spec(hc * hc)]
+        out_specs += [
+            hbm if write_back else rows_spec(d),
+            rows_spec(hc),
+            rows_spec(hc * hc),
+        ]
+        if write_back:
+            scratch.append(pltpu.VMEM((tokens, d), res.dtype))
+    if write_back:
+        n_copies = _write_back_copies(tokens, hc, has_pre)
+        scratch.append(pltpu.SemaphoreType.DMA((n_copies,)))
 
     params = {"dimension_semantics": ("parallel",)}
     if bt > 16:
@@ -249,6 +366,7 @@ def mhc_site(
             has_post=has_post,
             has_pre=has_pre,
             has_norm=has_pre and norm_weight is not None,
+            write_back=write_back,
             iters=iters,
             rms_eps=rms_eps,
             hc_eps=hc_eps,
@@ -258,6 +376,7 @@ def mhc_site(
         in_specs=in_specs,
         out_specs=out_specs,
         out_shape=out_shape,
+        scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(**params),
         name=f"mhc_{'post' if has_post else ''}{'pre' if has_pre else ''}",
     )(*operands)

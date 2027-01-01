@@ -83,8 +83,9 @@ class TestMhcKernel(unittest.TestCase):
 
     def test_pre_post_pre_post_match_torch_path(self):
         norm = dict(out_norm_weight=tpu(self.norm_weight), out_norm_eps=RMS_EPS)
-        # 200 tokens exercises the multi-block prefill path with a partial block.
-        for tokens in (1, 16, 200):
+        # 50 tokens ends the one-block write-back on a partial row tile; 200
+        # exercises the multi-block prefill path with a partial block.
+        for tokens in (1, 16, 50, 200):
             with self.subTest(tokens=tokens):
                 res = torch.randn(tokens, HC * HIDDEN, generator=self.gen).bfloat16()
                 out = torch.randn(tokens, HIDDEN, generator=self.gen).bfloat16()
@@ -137,6 +138,26 @@ class TestMhcKernel(unittest.TestCase):
                     hc_mult=HC,
                 )
                 self.assertClose(last, ref_res, 4e-3)
+
+    def test_post_at_hidden_sizes_off_the_column_tile(self):
+        # hc_post alone walks d in column tiles; 384 and 640 are not multiples
+        # of the widest one.
+        for hidden in (384, 640):
+            with self.subTest(hidden=hidden):
+                mix = (2 + HC) * HC
+                fn = torch.randn(mix, HC * hidden, generator=self.gen) * 0.02
+                res = torch.randn(24, HC * hidden, generator=self.gen).bfloat16()
+                out = torch.randn(24, hidden, generator=self.gen).bfloat16()
+                _, comb, post, _ = hc_pre(res, fn, self.scale, self.base, **SITE)
+                ref = hc_post(out, res, post, comb, hc_mult=HC)
+                last = kernel.hc_post(
+                    x=tpu(out),
+                    residual=tpu(res),
+                    h_post=tpu(post),
+                    h_res=tpu(comb),
+                    hc_mult=HC,
+                )
+                self.assertClose(last, ref, 4e-3)
 
     def test_pre_tracks_an_fp32_hc_fn(self):
         # Not bf16-representable: one bf16 pass would round the weight.
