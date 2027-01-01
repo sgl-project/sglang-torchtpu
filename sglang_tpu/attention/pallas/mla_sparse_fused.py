@@ -168,17 +168,17 @@ def _store_step(
     )
 
 
+_BLOCK_UNION_MIN_TOKENS = 256
+
+
 def _block_union_plan(rows, page_indices, cu_q_lens, distribution, *, page_size):
     """mla_sparse/block_union.py's plan for these rows, or None."""
     from sglang_tpu.attention.pallas.mla_sparse import block_union
 
-    min_tokens = envs.SGLANG_TPU_DSA_PREFILL_BLOCK_UNION_MIN_TOKENS.get()
     num_tokens, topk = rows.shape
     pages_per_seq = page_indices.shape[0] // (cu_q_lens.shape[0] - 1)
-    if (
-        not min_tokens
-        or num_tokens < min_tokens
-        or not block_union.union_supported(num_tokens, pages_per_seq * page_size, topk)
+    if num_tokens < _BLOCK_UNION_MIN_TOKENS or not block_union.union_supported(
+        num_tokens, pages_per_seq * page_size, topk
     ):
         return None
     return block_union.union_plan(

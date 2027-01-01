@@ -1032,9 +1032,6 @@ class TpuEnvs:
     # only at TP16 on a 2x2x2 slice (GLM LoopLM: -4.7% uncached prefill time).
     SGLANG_TPU_DSA_TOKEN_SPLIT_XLA_A2A = EnvBool(False)
 
-    # Sparse MLA prefill: use SparseCore-planned FP8 block-union attention at or above
-    # this token count (0 = off; keeps the per-query kernel).
-    SGLANG_TPU_DSA_PREFILL_BLOCK_UNION_MIN_TOKENS = EnvInt(0)
     # Block-union prefill: split SparseCore slot layout (True for DP/EP; False for c=1 TP16).
     SGLANG_TPU_DSA_BLOCK_UNION_SPLIT_SLOT = EnvBool(True)
 
