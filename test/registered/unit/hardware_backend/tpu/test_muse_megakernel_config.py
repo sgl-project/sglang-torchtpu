@@ -2722,6 +2722,8 @@ def test_global_shallow_g15_u6_nfull_tn_and_direct_refill(
     for n_it in (1, 2, 4, 8):
         pos_seen.clear()
         _check_pos_count(jnp.int32(n_it))
+        # Host callbacks run asynchronously on TPU; flush them before reading.
+        jax.effects_barrier()
         assert pos_seen == list(range(n_it))
 
     def _oracle_entries(base_e: int, v_rel: int) -> tuple[int, ...]:
@@ -2991,6 +2993,8 @@ def test_swa_ring_stride_and_odd_bs_partitioning(
         issues.clear()
         ops.clear()
         _run_sched(jnp.int32(n_req_live))
+        # Host callbacks run asynchronously on TPU; flush them before reading.
+        jax.effects_barrier()
 
         # Initial prologue covers [0, min(n_req_live, pre_g)); mid-loop issues extend it.
         init_hi = min(n_req_live, pre_g)
