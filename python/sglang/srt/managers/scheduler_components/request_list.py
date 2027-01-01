@@ -41,6 +41,12 @@ class ListKind(enum.Enum):
     UOCR_PARKED = enum.auto()
     UOCR_RELEASED = enum.auto()
     DEFERRED = enum.auto()
+    # A request a scheduler extension sets aside from the chunked slot between
+    # two chunks of its prefill, keeping its request row, KV and transfer state,
+    # and resumes later. With its list in request_lists(), it owns its rows and
+    # counts as busy for idle checks (not the health check); the extension
+    # retires its aborts.
+    DETACHED = enum.auto()
 
 
 PD_KINDS = frozenset(

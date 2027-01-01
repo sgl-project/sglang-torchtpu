@@ -1326,7 +1326,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # being chunked reqs' prefill is not finished
                 # Still chunking while it holds the chunked slot or has another
                 # step in flight; otherwise it yielded, and this was its last step.
-                still_chunking = self.chunked_req is req or req.inflight_steps > 1
+                still_chunking = self._holds_chunk_slot(req) or req.inflight_steps > 1
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
                 if is_aborted(req):

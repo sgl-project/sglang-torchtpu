@@ -582,12 +582,13 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertIs(scheduler.chunked_req, req)
                 self.assertFalse(running.batch_is_full)
 
-    def test_yielded_request_requeues_after_its_chunk_once_bootstrap_completes(self):
-        # The yield is decided before its chunk in flight is processed; a bootstrap
-        # completing in between must not leave the request without a next holder.
+    def process_chunk_result_of_unslotted_request(self, holds_chunk_slot):
+        # A request whose chunk was in flight when it left the chunked slot.
         req = Req("yielded", "", list(range(12)), SamplingParams())
         req.extend_end = 4
         req.pending_bootstrap = False
+        req.metadata_buffer_index = 0
+        req.tmp_end_idx = 4
         batch = SimpleNamespace(
             reqs=[req],
             chunked_req=req,
@@ -603,6 +604,9 @@ class TestAllocationIntegration(CustomTestCase):
         )
         scheduler = SimpleNamespace(
             chunked_req=None,
+            _holds_chunk_slot=holds_chunk_slot,
+            enable_overlap=True,
+            send_kv_chunk=Mock(),
             batch_result_processor=SimpleNamespace(
                 snapshot_auxiliary_output_starts=Mock(return_value=[]),
                 move_logprobs_to_cpu=Mock(),
@@ -618,8 +622,39 @@ class TestAllocationIntegration(CustomTestCase):
         SchedulerDisaggregationPrefillMixin.process_batch_result_disagg_prefill(
             scheduler, batch, result
         )
+        return req, scheduler
 
-        scheduler.optimistic_release_and_requeue.assert_called_once_with(req)
+    @parameterized.expand(
+        [
+            # The yield is decided before its chunk in flight is processed; a
+            # bootstrap completing in between must not leave the request without
+            # a next holder.
+            ("yielded_request_requeues_once_bootstrap_completes", False),
+            # A scheduler extension that sets a request aside from the chunked
+            # slot between chunks extends _holds_chunk_slot: the chunk result
+            # continues the request instead of ending a yield.
+            ("request_held_by_an_extension_keeps_chunking", True),
+        ]
+    )
+    def test_chunk_result_of_unslotted_request(self, _name, held):
+        req, scheduler = self.process_chunk_result_of_unslotted_request(lambda r: held)
+        if held:
+            scheduler.optimistic_release_and_requeue.assert_not_called()
+            scheduler.send_kv_chunk.assert_called_once_with(
+                req, last_chunk=False, end_idx=4
+            )
+        else:
+            scheduler.optimistic_release_and_requeue.assert_called_once_with(req)
+            scheduler.send_kv_chunk.assert_not_called()
+
+    def test_chunk_slot_holder_is_the_chunked_request_by_default(self):
+        req = Req("chunked", "", [1], SamplingParams())
+        other = Req("other", "", [1], SamplingParams())
+        scheduler = SimpleNamespace(chunked_req=req)
+        self.assertTrue(Scheduler._holds_chunk_slot(scheduler, req))
+        self.assertFalse(Scheduler._holds_chunk_slot(scheduler, other))
+        scheduler.chunked_req = None
+        self.assertFalse(Scheduler._holds_chunk_slot(scheduler, req))
 
     def inflight_scheduler(self, reqs):
         scheduler = SchedulerDisaggregationPrefillMixin()
