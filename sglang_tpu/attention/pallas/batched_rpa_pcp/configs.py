@@ -734,7 +734,7 @@ class RpaConfigs:
 
     @property
     def softmax_state_dtype(self) -> jnp.dtype:
-        """Dtype of the `l` and `acc` scratches (`m` is always `dtype_out`)."""
+        """Dtype of the online-softmax state (`m`, `l`, `acc`)."""
         if self.serve.float32_softmax_state:
             return jnp.dtype(jnp.float32)
         return jnp.dtype(self.serve.dtype_out)

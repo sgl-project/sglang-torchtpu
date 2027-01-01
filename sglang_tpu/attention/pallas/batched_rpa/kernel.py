@@ -762,7 +762,11 @@ def _carry_scratch_shapes(cfgs: configs.RpaConfigs):
         )
     # ones_v carries l in acc: a bf16 l stops growing once it exceeds ~256x a
     # tile's row sum.
-    dtype = jnp.float32 if cfgs.serve.ones_v else cfgs.serve.dtype_out
+    dtype = (
+        jnp.float32
+        if (cfgs.serve.ones_v or cfgs.serve.float32_softmax_state)
+        else cfgs.serve.dtype_out
+    )
     return (
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),  # m
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),  # l

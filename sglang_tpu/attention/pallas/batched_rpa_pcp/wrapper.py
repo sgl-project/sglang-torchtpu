@@ -1154,8 +1154,9 @@ class CPBlockSizeCalculator(BaseBlockSizeCalculator):
         )
         lm_array_size = rows * self.tpu_info.num_lanes
         acc_array_size = rows * self.aligned_head_dim
+        m_bytes = 4 if self.serve_cfgs.float32_softmax_state else self.out_bytes
         return int(
-            lm_array_size * self.out_bytes  # m
+            lm_array_size * m_bytes  # m
             + lm_array_size * 4  # l
             + acc_array_size * 4  # acc
         )

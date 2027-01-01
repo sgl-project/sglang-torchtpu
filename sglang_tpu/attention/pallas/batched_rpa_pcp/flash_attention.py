@@ -76,7 +76,8 @@ def flash_attention_qk_softmax(
 
     # We convert to the output dtype after scaling, because especially for very
     # low precision, we want to have 32-bit scale factors and do scaling in fp32.
-    qk = qk.astype(cfgs.serve.dtype_out)
+    if not cfgs.serve.float32_softmax_state:
+        qk = qk.astype(cfgs.serve.dtype_out)
 
     if cfgs.model.soft_cap is not None:
         qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
@@ -105,12 +106,12 @@ def flash_attention_qk_softmax(
     p = jnp.exp(qk - utils.broadcast_minor(m_next, qk.shape))
     if zero_masked:
         p = jnp.where(jnp.stack(custom_mask, axis=0), p, 0)
-    # `p` and its row sum are computed in the compute dtype (dtype_out); the
-    # running sum `l` may be carried in float32 (see
-    # `ServingConfigs.float32_softmax_state`), in which case the row sum is
-    # widened here so that block contributions are not rounded away once `l`
-    # grows large at long context.
-    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out).astype(
+    # `p` and its row sum stay in float32 when `float32_softmax_state` is set
+    # so running max, weights, and `l` avoid bf16 rounding across tiles/phases.
+    rowsum_dtype = (
+        l_prev.dtype if cfgs.serve.float32_softmax_state else cfgs.serve.dtype_out
+    )
+    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=rowsum_dtype).astype(
         l_prev.dtype
     )
 
@@ -155,6 +156,8 @@ def flash_attention_pv(
 
     if cfgs.serve.quantize_p:
         p = p.astype(v.dtype)
+    elif cfgs.serve.float32_softmax_state and not cfgs.serve.per_token_scale:
+        p = p.astype(cfgs.serve.dtype_out)
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         h_size = v.shape[-2]

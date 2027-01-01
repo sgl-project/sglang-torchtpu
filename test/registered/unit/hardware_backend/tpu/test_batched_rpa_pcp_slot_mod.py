@@ -102,5 +102,109 @@ class TestBatchedRpaPcpSlotModulo(CustomTestCase):
                 self.assertTrue(bool(check_all_slots_in_bounds(jnp.int32(total_steps))))
 
 
+@unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+class TestBatchedRpaPcpFloat32Softmax(CustomTestCase):
+    def test_float32_softmax_state_avoids_bf16_logit_and_l_rounding(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa_pcp import (
+            configs,
+            flash_attention,
+            wrapper,
+        )
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with tpu_info_for_cpu_export():
+            model = configs.ModelConfigs(
+                num_q_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                mask_value=float("-inf"),
+                sm_scale=1.0,
+            )
+            serve = configs.ServingConfigs(
+                num_seqs=1,
+                num_page_indices=256,
+                total_q_tokens=16,
+                dtype_q=jnp.bfloat16,
+                dtype_kv=jnp.bfloat16,
+                dtype_out=jnp.bfloat16,
+                page_size=256,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+                float32_softmax_state=True,
+            )
+            block = configs.BlockSizes(bq_sz=16, bq_c_sz=16, bkv_sz=256, batch_size=1)
+            cfgs = configs.RpaConfigs(
+                model=model,
+                serve=serve,
+                block=block,
+                mode=configs.RpaCase.MIXED,
+                vmem_limit_bytes=67108864,
+            )
+            self.assertEqual(cfgs.softmax_state_dtype, jnp.float32)
+
+            calc = wrapper.CPBlockSizeCalculator(model, serve, 67108864)
+            rows = model.num_kv_heads * 16 * cfgs.aligned_num_q_heads_per_kv_head
+            expected_bytes = rows * 128 * 4 + rows * 128 * 4 + rows * 128 * 4
+            self.assertEqual(calc.softmax_state_bytes(16), expected_bytes)
+
+            # Sum of exact bf16 terms (0.5 * 100.0 + 0.125 * 1.0 = 50.125) is not
+            # representable in bf16 (which rounds to 50.0 at ULP=0.25); with
+            # float32_softmax_state, m and l stay exact in float32 without
+            # bf16 rounding or losing small updates onto l_prev = 65536.0.
+            q = (
+                jnp.zeros((1, 1, 16 * 128, 128), dtype=jnp.bfloat16)
+                .at[:, :, :, 0]
+                .set(0.5)
+                .at[:, :, :, 1]
+                .set(0.125)
+            )
+            k = (
+                jnp.zeros((1, 1, 256, 128), dtype=jnp.bfloat16)
+                .at[:, :, :, 0]
+                .set(100.0)
+                .at[:, :, :, 1]
+                .set(1.0)
+            )
+            v = jnp.ones((1, 1, 256, 128), dtype=jnp.bfloat16)
+            m_prev = jnp.full((1, 16 * 128, 128), 50.125, dtype=jnp.float32)
+            l_prev = jnp.full((1, 16 * 128, 128), 65536.0, dtype=jnp.float32)
+            o_prev = jnp.zeros((1, 16 * 128, 128), dtype=jnp.float32)
+            is_last_k = jnp.zeros((1, 1), dtype=jnp.int32)
+            mask = [jnp.ones((1, 16 * 128, 256), dtype=bool)]
+
+            p, alpha_list, m_next, l_next, m_carry, l_carry = (
+                flash_attention.flash_attention_qk_softmax(
+                    jnp.int32(0),
+                    q,
+                    k,
+                    m_prev,
+                    l_prev,
+                    is_last_k,
+                    custom_mask=mask,
+                    cfgs=cfgs,
+                    bq_start=0,
+                )
+            )
+            self.assertEqual(m_next.dtype, jnp.float32)
+            self.assertEqual(m_carry.dtype, jnp.float32)
+            self.assertEqual(l_next.dtype, jnp.float32)
+            self.assertEqual(l_carry.dtype, jnp.float32)
+            self.assertTrue(bool(jnp.all(m_next == 50.125)))
+            self.assertTrue(bool(jnp.all(l_next == 65536.0 + 256.0)))
+
+            o_next, o_carry = flash_attention.flash_attention_pv(
+                p,
+                v,
+                alpha_list,
+                o_prev,
+                jnp.int32(0),
+                is_last_k,
+                cfgs=cfgs,
+            )
+            self.assertEqual(o_next.dtype, jnp.float32)
+            self.assertEqual(o_carry.dtype, jnp.float32)
+
+
 if __name__ == "__main__":
     unittest.main()

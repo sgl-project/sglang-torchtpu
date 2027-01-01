@@ -1108,7 +1108,7 @@ def rpa_kernel(
             scratches=(
                 pltpu.VMEM(
                     cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
+                    dtype=cfgs.softmax_state_dtype,
                 ),  # m
                 pltpu.VMEM(
                     cfgs.lm_scratch_shape,
@@ -1425,11 +1425,11 @@ def rpa_kernel_pcp_fused(
     num_lanes = pltpu.get_tpu_info().num_lanes
     token_major = cfgs_cache.serve.token_major_q
     # Row-granular LSE hand-off buffer: [kv_heads, tokens * g (+ tile slack), lanes]
-    # in the compute dtype, i.e. exactly the `m` scratch layout.
+    # matching `m`'s scratch dtype (`float32` when `float32_softmax_state`).
     lse_rows = utils.align_to(cfgs_cache.serve.total_q_tokens * g + 16, 16)
     prior_lse_shape = jax.ShapeDtypeStruct(
         (cfgs_cache.model.num_kv_heads, lse_rows, num_lanes),
-        cfgs_cache.serve.dtype_out,
+        cfgs_cache.softmax_state_dtype,
     )
 
     def pipeline_fn(
@@ -1464,7 +1464,7 @@ def rpa_kernel_pcp_fused(
             dma_sem=pltpu.SemaphoreType.DMA((2,)),
             ring_sems=cache_scheduler.get_ring_sems_spec(),
             scratches=(
-                pltpu.VMEM(cfgs_cache.lm_scratch_shape, cfgs_cache.serve.dtype_out),
+                pltpu.VMEM(cfgs_cache.lm_scratch_shape, cfgs_cache.softmax_state_dtype),
                 pltpu.VMEM(cfgs_cache.lm_scratch_shape, jnp.float32),
                 pltpu.VMEM(cfgs_cache.acc_scratch_shape, jnp.float32),
             ),

@@ -968,6 +968,158 @@ class TestBatchedRpaNanIsolation(CustomTestCase):
                     exported = export.export(fn, platforms=("tpu",))(*args)
                 self.assertIn("tpu_custom_call", exported.mlir_module())
 
+    def test_cp_return_lse_keeps_float32_softmax_state(self):
+        """DCP / return_lse opts into float32 softmax math without altering non-CP
+        callers' OPT_IN_SERVE_DEFAULTS."""
+        import jax
+        import jax.numpy as jnp
+        from jax import export
+
+        from sglang_tpu import pallas_export
+        from sglang_tpu.attention.pallas.batched_rpa import (
+            configs,
+            flash_attention,
+            wrapper,
+        )
+
+        self.assertIs(configs.OPT_IN_SERVE_DEFAULTS["float32_softmax_state"], False)
+
+        with (
+            patch.object(
+                pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+            ),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            model = configs.ModelConfigs(
+                num_q_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                mask_value=float("-inf"),
+                sm_scale=1.0,
+            )
+            serve = configs.ServingConfigs(
+                num_seqs=1,
+                num_page_indices=256,
+                total_q_tokens=1,
+                dtype_q=jnp.bfloat16,
+                dtype_kv=jnp.bfloat16,
+                dtype_out=jnp.bfloat16,
+                page_size=256,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+                return_lse=True,
+                cp_group_size=2,
+                attention_scope=configs.AttentionScope.STRIPED,
+                float32_softmax_state=True,
+            )
+            block = configs.BlockSizes(
+                bq_sz=1, bq_c_sz=1, bkv_sz=256, batch_size=1, n_buffer=3
+            )
+            cfgs = configs.RpaConfigs(
+                model=model,
+                serve=serve,
+                block=block,
+                mode=configs.RpaCase.DECODE,
+                vmem_limit_bytes=67108864,
+            )
+            q = (
+                jnp.zeros((1, 1, 128, 128), dtype=jnp.bfloat16)
+                .at[:, :, :, 0]
+                .set(0.5)
+                .at[:, :, :, 1]
+                .set(0.125)
+            )
+            k = (
+                jnp.zeros((1, 1, 256, 128), dtype=jnp.bfloat16)
+                .at[:, :, :, 0]
+                .set(100.0)
+                .at[:, :, :, 1]
+                .set(1.0)
+            )
+            v = jnp.ones((1, 1, 256, 128), dtype=jnp.bfloat16)
+            m_prev = jnp.full((1, 128, 128), 50.125, dtype=jnp.float32)
+            l_prev = jnp.full((1, 128, 128), 65536.0, dtype=jnp.float32)
+            o_prev = jnp.zeros((1, 128, 128), dtype=jnp.float32)
+            is_last_k = jnp.zeros((1, 1), dtype=jnp.int32)
+            p, alpha_list, m_carry, l_next, m_next, l_carry = (
+                flash_attention.flash_attention_qk_softmax(
+                    jnp.int32(0),
+                    q,
+                    k,
+                    m_prev,
+                    l_prev,
+                    is_last_k,
+                    processed_q_len=[jnp.int32(256)],
+                    processed_kv_len=[jnp.int32(0)],
+                    kv_len_left=[jnp.int32(256)],
+                    cfgs=cfgs,
+                    bq_start=0,
+                    apply_mask=True,
+                    fold_sm_scale=True,
+                )
+            )
+            self.assertEqual(m_next.dtype, jnp.float32)
+            self.assertEqual(l_next.dtype, jnp.float32)
+            self.assertTrue(bool(jnp.all(m_next == 50.125)))
+            self.assertTrue(bool(jnp.all(l_next == 65536.0 + 256.0)))
+            o_next, o_carry = flash_attention.flash_attention_pv(
+                p,
+                v,
+                alpha_list,
+                o_prev,
+                jnp.int32(0),
+                is_last_k,
+                cfgs=cfgs,
+            )
+            self.assertEqual(o_next.dtype, jnp.float32)
+            self.assertEqual(o_carry.dtype, jnp.float32)
+
+            num_seqs, page_size, pages_per_seq = 4, 256, 2
+            kv_shape = wrapper.get_kv_cache_shape(
+                num_seqs * pages_per_seq,
+                page_size,
+                1,
+                128,
+                jnp.float8_e4m3fn,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+            )
+            args = (
+                jax.ShapeDtypeStruct((4, 8, 128), jnp.bfloat16),
+                jax.ShapeDtypeStruct((4, 1, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((4, 1, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct(kv_shape, jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+                jax.ShapeDtypeStruct((num_seqs * pages_per_seq,), jnp.int32),
+                jax.ShapeDtypeStruct((num_seqs + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+                jax.ShapeDtypeStruct((1,), jnp.int32),
+            )
+            fn = jax.jit(
+                lambda q_, k_, v_, kv_, kvl_, pi_, cuq_, dist_, kvlg_, cpr_: (
+                    wrapper.ragged_paged_attention(
+                        q_,
+                        k_,
+                        v_,
+                        kv_,
+                        kvl_,
+                        pi_,
+                        cuq_,
+                        dist_,
+                        sm_scale=0.0625,
+                        k_scale=1.0,
+                        v_scale=1.0,
+                        return_lse=True,
+                        cp_group_size=2,
+                        cp_rank=cpr_,
+                        kv_lens_global=kvlg_,
+                        attention_scope=configs.AttentionScope.STRIPED,
+                        rpa_cases=(configs.RpaCase.DECODE,),
+                    )
+                )
+            )
+            exported = export.export(fn, platforms=("tpu",))(*args)
+            self.assertIn("tpu_custom_call", exported.mlir_module())
+
 
 if __name__ == "__main__":
     unittest.main()

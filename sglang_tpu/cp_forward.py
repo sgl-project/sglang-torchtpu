@@ -166,6 +166,21 @@ def prepare_tpu_cp_forward_batch(
         real_b=real_b,
         is_draft_extend_v2=False,
     )
+    # In ring mode, build_ring_layout inserts -1 intra-block gaps between
+    # page-aligned blocks, so real local rows can land at r >= len(input_ids).
+    # Keep MoE's non-padded token bound covering every real local row.
+    valid = np.flatnonzero(host.local_rows >= 0)
+    local_non_padded = int(valid[-1]) + 1 if valid.size else 0
+    if isinstance(forward_batch, ForwardBatch):
+        if forward_batch.global_num_token_non_padded is not None:
+            forward_batch.global_num_token_non_padded = torch.tensor(
+                local_non_padded, dtype=torch.int32
+            ).to(device, non_blocking=True)
+        if forward_batch.num_token_non_padded is not None:
+            forward_batch.num_token_non_padded = torch.tensor(
+                local_non_padded, dtype=torch.int32
+            ).to(device, non_blocking=True)
+        forward_batch.global_num_token_non_padded_cpu = local_non_padded
     metadata = forward_batch.attn_cp_metadata
     metadata.per_rank_logical_token = [local_rows_padded] * cp_size
     metadata.per_rank_actual_token = [local_rows_padded] * cp_size
