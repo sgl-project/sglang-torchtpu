@@ -43,6 +43,7 @@ from sglang.srt.layers.layer_boundary.ops import (
     all_reduce_to_dp_local,
     dp_reduce_scatter,
     dp_reduce_scatterv,
+    keep_output,
     sum_output,
     to_dp_local,
 )
@@ -441,6 +442,28 @@ class ExitPolicy:
         chosen: the sum the output owes, the move back to where the next layer
         reads it, then the write-back into the residual for a layer that does
         it itself."""
+        if (
+            owes_sum
+            and steps.output.sum_impl is None
+            and steps.output.transform is None
+            and not steps.returns_over_dp
+            and output_move is keep_output
+            and residual is not None
+            and (
+                update.applied_at_exit
+                if update is not None
+                else steps.output.update.applied_at_exit
+            )
+        ):
+            if update is None:
+                update = bind_update(steps.output.update, forward_batch)
+            reduce_and_update = getattr(update, "reduce_and_update", None)
+            if reduce_and_update is not None:
+                fused = reduce_and_update(
+                    hidden_states, residual, steps.output.group
+                )
+                if fused is not None:
+                    return fused, None
         if owes_sum and steps.output.sum_impl is not None:
             if steps.output_move_completes_sum or dp_step is not None:
                 raise NotImplementedError(

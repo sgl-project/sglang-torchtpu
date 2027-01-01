@@ -24,7 +24,19 @@ from jax.experimental.pallas import tpu as pltpu
 VEC_WIDTH = 128
 # Prefill token block; smaller batches run as one block.
 _MAX_BLOCK_TOKENS = 128
+_DECODE_SMALL_VMEM_LIMIT_BYTES = 8 * 1024 * 1024
+_DECODE_MED_VMEM_LIMIT_BYTES = 16 * 1024 * 1024
+# Single-block (grid=(1,)) batches above 48 rows. Sized from the 16 MiB that
+# already holds bt=48 (<= ~0.3 MiB/row incl. buffers and f32 temporaries) plus
+# margin, instead of reserving all of VMEM for them.
+_SINGLE_BLOCK_VMEM_TIERS = (
+    (64, 24 * 1024 * 1024),
+    (96, 36 * 1024 * 1024),
+    (_MAX_BLOCK_TOKENS, 48 * 1024 * 1024),
+)
 _PREFILL_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
+# bf16 packs 16 rows per (16, 128) tile.
+_ROW_ALIGN = 16
 
 
 def param_row(hc_base, hc_scale):
@@ -78,15 +90,20 @@ def _gates_and_collapse(
     def project(s, w):
         return jax.lax.dot_general(s, w, dims, preferred_element_type=jnp.float32)
 
-    # The streams are bf16-exact; the f32 weight is split into bf16 hi + lo, so
-    # two bf16 passes with f32 accumulation track the f32 projection.
+    # The streams are bf16-exact. When hc_fn is already stored in bf16, run a
+    # single-pass bf16 dot_general with f32 accumulation (4 matmuls instead of
+    # 8); otherwise keep the f32 weight split into bf16 hi + lo passes.
     terms = []
+    fn_is_bf16 = fn_ref.dtype == jnp.bfloat16
     for i, s in enumerate(streams):
         s = s.astype(jnp.bfloat16)
         w = fn_ref[:, i * d : (i + 1) * d]
-        hi = w.astype(jnp.bfloat16)
-        lo = (w - hi.astype(jnp.float32)).astype(jnp.bfloat16)
-        terms += [project(s, hi), project(s, lo)]
+        if fn_is_bf16:
+            terms.append(project(s, w))
+        else:
+            hi = w.astype(jnp.bfloat16)
+            lo = (w - hi.astype(jnp.float32)).astype(jnp.bfloat16)
+            terms += [project(s, hi), project(s, lo)]
     mixes = functools.reduce(jnp.add, terms) * rms
     vec = vec_ref[...]
     base = vec[:, :mix]
@@ -205,7 +222,16 @@ def mhc_site(
     mix = (2 + hc) * hc
     # A partial last block is safe: every reduction is within a token, and
     # Pallas drops the out-of-bounds rows' writes.
-    bt = tokens if tokens <= _MAX_BLOCK_TOKENS else _MAX_BLOCK_TOKENS
+    # A single-block batch above 16 rows is rounded up to whole 16-row bf16
+    # tiles (bt may exceed tokens; Pallas pads the reads and drops the extra
+    # rows' writes, and bounds checks stay on since tokens % bt != 0). Small
+    # decode batches (<= 16 rows) keep bt = tokens.
+    if tokens <= _ROW_ALIGN:
+        bt = tokens
+    elif tokens <= _MAX_BLOCK_TOKENS:
+        bt = min(_MAX_BLOCK_TOKENS, -(-tokens // _ROW_ALIGN) * _ROW_ALIGN)
+    else:
+        bt = _MAX_BLOCK_TOKENS
 
     def rows_spec(cols):
         return pl.BlockSpec((bt, cols), lambda t: (t, 0))
@@ -223,7 +249,8 @@ def mhc_site(
         operands.append(res)
         in_specs.append(rows_spec(width))
     if has_pre:
-        operands += [fn.astype(jnp.float32), vec]
+        fn_op = fn if fn.dtype == jnp.bfloat16 else fn.astype(jnp.float32)
+        operands += [fn_op, vec]
         in_specs += [full_spec((mix, width)), full_spec((1, VEC_WIDTH))]
         if norm_weight is not None:
             operands.append(norm_weight.astype(jnp.float32).reshape(1, d))
@@ -235,9 +262,22 @@ def mhc_site(
         ]
         out_specs += [rows_spec(d), rows_spec(hc), rows_spec(hc * hc)]
 
-    params = {"dimension_semantics": ("parallel",)}
-    if bt > 16:
-        params["vmem_limit_bytes"] = _PREFILL_VMEM_LIMIT_BYTES
+    if bt <= 16:
+        vmem_limit_bytes = _DECODE_SMALL_VMEM_LIMIT_BYTES
+    elif bt <= 48:
+        vmem_limit_bytes = _DECODE_MED_VMEM_LIMIT_BYTES
+    elif tokens <= _MAX_BLOCK_TOKENS:
+        vmem_limit_bytes = next(
+            limit for rows, limit in _SINGLE_BLOCK_VMEM_TIERS if bt <= rows
+        )
+    else:
+        vmem_limit_bytes = _PREFILL_VMEM_LIMIT_BYTES
+    params = {
+        "dimension_semantics": ("parallel",),
+        "vmem_limit_bytes": vmem_limit_bytes,
+    }
+    if tokens % bt == 0:
+        params["disable_bounds_checks"] = True
     outs = pl.pallas_call(
         functools.partial(
             _site_kernel,

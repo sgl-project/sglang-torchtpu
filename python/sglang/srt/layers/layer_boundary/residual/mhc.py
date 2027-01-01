@@ -14,14 +14,44 @@
 """Hyper-connection residual streams."""
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 import torch
 
 from sglang.kernels.ops.layernorm.mhc import hc_contract, hc_expand
+from sglang.srt.layers.layer_boundary.contracts import ReadoutFusion
 from sglang.srt.layers.layer_boundary.facts import ReadFacts, UpdateFacts
+from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
+from sglang.srt.layers.moe.utils import (
+    can_merge_post_experts_all_reduce,
+    post_experts_output_is_complete,
+)
 from sglang.srt.runtime_context import get_parallel
+
+
+def _sum_group_matches_tp(group: SumGroup) -> bool:
+    """Whether completing ``group`` is a single full-TP all-reduce."""
+    parallel = get_parallel()
+    if group is SumGroup.TP:
+        return parallel.tp_size > 1
+    if group is SumGroup.ATTN_TP:
+        return parallel.attn_tp_size > 1 and parallel.attn_tp_group is parallel.tp_group
+    if group is SumGroup.MOE_OUTPUT:
+        reduce_ep = parallel.moe_ep_size > 1 and not post_experts_output_is_complete(
+            is_tp_path=False
+        )
+        reduce_tp = parallel.moe_tp_size > 1 and not post_experts_output_is_complete(
+            is_tp_path=True
+        )
+        if reduce_ep and reduce_tp:
+            return can_merge_post_experts_all_reduce()
+        if reduce_ep:
+            return parallel.moe_ep_group is parallel.tp_group
+        if reduce_tp:
+            return parallel.moe_tp_group is parallel.tp_group
+        return False
+    return False
 
 
 @dataclass
@@ -39,6 +69,15 @@ class MHCState:
     hc_ffn_pre: Callable
     hc_post: Callable
     hc_ffn_post_pre: Optional[Callable] = None
+    hc_attn_post_pre: Optional[Callable] = None
+    # Single-host TP8 decode: the TP8 all-reduce fused with hc_post_pre /
+    # hc_post (see sglang_tpu/kernels/mhc_all_reduce.py); each returns None to
+    # decline, and the unfused all-reduce + mhc chain runs.
+    hc_ar_ffn_post_pre: Optional[Callable] = None
+    hc_ar_post: Optional[Callable] = None
+    # When True on a non-terminal layer, defer FFN hc_post into the next
+    # layer's attention readout (fused via hc_attn_post_pre when wired).
+    defer_ffn_post: bool = False
     # The last layer's write-back also contracts the streams into the hidden
     # states the layer stack hands on.
     is_last_layer: bool = False
@@ -62,6 +101,37 @@ class MHCState:
         if out_norm is not None and not norm_fused and hidden_states.shape[0] != 0:
             hidden_states = out_norm(hidden_states)
         return hidden_states, residual
+
+    def update_and_read_attn_input(
+        self,
+        hidden_states,
+        residual,
+        h_res,
+        h_post,
+        out_norm: Optional[torch.nn.Module] = None,
+        hc_post: Optional[Callable] = None,
+    ):
+        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        if self.hc_attn_post_pre is not None and hidden_states.shape[0] != 0:
+            # Returns None when it declines -- no fused kernel for this platform
+            # or shape, or a shape the fusion is slower at -- and the chain runs.
+            fused = self.hc_attn_post_pre(
+                hidden_states=hidden_states,
+                residual=residual,
+                h_res=h_res,
+                h_post=h_post,
+                out_norm_weight=out_norm_weight,
+                out_norm_eps=out_norm_eps,
+            )
+            if fused is not None:
+                hidden_states, residual, self.h_res, self.h_post, norm_fused = fused
+                if out_norm is not None and not norm_fused:
+                    hidden_states = out_norm(hidden_states)
+                return hidden_states, residual
+
+        post = self.hc_post if hc_post is None else hc_post
+        residual = post(hidden_states, residual, h_res, h_post)
+        return self.read_attn_input(residual, out_norm=out_norm)
 
     def update_and_read_ffn_input(
         self, hidden_states, residual, out_norm: Optional[torch.nn.Module] = None
@@ -96,6 +166,42 @@ class MHCState:
     def apply_post(self, hidden_states, residual):
         return self.hc_post(hidden_states, residual, self.h_res, self.h_post)
 
+    def reduce_update_and_read_ffn_input(
+        self, hidden_states, residual, out_norm: Optional[torch.nn.Module] = None
+    ):
+        if (
+            self.hc_ar_ffn_post_pre is None
+            or residual is None
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.shape[0] == 0
+        ):
+            return None
+        out_norm_weight, out_norm_eps = self._resolve_out_norm(out_norm)
+        fused = self.hc_ar_ffn_post_pre(
+            hidden_states=hidden_states,
+            residual=residual,
+            h_res=self.h_res,
+            h_post=self.h_post,
+            out_norm_weight=out_norm_weight,
+            out_norm_eps=out_norm_eps,
+        )
+        if fused is None:
+            return None
+        hidden_states, residual, self.h_res, self.h_post, norm_fused = fused
+        if out_norm is not None and not norm_fused:
+            hidden_states = out_norm(hidden_states)
+        return hidden_states, residual
+
+    def reduce_and_apply_post(self, hidden_states, residual):
+        if (
+            self.hc_ar_post is None
+            or residual is None
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.shape[0] == 0
+        ):
+            return None
+        return self.hc_ar_post(hidden_states, residual, self.h_res, self.h_post)
+
     def clear_coefficients(self):
         self.h_res = None
         self.h_post = None
@@ -123,23 +229,31 @@ class MHCState:
         )
 
     @staticmethod
-    def facts() -> LayerResidualOps:
-        """What residual_ops() declares (see facts_of): the class constants
-        of its reads and updates, the same for every layer whatever
-        parameters it holds, so the stages of a layer that is not built
+    def facts(defer_ffn_post: bool = False) -> LayerResidualOps:
+        """What residual_ops() declares (see facts_of): the capabilities
+        of its reads and updates, so the stages of a layer that is not built
         declare them too."""
+        ffn_update = UpdateFacts.of(_FfnUpdate)
+        if defer_ffn_post:
+            ffn_update = UpdateFacts(
+                is_plain_add=ffn_update.is_plain_add,
+                applied_at_exit=False,
+                outlives_layer=True,
+                writes_stream=ffn_update.writes_stream,
+                quantized_sum=ffn_update.quantized_sum,
+            )
         return LayerResidualOps(
             attn_readout=ReadFacts.of(_AttnReadout),
             attn_update=UpdateFacts.of(_AttnUpdate),
             ffn_readout=ReadFacts.of(_FfnReadout),
-            ffn_update=UpdateFacts.of(_FfnUpdate),
+            ffn_update=ffn_update,
         )
 
 
 class _AttnReadout:
     """hc_pre and the input norm, from streams that already hold the previous
-    layer's output: an MHC layer takes its input written back. A
-    ``post_residual_addition`` is not applied."""
+    layer's output or fused with the previous layer's deferred FFN hc_post via
+    hc_attn_post_pre. A ``post_residual_addition`` is not applied."""
 
     bind = None
 
@@ -161,7 +275,22 @@ class _AttnReadout:
         return self.state.read_attn_input(residual, out_norm=norm)
 
     def update_and_read(self, update, hidden_states, residual, norm, **kwargs):
-        raise NotImplementedError("an MHC layer takes its input written back")
+        if not isinstance(update, _FfnUpdate):
+            raise NotImplementedError(f"an MHC attention input after {update=}")
+        quant_format = kwargs.get("quant_format", "")
+        if quant_format:
+            raise NotImplementedError(f"an MHC attention input in {quant_format=}")
+        prev_state = update.state
+        h_res, h_post = prev_state.h_res, prev_state.h_post
+        prev_state.clear_coefficients()
+        return self.state.update_and_read_attn_input(
+            hidden_states,
+            residual,
+            h_res,
+            h_post,
+            out_norm=norm,
+            hc_post=prev_state.hc_post,
+        )
 
 
 class _AttnUpdate:
@@ -204,6 +333,31 @@ class _FfnReadout:
 
     def __init__(self, state: MHCState):
         self.state = state
+        if state.hc_ar_ffn_post_pre is not None:
+            self.completing_fusions: Tuple[ReadoutFusion, ...] = (
+                ReadoutFusion(
+                    SumGroup.TP,
+                    self._reduce_update_and_read,
+                    reads=True,
+                    accepts_update=self._accepts_update,
+                ),
+                ReadoutFusion(
+                    SumGroup.ATTN_TP,
+                    self._reduce_update_and_read,
+                    reads=True,
+                    accepts_update=self._accepts_update,
+                ),
+            )
+
+    def _accepts_update(self, update) -> bool:
+        return isinstance(update, _AttnUpdate) and update.state is self.state
+
+    def _reduce_update_and_read(
+        self, hidden_states, residual, forward_batch, norm, *, update
+    ):
+        return self.state.reduce_update_and_read_ffn_input(
+            hidden_states, residual, out_norm=norm
+        )
 
     def init_residual(self, hidden_states):
         return hc_expand(hidden_states, self.state.hc_mult)
@@ -220,9 +374,11 @@ class _FfnReadout:
 
 
 class _FfnUpdate:
-    """hc_post with the coefficients the FFN input's read produced, which this
-    layer runs itself; the last layer also contracts the streams into the
-    hidden states the layer stack hands on."""
+    """hc_post with the coefficients the FFN input's read produced. When
+    ``defer_ffn_post`` is set on a non-terminal layer, the write-back is
+    deferred to the next layer's attention readout; otherwise this layer runs
+    it at exit, and the last layer also contracts the streams into the hidden
+    states the layer stack hands on."""
 
     bind = None
     replay_update = None
@@ -235,6 +391,9 @@ class _FfnUpdate:
 
     def __init__(self, state: MHCState):
         self.state = state
+        if state.defer_ffn_post and not state.is_last_layer:
+            self.applied_at_exit = False
+            self.outlives_layer = True
 
     def update(self, hidden_states, residual):
         hidden_states = self.state.apply_post(hidden_states, residual)
@@ -242,6 +401,17 @@ class _FfnUpdate:
         if self.state.is_last_layer:
             hidden_states = hc_contract(hidden_states, self.state.hc_mult)
         return hidden_states
+
+    def reduce_and_update(self, hidden_states, residual, group):
+        if self.state.hc_ar_post is None or not _sum_group_matches_tp(group):
+            return None
+        out = self.state.reduce_and_apply_post(hidden_states, residual)
+        if out is None:
+            return None
+        self.state.clear_coefficients()
+        if self.state.is_last_layer:
+            out = hc_contract(out, self.state.hc_mult)
+        return out
 
     def slice_residual_attn_tp(self, residual):
         return self.state.slice_residual_attn_tp(residual)
