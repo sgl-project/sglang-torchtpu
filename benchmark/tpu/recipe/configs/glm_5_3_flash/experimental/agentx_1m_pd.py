@@ -46,16 +46,25 @@ PREFILL_MAMBA_SLOTS = 400
 DECODE_DCP_SIZE = 8
 DECODE_MAMBA_SLOTS = 384
 
-# Operating points that beat the colocated curve, in curve order (not sorted by
-# concurrency because 1pp8-3tp8 bends back between c=96 and c=120):
+# Operating points covering the InferenceX TPU v7x FP8 curve:
 #   point: (prefill_engines, decode_engines, conc, decode_mr, decode_buckets,
 #           nextn, dynamic_steps)
+# Even-only dense decode buckets keep every MTP verify T>=8 divisible by 8
+# (avoiding odd-batch padding waste and sublane misalignment).
+_DENSE_BUCKETS_48 = [1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 48]
+_DENSE_BUCKETS_16 = [1, 2, 4, 6, 8, 10, 12, 14, 16]
+
 POINTS = {
-    "1pp8-2tp8-c112": (1, 2, 112, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
-    "1pp8-3tp8-c96": (1, 3, 96, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
-    "1pp8-3tp8-c120": (1, 3, 120, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
-    "1pp8-3tp8-c60": (1, 3, 60, 32, [1, 2, 4, 8, 16, 32], 5, None),
-    "1pp8-3tp8-c48": (1, 3, 48, 16, [1, 2, 4, 8, 16], 7, "1:7,13:5"),
+    "2pp8-3tp8-c210": (2, 3, 210, 72, _DENSE_BUCKETS_48 + [56, 64, 72], 3, None),
+    "1pp8-2tp8-c128": (1, 2, 128, 64, _DENSE_BUCKETS_48 + [56, 64], 3, None),
+    "1pp8-2tp8-c112": (1, 2, 112, 48, _DENSE_BUCKETS_48, 3, None),
+    "1pp8-3tp8-c96": (1, 3, 96, 48, _DENSE_BUCKETS_48, 3, None),
+    "1pp8-3tp8-c120": (1, 3, 120, 48, _DENSE_BUCKETS_48, 3, None),
+    "2pp8-5tp8-c180": (2, 5, 180, 48, _DENSE_BUCKETS_48, 3, None),
+    "1pp8-3tp8-c60": (1, 3, 60, 32, [1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32], 5, None),
+    "1pp8-3tp8-c48": (1, 3, 48, 16, _DENSE_BUCKETS_16, 7, "1:7,13:5"),
+    "1pp8-3tp8-c36": (1, 3, 36, 16, _DENSE_BUCKETS_16, 7, None),
+    "1pp8-3tp8-c24": (1, 3, 24, 16, _DENSE_BUCKETS_16, 7, None),
 }
 
 
@@ -79,6 +88,24 @@ def router_args(model_path: str = MODEL_PATH) -> list[str]:
         "--request-id-headers",
         "x-correlation-id",
     ]
+
+
+def _set_libtpu_flags(args: str, overrides: dict[str, str]) -> str:
+    """Substitute --flag=value entries in place (or append if absent)."""
+    seen: set[str] = set()
+    updated: list[str] = []
+    for token in args.split():
+        name = token.split("=", 1)[0]
+        if name in overrides:
+            if name not in seen:
+                updated.append(f"{name}={overrides[name]}")
+                seen.add(name)
+        else:
+            updated.append(token)
+    for name, value in overrides.items():
+        if name not in seen:
+            updated.append(f"{name}={value}")
+    return " ".join(updated)
 
 
 def _dynamic_acc_len_spec(dynamic_steps: str) -> str:
@@ -127,6 +154,11 @@ def get_config(point: str) -> dict:
         "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
         "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token",
     }
+    # Preserve an environment-provided Raiden data NIC allowlist when running on
+    # multi-rail hosts whose virtual NICs lack PCI BDF discovery; leave unset on
+    # standard GCP TPU VMs so tpu-sync auto-discovers NICs.
+    if os.environ.get("TPU_RAIDEN_DATA_NICS"):
+        common_env["TPU_RAIDEN_DATA_NICS"] = os.environ["TPU_RAIDEN_DATA_NICS"]
     if dyn is not None:
         common_env["SGLANG_TPU_SPEC_STEPS_BY_RUNNING"] = dyn
         common_env["SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS"] = _dynamic_acc_len_spec(
@@ -146,22 +178,34 @@ def get_config(point: str) -> dict:
             "max_mamba_cache_size": PREFILL_MAMBA_SLOTS,
             "max_total_tokens": PREFILL_MAX_TOTAL_TOKENS,
             "schedule_policy": "lpm",
+            # Short warm turns share prefill passes with a long cold prompt,
+            # which keeps >= 512 tokens of each 4096-token pass.
+            "prefill_chunk_share_min_tokens": 512,
             "enable_hierarchical_cache": True,
             "hicache_io_backend": "raiden",
             "hicache_mem_layout": "page_first_fused",
             "hicache_write_policy": "write_through",
-            "hicache_ratio": 2.52,
+            # Rebalance host KV vs. host Mamba state so sessions resuming after
+            # idle gaps still hit their KDA checkpoint instead of recomputing.
+            "hicache_ratio": 2.75,
+            "hicache_state_ratio": 4.8,
             "hybrid_cache_checkpoints_level": 2,
+            # Session-aware host LRU eviction keyed on the replay's session ID.
+            "enable_session_radix_cache": True,
+            "session_id_header": "X-Correlation-ID",
+            "session_coverage_host_only": True,
+            "session_leaf_at_prompt_end": True,
+            "session_release_evicted_leaf": True,
         }
     )
     prefill["runtime_env"].update(
         {
             **common_env,
-            "SGLANG_RAIDEN_HOST_POOL_GB": "120",
+            "SGLANG_RAIDEN_HOST_POOL_GB": "140",
+            "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": "6",
             "SGLANG_TPU_RAIDEN_COALESCE_PAGES": "1",
             "SGLANG_TPU_PP_DYNAMIC_CHUNKS": "0",
             "SGLANG_TPU_HICACHE_SKIP_RAW_ROWS": "1",
-            "SGLANG_TPU_HICACHE_STATE_RATIO": "5.0",
         }
     )
 
@@ -178,7 +222,14 @@ def get_config(point: str) -> dict:
             "tpu_compile_bs": list(decode_buckets),
             "max_mamba_cache_size": DECODE_MAMBA_SLOTS,
             "mem_fraction_static": 0.88,
-            "scheduler_recv_interval": 8,
+            "scheduler_recv_interval": 1,
+            # TPU sampler: distributed top-k/argmax on TARGET_VERIFY instead of
+            # all-gathering the full vocabulary.
+            "sampling_backend": "tpu",
+            # Keep a state-free FULL-KV radix cache on decode (paired with
+            # SGLANG_DECODE_STATE_FREE_RADIX=1 below) so multi-turn sessions
+            # skip re-transferring already-cached prompt pages over Raiden.
+            "disaggregation_decode_enable_radix_cache": True,
         }
     )
     # With sharded draft KV (SGLANG_TPU_DCP_SHARD_DRAFT=1), the decode KV pool
@@ -189,6 +240,9 @@ def get_config(point: str) -> dict:
             **common_env,
             "SGLANG_RAIDEN_HOST_POOL_GB": "300",
             "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": "6",
+            # Hybrid-SSM PD decode: cache FULL KV only (no tree-held KDA state;
+            # prefill sends each request's final KDA state fresh).
+            "SGLANG_DECODE_STATE_FREE_RADIX": "1",
             "SGLANG_TPU_DCP_SHARDED_INDEX": "1",
             "SGLANG_TPU_DCP_SHARD_DRAFT": "1",
             "SGLANG_TPU_DCP_SPEC_VERIFY": "1",
@@ -196,6 +250,22 @@ def get_config(point: str) -> dict:
             "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING": "1",
         }
     )
+
+    # Offload XLA all-reduce and reduce-scatter collectives to TPU v7x
+    # SparseCore (in-place substitution preserves base.py's compile-cache flag
+    # ordering and keeps gather offload off).
+    libtpu_overrides = {
+        "--xla_tpu_enable_sparse_core_collective_offload_all_reduce": "true",
+        "--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter": "true",
+    }
+    dvfs_p_state = os.environ.get("AGENTX_TPU_DVFS_P_STATE")
+    if dvfs_p_state:
+        libtpu_overrides["--xla_tpu_dvfs_p_state"] = dvfs_p_state
+    for role_cfg in (prefill, decode):
+        role_cfg["runtime_env"]["LIBTPU_INIT_ARGS"] = _set_libtpu_flags(
+            role_cfg["runtime_env"].get("LIBTPU_INIT_ARGS", ""),
+            libtpu_overrides,
+        )
 
     return {
         "group": {
