@@ -1221,11 +1221,11 @@ class Glm5NextModel(nn.Module):
     def _build_layers(self, config, quant_config, prefix: str):
         return make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, layer_prefix: Glm5NextDecoderLayer(
+            lambda idx, prefix: Glm5NextDecoderLayer(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
-                prefix=layer_prefix,
+                prefix=prefix,
                 alt_stream=self.alt_stream,
             ),
             prefix=add_prefix("layers", prefix),
