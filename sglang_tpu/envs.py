@@ -653,6 +653,18 @@ class TpuEnvs:
     # Back off TP async HiCache ready-count reduces to once every N steps
     # after a quiet (0, 0) reduce (0/1 polls every step; ignored in buffer_only).
     SGLANG_HICACHE_QUIET_SYNC_EVERY = EnvInt(0)
+    # A device-to-host backup is issued at once, not after the in-flight forwards, when
+    # every node it copies was last inserted or unlocked before the oldest running
+    # forward's batch formed (the test the KV free fence applies to frees): no running
+    # forward writes those pages, so the copy can run under the forward.
+    SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON = EnvBool(False)
+    # Free-ahead reserve under write_back copy-ahead, in Full-KV tokens: while fewer
+    # device tokens than this are free (pages held behind a running forward do not
+    # count), the next eviction victims whose host copy is acknowledged on every rank
+    # are demoted at the HiCache poll, in eviction order, and the P/D prefill also
+    # polls (ack reap, demote, window refill) while it waits for a forward's result.
+    # Unset or 0: victims are demoted only when an allocation is short.
+    SGLANG_TPU_HICACHE_FREE_AHEAD = EnvInt(None)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.

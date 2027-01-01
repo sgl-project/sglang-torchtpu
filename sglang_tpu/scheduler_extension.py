@@ -181,7 +181,9 @@ class TpuSchedulerExtension(SchedulerExtension):
             allocator, synchronize_device=device_module.synchronize, **fence_kwargs
         )
         if uses_dma_hicache:
-            fence_hicache_backups(tree_cache.cache_controller, fence)
+            fence_hicache_backups(
+                tree_cache.cache_controller, fence, tree_cache=tree_cache
+            )
         return fence
 
     def validate_pending_results(self, spec_algorithm, num_pending):

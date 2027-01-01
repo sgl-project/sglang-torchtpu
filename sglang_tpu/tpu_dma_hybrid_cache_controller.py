@@ -121,6 +121,9 @@ class TpuDMAHybridCacheController(SharedSliceStorageGuard, HybridCacheController
 
     # Set by the scheduler for the tree's controller; see fence_hicache_backups.
     kv_free_fence: Optional[KVFreeFence] = None
+    # Set with the fence under SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON: the latest
+    # write horizon of a backup's nodes, for deferred_dma_read.
+    node_write_horizon = None
     # This engine's end of the prefill DRAM offload's extension to decode
     # DRAM, set once the P/D manager exists; None without it. See
     # disaggregation/decode_dram_offload/dram_offload_hooks.py.
@@ -425,9 +428,15 @@ class TpuDMAHybridCacheController(SharedSliceStorageGuard, HybridCacheController
         op = CacheOperation.merge_ops(self.write_queue)
         self.write_queue.clear()
 
+        write_horizon = (
+            self.node_write_horizon(op.node_ids)
+            if self.node_write_horizon is not None
+            else None
+        )
         finish_event = deferred_dma_read(
             self.kv_free_fence,
             lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
+            write_horizon,
         )
         self.ack_write_queue.append(
             HiCacheAck(
