@@ -935,6 +935,152 @@ class TestDcpShardDraftFlag(unittest.TestCase):
         )
         self.assertIs(_dcp_global_kv_lens(backend, fb_draft), draft_lens)
 
+    def test_dcp_seed_select_only_keeps_prefill_row_slice_and_merges_seed_rows(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang_tpu.attention_pallas_mla_sparse import (
+            TpuPallasSparseMlaAttnBackend,
+            _dcp_seed_select_only,
+        )
+
+        world = 4
+        num_tokens = 256
+        bs = 2
+        n_pick = 4
+        kpool = 4
+        topk = n_pick * kpool
+        kv_lens = torch.tensor([128, 256], dtype=torch.int32)
+        seed_select = torch.tensor([127, 255], dtype=torch.int64)
+        seed_capture = torch.zeros((bs, topk + kpool - 1), dtype=torch.int32)
+
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reuse_dsa_topk_indices=False,
+            spec_info=SimpleNamespace(
+                dsa_seed_topk_capture=seed_capture,
+                dsa_seed_topk_select=seed_select,
+            ),
+        )
+        self.assertIs(_dcp_seed_select_only(fb, kv_lens), seed_select)
+        # Disallowed when reuse_dsa_topk_indices is True or select size != bs.
+        fb_reuse = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reuse_dsa_topk_indices=True,
+            spec_info=fb.spec_info,
+        )
+        self.assertIsNone(_dcp_seed_select_only(fb_reuse, kv_lens))
+        fb_mismatch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reuse_dsa_topk_indices=False,
+            spec_info=SimpleNamespace(
+                dsa_seed_topk_capture=seed_capture,
+                dsa_seed_topk_select=torch.tensor([127], dtype=torch.int64),
+            ),
+        )
+        self.assertIsNone(_dcp_seed_select_only(fb_mismatch, kv_lens))
+
+        # Wire _index_topk_kpool_dcp: full batch takes row-slice, only bs rows
+        # cross the global all-gather + merge, and prepare_mtp_seed_indices
+        # pops the merged seed.
+        seen = {}
+        local_idx = torch.arange(num_tokens * n_pick, dtype=torch.int32).reshape(
+            num_tokens, n_pick
+        )
+        local_sc = torch.ones((num_tokens, n_pick), dtype=torch.int32)
+        row_slice_sentinel = torch.full(
+            (num_tokens, topk + kpool - 1), 7, dtype=torch.int32
+        )
+        seed_sentinel = torch.full((bs, topk + kpool - 1), 99, dtype=torch.int32)
+
+        md = SimpleNamespace(
+            dcp_kv_lens_global=kv_lens,
+            page_indices=torch.zeros((8,), dtype=torch.int32),
+            cu_q_lens=torch.tensor([0, 128, 256], dtype=torch.int32),
+            distribution=torch.tensor([0, 0, bs], dtype=torch.int32),
+            decode_query_size=1,
+            segments="prefill",
+            dcp_rank=torch.tensor([0], dtype=torch.int32),
+        )
+        pool = SimpleNamespace(
+            get_kpool_raw_cache=lambda layer_id: torch.zeros((1,)),
+            get_index_key_cache=lambda layer_id: torch.zeros((1,)),
+        )
+        backend = SimpleNamespace(
+            _dcp=world,
+            _dcp_group=None,
+            _dcp_kpool_row_split=True,
+            _topk=topk,
+            _kpool_width=topk + kpool - 1,
+            raw_ring_pages_cnt=0,
+            forward_metadata=md,
+            token_to_kv_pool=pool,
+            _dcp_index_rows=lambda fb: SimpleNamespace(
+                seq_lens=kv_lens,
+                page_indices=md.page_indices,
+                cu_q_lens=md.cu_q_lens,
+                distribution=md.distribution,
+                segments=1,
+                raw_page_base=None,
+            ),
+            _dcp_rank_input=lambda: md.dcp_rank,
+            _kpool_topk_dcp_op=lambda *a, **kw: (local_idx, local_sc),
+            _topk_merge_dcp_op=lambda idx, sc, k: (
+                seen.setdefault("merge_shape", tuple(idx.shape)),
+                idx[0],
+            )[1],
+            _kpool_expand_op=lambda picked, kl, cu, dist, *rest: (
+                seen.setdefault("expand_cu", cu.tolist()),
+                seen.setdefault("expand_shape", tuple(picked.shape)),
+                seed_sentinel,
+            )[2],
+            _index_topk_kpool_dcp_row_slice=lambda **kw: (
+                seen.setdefault("row_slice_split", kw["split_rows"]),
+                row_slice_sentinel,
+            )[1],
+        )
+        backend._dcp_kpool_split_rows = lambda f, n: (
+            TpuPallasSparseMlaAttnBackend._dcp_kpool_split_rows(backend, f, n)
+        )
+        backend._dcp_capture_global_seed = lambda **kw: (
+            TpuPallasSparseMlaAttnBackend._dcp_capture_global_seed(backend, **kw)
+        )
+
+        with patch(
+            "sglang_tpu.attention_pallas_mla_sparse._dcp_all_gather",
+            side_effect=lambda x, group, w, rank, dim=0: x.repeat(w, 1, 1, 1),
+        ):
+            out = TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp(
+                backend,
+                forward_batch=fb,
+                layer_id=0,
+                query=torch.zeros((num_tokens, 1, 8)),
+                key=torch.zeros((num_tokens, 8)),
+                gate=torch.zeros((num_tokens, 8)),
+                head_weights=torch.zeros((num_tokens, 1)),
+                ape=torch.zeros((kpool, 8)),
+                weight_scale=1.0,
+                kpool=kpool,
+            )
+
+        self.assertIs(out, row_slice_sentinel)
+        self.assertEqual(seen["row_slice_split"], num_tokens // world)
+        self.assertEqual(seen["merge_shape"], (world, bs, n_pick))
+        self.assertEqual(seen["expand_shape"], (bs, n_pick))
+        self.assertEqual(seen["expand_cu"], [0, 1, 2])
+        # prepare_mtp_seed_indices pops the stashed global seed once.
+        popped = TpuPallasSparseMlaAttnBackend.prepare_mtp_seed_indices(
+            backend, torch.zeros_like(seed_sentinel), ForwardMode.EXTEND
+        )
+        self.assertIs(popped, seed_sentinel)
+        fallback = torch.ones_like(seed_sentinel)
+        self.assertIs(
+            TpuPallasSparseMlaAttnBackend.prepare_mtp_seed_indices(
+                backend, fallback, ForwardMode.EXTEND
+            ),
+            fallback,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
