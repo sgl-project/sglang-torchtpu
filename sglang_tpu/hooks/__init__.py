@@ -85,9 +85,12 @@ from sglang_tpu.hooks.kimi_k3_vision import (
 )
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.mhc import (
+    hc_ffn_post_next_pre,
     hc_ffn_post_pre,
     hc_post,
     hc_pre,
+    link_next_layers,
+    read_attn_input,
     register_mhc_ops,
     wire_hc_ffn_post_pre,
 )
@@ -320,6 +323,21 @@ HOOKS: list[tuple] = [
         "sglang.srt.layers.layer_boundary.residual.mhc.MHCState.__init__",
         wire_hc_ffn_post_pre,
         HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.models.glm5_next.Glm5NextModel.__init__",
+        link_next_layers,
+        HookType.AFTER,
+    ),
+    (
+        "sglang.srt.layers.layer_boundary.residual.mhc._FfnUpdate.update",
+        hc_ffn_post_next_pre,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.layer_boundary.residual.mhc.MHCState.read_attn_input",
+        read_attn_input,
+        HookType.AROUND,
     ),
     (
         "sglang.srt.layers.layer_boundary.adapters.attention."

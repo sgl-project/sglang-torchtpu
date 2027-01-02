@@ -37,7 +37,7 @@ class TestGlm5NextMhcHooks(CustomTestCase):
         """The AROUND hooks name their targets' parameters, so a core signature
         change fails here instead of misrouting arguments."""
         arounds = [h for h in _MHC_HOOKS if h[2] is HookType.AROUND]
-        self.assertEqual(len(arounds), 3)
+        self.assertEqual(len(arounds), 5)
         for target, hook, _ in arounds:
             with self.subTest(target=target):
                 params = list(inspect.signature(hook).parameters)
@@ -62,6 +62,79 @@ class TestGlm5NextMhcHooks(CustomTestCase):
                     self.assertEqual(post_pre, layer.hc_ffn_post_pre)
                 else:
                     self.assertIsNone(post_pre)
+
+    def test_next_layer_linked_only_with_the_kernel(self):
+        layers = [_layer() for _ in range(3)]
+        states = [SimpleNamespace(is_last_layer=i == 2) for i in range(3)]
+        for layer, state in zip(layers, states):
+            with _FLAG.override(True):
+                hooks.wire_hc_ffn_post_pre(
+                    state, hc_ffn_pre=layer.hc_ffn_pre, hc_ffn_post_pre=None
+                )
+        model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
+        with patch.object(hooks, "_kernel", None):
+            hooks.link_next_layers(None, model)
+            self.assertFalse(hasattr(states[0], "_tpu_next"))
+        with patch.object(hooks, "_kernel", MagicMock()):
+            hooks.link_next_layers(None, model)
+        self.assertEqual(states[0]._tpu_next, (layers[1], states[1]))
+        self.assertEqual(states[1]._tpu_next, (layers[2], states[2]))
+        self.assertFalse(hasattr(states[2], "_tpu_next"))
+
+    def test_ffn_update_runs_the_next_read(self):
+        layer, following = _layer(), _layer()
+        for name in ("hc_attn_fn", "hc_attn_scale", "hc_attn_base"):
+            following.__dict__[name] = object()
+        norm = SimpleNamespace(weight=SimpleNamespace(data="w"), variance_epsilon=1e-6)
+        following.__dict__["input_layernorm"] = norm
+        state = MagicMock(h_post="post0", h_res="res0")
+        following_state = SimpleNamespace(_tpu_read=None)
+        state._tpu_next = (following, following_state)
+        update = SimpleNamespace(state=state)
+        streams, x = MagicMock(shape=(4, 16)), MagicMock(shape=(4, 4))
+        original = MagicMock(return_value="unfused")
+        kernel = MagicMock()
+        kernel.hc_post_pre.return_value = ("layer_in", streams, "comb", "post", True)
+        with patch.object(hooks, "_kernel", kernel):
+            self.assertIs(
+                hooks.hc_ffn_post_next_pre(original, update, x, "res"), streams
+            )
+        original.assert_not_called()
+        state.clear_coefficients.assert_called_once()
+        kw = kernel.hc_post_pre.call_args.kwargs
+        self.assertIs(kw["hc_fn"], following.hc_attn_fn)
+        self.assertEqual((kw["h_post"], kw["h_res"]), ("post0", "res0"))
+        self.assertEqual((kw["out_norm_weight"], kw["out_norm_eps"]), ("w", 1e-6))
+
+        # The next read takes it only for the streams and norm it ran with.
+        read = MagicMock(return_value="read")
+        pending = following_state._tpu_read
+        for hidden, out_norm, taken in (
+            (streams, norm, True),
+            (MagicMock(), norm, False),
+            (streams, SimpleNamespace(), False),
+        ):
+            with self.subTest(taken=taken):
+                following_state._tpu_read = pending
+                result = hooks.read_attn_input(read, following_state, hidden, out_norm)
+                self.assertIsNone(following_state._tpu_read)
+                if taken:
+                    self.assertEqual(result, ("layer_in", streams))
+                    self.assertEqual(
+                        (following_state.h_res, following_state.h_post),
+                        ("comb", "post"),
+                    )
+                else:
+                    self.assertEqual(result, "read")
+
+        # A declined call, and a state with no next layer, run the original.
+        kernel.hc_post_pre.return_value = None
+        with patch.object(hooks, "_kernel", kernel):
+            self.assertEqual(
+                hooks.hc_ffn_post_next_pre(original, update, x, "r"), "unfused"
+            )
+        last = SimpleNamespace(state=SimpleNamespace())
+        self.assertEqual(hooks.hc_ffn_post_next_pre(original, last, x, "r"), "unfused")
 
     def test_layer_without_mhc_keeps_kernel_off(self):
         layer = SimpleNamespace(config=SimpleNamespace(mhc=False))
