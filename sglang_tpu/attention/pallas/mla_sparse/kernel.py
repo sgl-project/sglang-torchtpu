@@ -510,7 +510,10 @@ def _attention_kernel(
     sparsecore_layout: bool = False,
     capped_windows: int | None = None,
     out_in: bool = False,
+    lse_in: bool = True,
 ):
+    # lse_in=False (with return_lse): the LSE output is a new buffer, not an
+    # aliased input.
     # out_in: an output buffer separate from q arrives as the input after the
     # caches and is aliased to the output, so q is only read.
     # Capped mode (`capped_windows` = W set, SparseCore layout only): the
@@ -526,9 +529,10 @@ def _attention_kernel(
         refs = refs[:-6]
     if out_in:
         refs = refs[1:]  # aliased with o_hbm_ref; never read
+    if return_lse and lse_in:
+        refs = refs[1:]  # aliased with lse_hbm_ref; never read
     if return_lse:
         (
-            _lse_in_hbm_ref,  # aliased with lse_hbm_ref; never read
             o_hbm_ref,  # [max_num_tokens, num_q_heads, head_dim]
             lse_hbm_ref,  # f32[max_num_tokens, num_q_heads, 1]
             bkv_nope_x2_ref,  # [2, bsz, topk * WORD_BYTES, TILE_LANE_BYTES]
@@ -1529,7 +1533,8 @@ def sparse_attention_owned_rows_dcp(
     q = q_of(0, num_tokens)
     q_heads = q.shape[1]
     floor = jnp.finfo(jnp.float32).min
-    lse = jnp.full((num_tokens, q_heads, 1), floor, jnp.float32)
+    # The 512-lane pass's LSE, like its output, starts as a new buffer.
+    lse = None if nope_only else jnp.full((num_tokens, q_heads, 1), floor, jnp.float32)
     kv_lens, physical = lookup(rows[:, :width], seq_ids)
     # The 640-lane q is a new padded buffer the output may overwrite. The
     # 512-lane q is ql_nope itself, which the overflow passes read again, so
@@ -1549,6 +1554,7 @@ def sparse_attention_owned_rows_dcp(
             token_end=token_end,
             out=out if nope_only else None,
             alias_q=not nope_only,
+            new_lse=lse is None,
         )
         if not nope_only:
             q = out
@@ -1650,6 +1656,7 @@ def sparse_attention_chunk(
     out: jax.Array | None = None,
     alias_q: bool = True,
     gather_live_rows: bool = False,
+    new_lse: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1667,11 +1674,15 @@ def sparse_attention_chunk(
     windows its live rows reach, and attends window 0 per token with an
     in-kernel fix-up over all windows for tokens holding more live entries.
 
+    `new_lse` (with `lse=None`) returns `(output, lse)` with the LSE in a new
+    buffer written only for the rows attended, like a new output buffer.
     `gather_live_rows` (TensorCore layout; each token's live rows a prefix of
     its `topk`, as `kv_lens` counts them) gathers only those rows: the rest
     of the gathered buffer stays unwritten, which the kernel never reads.
     """
-    return_lse = lse is not None
+    if new_lse and lse is not None:
+        raise ValueError("new_lse allocates the LSE: pass lse=None")
+    return_lse = lse is not None or new_lse
     if topk_override is not None:
         topk = topk_override
     else:
@@ -1724,8 +1735,9 @@ def sparse_attention_chunk(
         # Each chunk writes only its own token rows, so -- exactly like `q` --
         # the lse buffer is threaded through as an aliased in/out to carry
         # earlier chunks' rows forward.
-        if return_lse:
+        if lse is not None:
             in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))  # lse (in)
+        if return_lse:
             out_specs = [out_specs, pl.BlockSpec(memory_space=pltpu.HBM)]
 
         # One batch entry's worth of gathered top-k rows, per cache.
@@ -1791,6 +1803,7 @@ def sparse_attention_chunk(
             sparsecore_layout=sparsecore_layout,
             capped_windows=capped_windows,
             out_in=out is not None,
+            lse_in=lse is not None,
         )
 
         scope_name = (
@@ -1806,7 +1819,7 @@ def sparse_attention_chunk(
         io_aliases = {}
         if out_operand is not None:
             io_aliases[num_prefetch + out_operand] = 0
-        if return_lse:
+        if lse is not None:
             io_aliases[num_prefetch + 3 + (out is not None)] = 1
         kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
@@ -1826,7 +1839,7 @@ def sparse_attention_chunk(
                 out_shape=(
                     [
                         jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
-                        jax.ShapeDtypeStruct(shape=lse.shape, dtype=lse.dtype),
+                        jax.ShapeDtypeStruct((q.shape[0], num_q_heads, 1), jnp.float32),
                     ]
                     if return_lse
                     else jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype)
@@ -1838,7 +1851,7 @@ def sparse_attention_chunk(
         operands = [q, cache_kv_nope, cache_kv_rope]
         if out is not None:
             operands.append(out)
-        if return_lse:
+        if lse is not None:
             operands.append(lse)
         return kernel(*scalar_prefetches, *operands)
 
