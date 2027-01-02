@@ -4,7 +4,7 @@ Runs the real `tpu_filter_probs` custom op (cpu_export_jax_op export + device
 execution) against a per-row sort-based reference, pinning two derived
 properties:
 
-1. The single 30-step bit-descent search — one OR'd predicate for top-k and
+1. The single 15-round quaternary search — one OR'd predicate for top-k and
    top-p, min-p folded in with a `maximum` — matches the reference, including
    the documented tie-inclusive semantics and the unreachable-target edge
    cases the removed special cases used to guard (`top_p == 1.0`,
@@ -170,6 +170,52 @@ class TestFilterProbsOpMatchesSortReference(CustomTestCase):
         np.testing.assert_array_equal(
             actual, np.array([[0.0, 0.6, 0.0]], dtype=np.float32)
         )
+
+    def test_quaternary_search_jax_signed_and_unsigned(self):
+        """Verify quaternary_search_jax finds exact cutoffs across unsigned
+        30-bit, signed 16-bit, and signed 32-bit key spaces, including extremes."""
+        import jax.numpy as jnp
+        from sglang_tpu.sampling_mask import quaternary_search_jax
+
+        cases = [
+            (
+                False,
+                30,
+                jnp.int32,
+                [0, 1, 7, 1 << 20, (1 << 29) - 1, (1 << 30) - 1],
+            ),
+            (
+                True,
+                16,
+                jnp.int16,
+                [-32768, -32767, -16384, -1, 0, 1, 16384, 32767],
+            ),
+            (
+                True,
+                32,
+                jnp.int32,
+                [-(1 << 31), -(1 << 30), -1, 0, 1, 1 << 30, (1 << 31) - 1],
+            ),
+        ]
+        for signed, num_bits, key_dtype, targets in cases:
+            with self.subTest(signed=signed, num_bits=num_bits):
+                t = jnp.asarray(targets, dtype=key_dtype)
+
+                def count_passing(q1, q2, q3):
+                    return (
+                        (q1 <= t).astype(jnp.int32)
+                        + (q2 <= t).astype(jnp.int32)
+                        + (q3 <= t).astype(jnp.int32)
+                    )
+
+                actual = quaternary_search_jax(
+                    count_passing,
+                    len(targets),
+                    num_bits=num_bits,
+                    signed=signed,
+                    key_dtype=key_dtype,
+                )
+                np.testing.assert_array_equal(np.asarray(actual), np.asarray(t))
 
 
 @unittest.skipUnless(torch.accelerator.is_available(), "requires TPU")

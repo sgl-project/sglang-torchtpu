@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Binary-search top-k/top-p/min-p filtering. The bit-descent search is
+# Quaternary-search top-k/top-p/min-p filtering. The bit-descent search is
 # adapted from https://github.com/vllm-project/tpu-inference
 # tpu_inference/layers/common/binary_search.py (itself from T5X).
 # Copyright 2024 The T5X Authors. Apache-2.0.
@@ -7,9 +7,10 @@
 
 The torch fallback (`top_k_top_p_min_p_sampling_from_probs_torch`) needs a
 full-vocabulary sort plus boolean-mask scatters, which run eagerly on TPU at
-~415 ms per decode step. This module finds the same cutoffs by a 30-step
-binary search over float32 bit patterns — only dense element-wise ops and
-reductions, exported as ONE compiled XLA program via `cpu_export_jax_op`.
+~415 ms per decode step. This module finds the same cutoffs by a 15-round
+quaternary (4-way) search over float32 bit patterns — resolving 2 bits per
+round by probing three thresholds in one HBM pass over the vocabulary —
+exported as ONE compiled XLA program via `cpu_export_jax_op`.
 
 All three filters are lower bounds on one per-row cutoff. Top-k and top-p
 predicates each hold on a prefix of the threshold axis, so the largest
@@ -20,8 +21,7 @@ finds it. min-p contributes `max_prob * min_p` through a plain `maximum`.
 Probabilities are non-negative and below 2.0, so their int32 bit patterns
 are already ordered like their values, bit 31 (sign) is never set, and
 neither is bit 30 (the exponent bit marking |x| >= 2): descending bits 29..0
-reaches every representable cutoff without T5X's sign-flip or finiteness
-handling.
+reaches every representable cutoff without sign-flip or finiteness handling.
 
 Semantics match the torch reference up to ties: the cutoff keeps every value
 tied with the boundary, where a sort breaks ties arbitrarily. min-p uses the
@@ -44,6 +44,58 @@ from sglang_tpu.row_pad import pad_rows, row_bucket
 _TPU_FILTER_PROBS_OP: Optional[Callable] = None
 
 
+def quaternary_search_jax(
+    count_passing: Callable,
+    batch_size: int,
+    *,
+    num_bits: int = 30,
+    signed: bool = False,
+    key_dtype=None,
+):
+    """Find the largest key per row satisfying a monotone predicate, 2 bits/round.
+
+    ``count_passing(q1, q2, q3)`` receives three ascending probes (each shape
+    ``[batch_size]`` in ``key_dtype``) and returns per row how many pass, as
+    ``int32`` in ``{0, 1, 2, 3}``. Because the predicate is non-increasing,
+    the count directly selects the quarter for the next two bits.
+    """
+    import jax.numpy as jnp
+    from jax import lax
+
+    if key_dtype is None:
+        key_dtype = jnp.int32
+    max_bits = jnp.iinfo(key_dtype).bits if signed else jnp.iinfo(key_dtype).bits - 1
+    if num_bits <= 0 or num_bits % 2 != 0 or num_bits > max_bits:
+        raise ValueError(
+            f"num_bits must be an even integer in [2, {max_bits}], got {num_bits}"
+        )
+
+    # Round 0 resolves the top two bits. A signed search starts two quarters
+    # below zero (-2^shift, 0, +2^shift) so every probe stays inside key_dtype.
+    first_quarter = -2 if signed else 0
+    init_shift = num_bits - 2
+    init_probes = tuple(
+        jnp.full((batch_size,), (first_quarter + i) << init_shift, dtype=key_dtype)
+        for i in (1, 2, 3)
+    )
+    prefix = (
+        count_passing(*init_probes) + jnp.int32(first_quarter)
+    ) << jnp.int32(init_shift)
+
+    num_remaining = num_bits // 2 - 1
+
+    def _step(round_idx, bits):
+        shift = jnp.int32(num_bits - 4) - jnp.int32(2) * round_idx
+        q1 = (bits | jnp.left_shift(jnp.int32(1), shift)).astype(key_dtype)
+        q2 = (bits | jnp.left_shift(jnp.int32(2), shift)).astype(key_dtype)
+        q3 = (bits | jnp.left_shift(jnp.int32(3), shift)).astype(key_dtype)
+        return bits | jnp.left_shift(count_passing(q1, q2, q3), shift)
+
+    if num_remaining > 0:
+        prefix = lax.fori_loop(0, num_remaining, _step, prefix)
+    return prefix.astype(key_dtype)
+
+
 def _get_tpu_filter_probs_op() -> Callable:
     """Create the fused top-k/top-p/min-p probability-mask op once per process.
     Registration stays lazy so non-TPU sampling does not import JAX."""
@@ -58,26 +110,8 @@ def _get_tpu_filter_probs_op() -> Callable:
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    # Cutoffs live in [0, 2), where only bits 29..0 of the pattern vary.
+    # Cutoffs live in [0, 2), where only bits 29..0 of the pattern vary (15 rounds).
     search_bits = 30
-
-    def _largest_passing_threshold(predicate, batch_size):
-        # Greedy bit descent, high to low: keep a bit iff the predicate still
-        # passes with it set. Bit-pattern order is value order here, so this
-        # returns the largest float32 the predicate accepts — or 0.0 when it
-        # accepts none, which downstream keeps the whole row.
-        def keep_bit_if_still_passing(index, bits):
-            candidate = bits | jnp.left_shift(1, search_bits - 1 - index)
-            threshold = lax.bitcast_convert_type(candidate, jnp.float32)
-            return jnp.where(predicate(threshold), candidate, bits)
-
-        bits = lax.fori_loop(
-            0,
-            search_bits,
-            keep_bit_if_still_passing,
-            jnp.zeros(batch_size, dtype=jnp.int32),
-        )
-        return lax.bitcast_convert_type(bits, jnp.float32)
 
     def _wrapped(
         probs: jax.Array,  # [bs, vocab] float32, rows sum to ~1
@@ -97,7 +131,8 @@ def _get_tpu_filter_probs_op() -> Callable:
             # and any zero-padded ghost row in one op.
             k = jnp.clip(top_ks, 1, vocab_size)
 
-        def keeps_enough(threshold):
+        def _probe_passes(bits):
+            threshold = lax.bitcast_convert_type(bits, jnp.float32)
             kept = probs >= threshold[:, None]
             enough = None
             if need_top_k:
@@ -107,9 +142,19 @@ def _get_tpu_filter_probs_op() -> Callable:
                 enough = enough_mass if enough is None else enough | enough_mass
             return enough
 
+        def _count_passing(q1, q2, q3):
+            return (
+                _probe_passes(q1).astype(jnp.int32)
+                + _probe_passes(q2).astype(jnp.int32)
+                + _probe_passes(q3).astype(jnp.int32)
+            )
+
         cutoff = jnp.zeros(batch_size, dtype=jnp.float32)
         if need_top_k or need_top_p:
-            cutoff = _largest_passing_threshold(keeps_enough, batch_size)
+            cutoff_bits = quaternary_search_jax(
+                _count_passing, batch_size, num_bits=search_bits
+            )
+            cutoff = lax.bitcast_convert_type(cutoff_bits, jnp.float32)
         if need_min_p:
             cutoff = jnp.maximum(cutoff, jnp.max(probs, axis=-1) * min_ps)
         return jnp.where(probs >= cutoff[:, None], probs, 0.0)
