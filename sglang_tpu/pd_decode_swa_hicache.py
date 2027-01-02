@@ -70,7 +70,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
 from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
-    supports_host_speculation,
+    offload_draft_plan_problem,
 )
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
@@ -196,6 +196,19 @@ def _validate_full_only_host_cache_config(
 ) -> None:
     """Raise for settings the full-only cache does not support."""
     memory = get_memory()
+    # With the KV offload to decode DRAM on, the draft's KV must be of the one
+    # kind the offload moves; asked only then, and only with a draft.
+    offload_draft_problem = (
+        offload_draft_plan_problem(
+            disagg=get_disagg(),
+            io_backend=memory.hicache_io_backend,
+            algorithm=spec_algorithm.name,
+            plan=hicache_draft_plan,
+        )
+        if hicache_draft_plan is not None
+        and tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+        else None
+    )
     requirements = (
         (
             is_tpu_dma_hicache_backend(memory.hicache_io_backend),
@@ -224,23 +237,18 @@ def _validate_full_only_host_cache_config(
             ),
             "EAGLE3, DFlash and DSpark draft KV must use the HiCache draft sidecar",
         ),
-        # The victim push and the host recall move FULL and SWA pages only;
-        # load-back derives DRAFT/DRAFT_SWA reads from the same host slots, so a
+        # The victim push and the host recall move FULL and SWA pages, and
+        # with them the DRAFT_SWA sidecar of a windowed draft, which sits at
+        # the window's host pages. Load-back derives DRAFT/DRAFT_SWA reads
+        # from the same host slots, so with any other draft cache a
         # transferred prefix would feed untransferred draft bytes to the draft
-        # model. Refuse the combination until sidecars travel with the pages.
+        # model: refused (startup_validation.py gives the reason, and checks
+        # the registered sidecar itself once the cache is built).
         (
-            hicache_draft_plan is None
-            or not tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
-            or (
-                hicache_draft_plan.mode == HiCacheDraftMode.NONE
-                and supports_host_speculation(
-                    get_disagg().disaggregation_transfer_backend,
-                    memory.hicache_io_backend,
-                    spec_algorithm.name,
-                )
-            ),
-            "the KV offload to decode DRAM does not transfer HiCache draft "
-            "sidecars yet; run the draft without a sidecar or unset "
+            offload_draft_problem is None,
+            "the KV offload to decode DRAM does not transfer these HiCache "
+            f"draft sidecars: {offload_draft_problem}; use a windowed draft "
+            "(DRAFT_SWA sidecar only) or unset "
             "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM",
         ),
         # A packed draft lives inside the full KV pool, which this build does

@@ -99,6 +99,10 @@ class DramOffloadWorkerContext(msgspec.Struct, frozen=True):
     # window in tokens, rounded up to whole pages. None and 0 on other models.
     swa_host_pool: Any = None
     window_tokens: int = 0
+    # A windowed speculative draft: the host pool of its DRAFT_SWA sidecar,
+    # addressed by the page ids of ``swa_host_pool``. Every window that moves
+    # takes the same pages of this pool with it. None without such a draft.
+    draft_swa_host_pool: Any = None
 
 
 def push_manifest(tokens, extra_key, cache_salt, *geometry):

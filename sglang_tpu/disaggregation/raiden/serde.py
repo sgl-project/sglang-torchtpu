@@ -99,6 +99,11 @@ class PullReq(WireMessage, omit_defaults=True):
     # omitted on the wire, so a prefill from before these fields accepts a
     # decode with the switch off.
     kv_offload: bool = False
+    # Whether the decode's offload also moves the speculative draft's window
+    # (its DRAFT_SWA HiCache sidecar, which rides on the window's host pages).
+    # The prefill fails the room when it does not do the same: a branch moved
+    # by one role without the draft window would be read with it by the other.
+    kv_offload_draft_window: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -139,21 +144,29 @@ class PrefixReady(WireMessage, omit_defaults=True):
     swa_endpoint: str = ""
     page_metadata: list[bytes] = msgspec.field(default_factory=list)
     swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    # A windowed speculative draft: the registration of the draft's window on
+    # the decode's DRAFT_SWA sidecar host pool, for the same page ids as the
+    # window pages; uuid 0 without such a draft and on a refusal.
+    draft_swa_uuid: int = 0
+    draft_swa_endpoint: str = ""
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
         require_non_negative(self.uuid, "uuid")
         require_non_negative(self.swa_uuid, "swa_uuid")
+        require_non_negative(self.draft_swa_uuid, "draft_swa_uuid")
 
 
 class PrefixDrop(WireMessage):
     """The prefill gave up a recall after the decode registered its pages:
-    it starts no read of the window pages, nor of the full pages with
-    ``full`` (False when that read already started)."""
+    it starts no read of the draft's window, nor of the window pages with
+    ``window``, nor of the full pages with ``full`` (each False when that read
+    already started)."""
 
     TAG: ClassVar[bytes] = MessageTag.PREFIX_DROP
     room: int
     full: bool
+    window: bool = True
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -190,6 +203,12 @@ class VictimPush(WireMessage, omit_defaults=True):
     swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
     # Pages of ``tokens`` the decode already holds and ``blocks`` leave out.
     first_page: int = 0
+    # A windowed speculative draft: the control endpoint of the producer's
+    # DRAFT_SWA sidecar host pool, where the draft's window is registered
+    # under the same UUID for the page ids of ``swa_blocks`` (the sidecar is
+    # addressed by the window's host pages). Empty: the push carries no draft
+    # window.
+    draft_swa_address: str = ""
 
     def __post_init__(self) -> None:
         require_non_negative(self.first_page, "first_page")

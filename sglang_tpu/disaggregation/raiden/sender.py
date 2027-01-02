@@ -121,6 +121,11 @@ class RaidenSenderMixin:
         switch_mismatch = raiden_offload.peer_switch_mismatch(
             decode_enabled=req.kv_offload
         )
+        if switch_mismatch is None and self.dram_offload_channel is not None:
+            # Likewise for the draft's window: both roles move it or neither.
+            switch_mismatch = self.dram_offload_channel.draft_window_mismatch(
+                decode_moves=req.kv_offload_draft_window
+            )
         with self._state_lock:
             failed_reason = self._tombstone_reason_locked(room)
             if failed_reason is None and switch_mismatch is not None:

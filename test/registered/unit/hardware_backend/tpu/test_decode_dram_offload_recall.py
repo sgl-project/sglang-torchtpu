@@ -25,6 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -60,6 +61,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
     DramOffloadChannel,
     PrefixRegistration,
 )
+from sglang_tpu.disaggregation.raiden.serde import PullReq
 from sglang_tpu.testing.decode_dram_offload import (
     DECODE_ADDR,
     FULL,
@@ -68,6 +70,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     ROOM,
     SWITCH,
     DecodeQueueHooksFixture,
+    FakeHostPool,
     HostRecallEdgeCasesFixture,
     PrefillPusherFixture,
     RecallLifecycleFixture,
@@ -84,6 +87,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     recall_channel,
     root_node,
     sender_on,
+    sent_frames,
 )
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
@@ -409,6 +413,32 @@ class TestRecallLifecycle(
         self.assertNotIn(ROOM, puller._plans)
         self.assertEqual(puller.stats["failed"], 1)
         mgr.drop_prefix_pull.assert_called_once_with(DECODE_ADDR, ROOM, full=False)
+
+    def test_draft_window_read_that_does_not_start_drops_only_the_draft_window(self):
+        page = HYBRID_PAGE
+        mgr = recall_channel(offer_pages=4, window_pages=2, draft_window=True)
+        mgr.read_done = None
+        mgr.start_host_read.side_effect = lambda *args, swa=False, draft=False: (
+            not draft
+        )
+        cache, _ = hybrid_cache(window=2 * page)
+        puller = PrefillDramPrefixPuller(
+            offload_context(cache=cache, channel=mgr, page_size=page)
+        )
+        puller._draft_swa_host_pool = object()
+        req = SimpleNamespace(
+            bootstrap_room=ROOM,
+            origin_input_ids=list(range(5 * page)),
+            extra_key=None,
+            cache_salt=None,
+        )
+        puller.advance([req], waiting_reqs=[])
+        puller.advance([req], waiting_reqs=[])
+        self.assertNotIn(ROOM, puller._plans)
+        self.assertEqual(puller.stats["failed"], 1)
+        mgr.drop_prefix_pull.assert_called_once_with(
+            DECODE_ADDR, ROOM, full=False, window=False
+        )
 
     def test_dropped_landing_is_freed_once_the_read_settled_on_every_rank(self):
         """Host evictions depend on the free room, so the ranks' host pools
@@ -1315,6 +1345,435 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         self.assertEqual((p.host.used, p.swa_host.used), (len(session), window))
         self.assertEqual(full_tags, expected_full)
         self.assertEqual(swa_tags, expected_swa)
+
+
+class TestDraftWindowTravelsWithTheWindow(CustomTestCase):
+    """A windowed speculative draft keeps its KV in a DRAFT_SWA sidecar host
+    pool that HiCache reads and writes at the SWA host pool's pages. The
+    offload must move those sidecar pages with every window, into the sidecar
+    pages of the receiver's window pages, and must not use a branch whose
+    draft window did not arrive: load-back would feed the draft stale bytes.
+
+    Real radix caches, workers and raiden channels, as in
+    TestPushThenRecallBetweenTwoEngines; the native transfers are doubles the
+    test completes, and ``_native_copy`` moves the sidecar's bytes as the
+    native read it stands for would."""
+
+    PAGE, WINDOW = HYBRID_PAGE, 2 * HYBRID_PAGE
+    DRAFT_WINDOW = [b"draft-window-0", b"draft-window-1"]
+
+    _deliver = TestPushThenRecallBetweenTwoEngines._deliver
+    _prefill_step = staticmethod(TestPushThenRecallBetweenTwoEngines._prefill_step)
+    _commit = staticmethod(TestPushThenRecallBetweenTwoEngines._commit)
+    _decode_step = staticmethod(TestPushThenRecallBetweenTwoEngines._decode_step)
+
+    def _engine(self, mgr, *, sidecar_endpoint, draft=True):
+        cache, _ = hybrid_cache(window=self.WINDOW)
+        swa = radix_host_ops.swa_host_pool(cache)
+        draft_host = None
+        if draft:
+            # As upstream sizes the sidecar: the SWA pool's pages, one more.
+            draft_host = FakeHostPool(swa.capacity + self.PAGE, page_size=self.PAGE)
+            draft_host.transfer.host_control_address = lambda ip: sidecar_endpoint
+            # The sidecar's bytes by page id.
+            draft_host.data = {}
+        channel = mgr.dram_offload_channel
+        ctx = offload_context(
+            cache=cache,
+            channel=channel,
+            page_size=self.PAGE,
+            draft_swa_host_pool=draft_host,
+        )
+        channel.bind_host_pools(ctx.host_pool, ctx.swa_host_pool, draft_host)
+        return SimpleNamespace(
+            mgr=mgr,
+            cache=cache,
+            host=ctx.host_pool,
+            swa_host=ctx.swa_host_pool,
+            draft_host=draft_host,
+            ctx=ctx,
+            delivered=0,
+        )
+
+    def _pair(self, *, prefill_draft=True, decode_draft=True):
+        p = self._engine(
+            prefill_manager(), sidecar_endpoint="10.0.0.1:9002", draft=prefill_draft
+        )
+        d = self._engine(
+            decode_manager(), sidecar_endpoint="10.0.0.2:9002", draft=decode_draft
+        )
+        prefill = PrefillDramOffloadExtension(
+            recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
+        )
+        queue = decode_transfer_queue()
+        decode = DecodeDramOffloadExtension(
+            landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
+            source=DecodeDramPrefixOfferer(d.ctx, queue),
+        )
+        return p, d, prefill, decode, queue
+
+    def _prefill_holds_a_session(self, p, prefill):
+        """The prefill holds a four-page session and its last window in host
+        RAM only, and the draft's window in the sidecar pages of the window's
+        pages; the session's decode is known."""
+        session = list(range(4 * self.PAGE))
+        swa_indices = p.swa_host.alloc(self.WINDOW)
+        radix_host_ops.insert_host_prefix(
+            p.cache,
+            RadixKey(array("q", session)),
+            p.host.alloc(len(session)),
+            self.PAGE,
+            swa_indices=swa_indices,
+        )
+        window_pages = radix_host_ops.host_page_ids(p.swa_host, swa_indices)
+        if p.draft_host is not None:
+            p.draft_host.data.update(zip(window_pages, self.DRAFT_WINDOW))
+        p.mgr._prefill.decode_addr[1] = ("10.0.0.2", 5555)
+        self._commit(prefill, pushed_req(room=1, tokens=session))
+        return session, window_pages
+
+    def _decode_round(self, decode):
+        for _ in range(decode_dram_victim_receiver._CADENCE):
+            self._decode_step(decode)
+
+    @staticmethod
+    def _native_copy(src, dst, req_id):
+        """What the native host-to-host read ``req_id`` does to the sidecar:
+        copy the pages ``src`` registered into the pages ``dst`` named."""
+        uuid, pages = src.transfer.registrations[req_id]
+        read = dst.transfer.reads[req_id]
+        assert (read["uuid"], read["remote_block_ids"]) == (uuid, pages)
+        for remote, local in zip(pages, read["local_block_ids"]):
+            dst.data[local] = src.data[remote]
+
+    @staticmethod
+    def _complete(engine, status, *, draft=None):
+        """Settle the engine's native reads; ``draft`` overrides the status
+        of the sidecar's."""
+        engine.host.transfer.complete(status)
+        engine.swa_host.transfer.complete(status)
+        if engine.draft_host is not None:
+            engine.draft_host.transfer.complete(draft or status)
+
+    def _push_to_the_decode(self, p, d, prefill, decode):
+        """Offer the session and start the decode's reads; returns the push
+        and the decode's window pages, which differ from the prefill's."""
+        self._prefill_step(prefill, [])
+        self._deliver(p, d)
+        (push,) = d.mgr.dram_offload_channel.received_pushes().values()
+        d.swa_host.used = 3 * self.PAGE
+        self._decode_round(decode)
+        return push, [3, 4]
+
+    def _stored_on_the_decode(self, p, d, prefill, decode):
+        """Push the prefill's session to the decode and let every read
+        succeed; the prefill then drops its own host copy."""
+        session, _ = self._prefill_holds_a_session(p, prefill)
+        push, decode_pages = self._push_to_the_decode(p, d, prefill, decode)
+        draft_read = f"victim:{push.prefill}:{push.seq}:draft"
+        self._native_copy(p.draft_host, d.draft_host, draft_read)
+        self._complete(d, "received")
+        self._complete(p, "sent")
+        self._decode_round(decode)
+        self._deliver(d, p)
+        self._prefill_step(prefill, [])
+        self.assertEqual(prefill.push.stats["stored"], 1)
+        p.cache.evict_host(len(session), FULL)
+        self.assertEqual(p.host.used, 0)
+        # Whatever the prefill's sidecar held is stale now, and the recall
+        # lands in other window pages than the session first had.
+        p.draft_host.data.clear()
+        p.swa_host.used += 5 * self.PAGE
+        return session, decode_pages
+
+    def _recall_started(self, p, d, prefill, decode, queue, session):
+        """The session returns one page longer; the decode offers it, the
+        prefill asks, and READY is in on the prefill."""
+        req = pushed_req(
+            room=ROOM, tokens=session + list(range(1000, 1000 + self.PAGE))
+        )
+        decode_req = SimpleNamespace(req=req)
+        move([decode_req], queue.queue)
+        decode.source.offer_host_prefix(decode_req)
+        sender = sender_on(p.mgr)
+        d.mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
+        with SWITCH.override(True):
+            self._deliver(d, p)
+        self.assertFalse(p.mgr.is_failed(ROOM))
+        self._prefill_step(prefill, [req])
+        self._deliver(p, d)
+        self._deliver(d, p)
+        return req, sender
+
+    def test_push_carries_the_draft_window_of_the_pushed_window(self):
+        p, d, prefill, decode, _ = self._pair()
+        _, window_pages = self._prefill_holds_a_session(p, prefill)
+        push, decode_pages = self._push_to_the_decode(p, d, prefill, decode)
+        self.assertEqual(push.swa_blocks, window_pages)
+        # The sidecar pages of the pushed window, under the push's UUID, on
+        # the sidecar pool's own endpoint.
+        draft_read = f"victim:{push.prefill}:{push.seq}:draft"
+        self.assertEqual(push.draft_swa_address, "10.0.0.1:9002")
+        self.assertEqual(
+            p.draft_host.transfer.registrations,
+            {draft_read: (push.uuid, window_pages)},
+        )
+        # The decode reads them into the sidecar pages of its own window pages.
+        self.assertNotEqual(decode_pages, window_pages)
+        (swa_read,) = d.swa_host.transfer.reads.values()
+        self.assertEqual(swa_read["local_block_ids"], decode_pages)
+        self.assertEqual(
+            d.draft_host.transfer.reads,
+            {
+                draft_read: dict(
+                    uuid=push.uuid,
+                    remote_endpoint="10.0.0.1:9002",
+                    remote_block_ids=window_pages,
+                    local_block_ids=decode_pages,
+                )
+            },
+        )
+        self._native_copy(p.draft_host, d.draft_host, draft_read)
+        self._complete(d, "received")
+        self._complete(p, "sent")
+        self._decode_round(decode)
+        self.assertEqual(d.draft_host.data, dict(zip(decode_pages, self.DRAFT_WINDOW)))
+        self.assertEqual(decode.landing.stats["landed"], 1)
+        self.assertEqual(decode.landing.stats["landed_draft_swa_tokens"], self.WINDOW)
+        self._deliver(d, p)
+        self._prefill_step(prefill, [])
+        self.assertEqual(prefill.push.stats["stored"], 1)
+        self.assertEqual(prefill.push.stats["stored_draft_swa_tokens"], self.WINDOW)
+        self.assertFalse(dram_offload_hooks._holds_host_pages_outside_tree(prefill))
+
+    def test_failed_draft_window_read_does_not_store_the_push(self):
+        p, d, prefill, decode, _ = self._pair()
+        self._prefill_holds_a_session(p, prefill)
+        self._push_to_the_decode(p, d, prefill, decode)
+        swa_used = d.swa_host.used
+        self.assertGreater(swa_used, 3 * self.PAGE)
+        # The full pages and the window arrive; the draft's window does not.
+        self._complete(d, "received", draft="failed")
+        self._complete(p, "sent")
+        self._decode_round(decode)
+        self.assertEqual(decode.landing.stats["landed"], 0)
+        self.assertEqual(decode.landing.stats["failed"], 1)
+        self.assertEqual(decode.landing.stats["landed_draft_swa_tokens"], 0)
+        # Nothing was published and the landing went back to the pools.
+        self.assertEqual((d.host.used, d.swa_host.used), (0, 3 * self.PAGE))
+        self.assertFalse(decode.landing.has_host_landings())
+        self._deliver(d, p)
+        self._prefill_step(prefill, [])
+        self.assertEqual(prefill.push.stats["stored"], 0)
+        self.assertEqual(prefill.push.stats["declined"], 1)
+        self.assertEqual(prefill.push.stats["stored_draft_swa_tokens"], 0)
+
+    def test_recall_restores_the_draft_window_into_the_prefill_sidecar(self):
+        p, d, prefill, decode, queue = self._pair()
+        session, decode_pages = self._stored_on_the_decode(p, d, prefill, decode)
+        req, sender = self._recall_started(p, d, prefill, decode, queue, session)
+        (pull,) = (
+            PullReq.from_frames(frames)
+            for _, frames in sent_frames(d.mgr)
+            if frames[0] == PullReq.TAG
+        )
+        self.assertTrue(pull.kv_offload_draft_window)
+        self.assertEqual(pull.prefix_swa_blocks, decode_pages)
+        self._prefill_step(prefill, [req])
+        plan = prefill.recall._plans[ROOM]
+        self.assertEqual(
+            plan.read_ids, [f"{ROOM}#px", f"{ROOM}#pxs", f"{ROOM}#pxd"]
+        )
+        # The decode registered the sidecar pages of the offered window, and
+        # the prefill reads them into the sidecar pages of its landing window.
+        landing_pages = radix_host_ops.host_page_ids(p.swa_host, plan.swa_indices)
+        self.assertNotEqual(landing_pages, decode_pages)
+        self.assertEqual(
+            d.draft_host.transfer.registrations[f"{ROOM}#pxd"],
+            (plan.ready.draft_swa_uuid, decode_pages),
+        )
+        self.assertEqual(
+            p.draft_host.transfer.reads[f"{ROOM}#pxd"],
+            dict(
+                uuid=plan.ready.draft_swa_uuid,
+                remote_endpoint="10.0.0.2:9002",
+                remote_block_ids=decode_pages,
+                local_block_ids=landing_pages,
+            ),
+        )
+        self.assertEqual(p.draft_host.data, {})
+        self._native_copy(d.draft_host, p.draft_host, f"{ROOM}#pxd")
+        self._complete(p, "received")
+        self._complete(d, "sent")
+        self._prefill_step(prefill, [req])
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        self._commit(prefill, req)
+        stats = prefill.recall.stats
+        self.assertEqual((stats["pulls"], stats["failed"]), (1, 0))
+        self.assertEqual(stats["pulled_swa_tokens"], self.WINDOW)
+        self.assertEqual(stats["pulled_draft_swa_tokens"], self.WINDOW)
+        # HiCache loads the draft's window back from the sidecar pages with
+        # the ids of the branch's window pages: they hold the pushed bytes.
+        _, pages, window_pages = radix_host_ops.deepest_host_backed_path(
+            p.cache,
+            p.host,
+            prefill.recall._pins[ROOM].node,
+            swa_host_pool=p.swa_host,
+            window_tokens=self.WINDOW,
+            page_size=self.PAGE,
+        )
+        self.assertEqual(len(pages), 4)
+        self.assertEqual(window_pages, landing_pages)
+        self.assertEqual(
+            [p.draft_host.data[page] for page in window_pages], self.DRAFT_WINDOW
+        )
+        # The decode's pin waits for the sidecar read like for the others.
+        _admit(req)
+        self._decode_step(decode)
+        self.assertFalse(dram_offload_hooks._holds_host_pages_outside_tree(decode))
+
+    def test_failed_draft_window_read_fails_the_whole_recall(self):
+        p, d, prefill, decode, queue = self._pair()
+        session, _ = self._stored_on_the_decode(p, d, prefill, decode)
+        swa_used = p.swa_host.used
+        req, sender = self._recall_started(p, d, prefill, decode, queue, session)
+        self._prefill_step(prefill, [req])
+        self.assertEqual(len(prefill.recall._plans[ROOM].read_ids), 3)
+        self.assertEqual(
+            (p.host.used, p.swa_host.used), (len(session), swa_used + self.WINDOW)
+        )
+        # The full pages and the window arrive; the draft's window does not.
+        self._complete(p, "received", draft="failed")
+        self._complete(d, "sent")
+        self._prefill_step(prefill, [req])
+        # The request leaves bootstrap and computes its prompt.
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        self._commit(prefill, req)
+        stats = prefill.recall.stats
+        self.assertEqual((stats["pulls"], stats["failed"]), (0, 1))
+        self.assertEqual(stats["pulled_draft_swa_tokens"], 0)
+        # Nothing was inserted: no pin, and the landing goes back to the pools.
+        self.assertNotIn(ROOM, prefill.recall._pins)
+        prefill.recall.free_settled_host_landings()
+        self.assertEqual((p.host.used, p.swa_host.used), (0, swa_used))
+        self.assertFalse(prefill.recall.holds_host_landing_pages())
+
+    def test_ready_without_the_draft_window_is_not_taken(self):
+        p, d, prefill, decode, queue = self._pair()
+        session, _ = self._stored_on_the_decode(p, d, prefill, decode)
+        swa_used = p.swa_host.used
+        req, sender = self._recall_started(p, d, prefill, decode, queue, session)
+        # As from a decode that registered the window only.
+        recall = p.mgr.dram_offload_channel._recalls[ROOM]
+        self.assertTrue(recall.ready.has_draft_window)
+        recall.ready = PrefixRegistration(
+            uuid=recall.ready.uuid,
+            endpoint=recall.ready.endpoint,
+            swa_uuid=recall.ready.swa_uuid,
+            swa_endpoint=recall.ready.swa_endpoint,
+        )
+        self._prefill_step(prefill, [req])
+        self.assertNotIn(ROOM, prefill.recall._plans)
+        self.assertEqual(prefill.recall.stats["failed"], 1)
+        for pool in (p.host, p.swa_host, p.draft_host):
+            self.assertEqual(pool.transfer.reads, {})
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+        prefill.recall.free_settled_host_landings()
+        self.assertEqual((p.host.used, p.swa_host.used), (0, swa_used))
+
+    def test_push_between_roles_that_differ_on_the_draft_window_is_declined(self):
+        for prefill_draft, decode_draft in ((True, False), (False, True)):
+            with self.subTest(prefill_draft=prefill_draft, decode_draft=decode_draft):
+                p, d, prefill, decode, _ = self._pair(
+                    prefill_draft=prefill_draft, decode_draft=decode_draft
+                )
+                self._prefill_holds_a_session(p, prefill)
+                push, _ = self._push_to_the_decode(p, d, prefill, decode)
+                self.assertEqual(bool(push.draft_swa_address), prefill_draft)
+                self.assertEqual(decode.landing.stats["draft_window_mismatch"], 1)
+                self.assertEqual(decode.landing.stats["granted"], 0)
+                # Declined before any page was reserved or read.
+                self.assertFalse(decode.landing.has_host_landings())
+                self.assertEqual((d.host.used, d.swa_host.used), (0, 3 * self.PAGE))
+                self.assertEqual(d.swa_host.transfer.reads, {})
+                self._complete(p, "sent")
+                self._deliver(d, p)
+                self._prefill_step(prefill, [])
+                self.assertEqual(prefill.push.stats["declined"], 1)
+
+    def test_roles_that_differ_on_the_draft_window_fail_the_room(self):
+        for prefill_draft, decode_draft in ((True, False), (False, True)):
+            with self.subTest(prefill_draft=prefill_draft, decode_draft=decode_draft):
+                p, d, _, _, _ = self._pair(
+                    prefill_draft=prefill_draft, decode_draft=decode_draft
+                )
+                sender_on(p.mgr)
+                d.mgr.register_decode_request(
+                    ROOM, [21, 22, 23], [], None, [PREFILL_INFO]
+                )
+                frames = sent_frames(d.mgr)[0][1]
+                self.assertEqual(b"kv_offload_draft_window" in frames[1], decode_draft)
+                with SWITCH.override(True):
+                    self._deliver(d, p)
+                self.assertTrue(p.mgr.is_failed(ROOM))
+                self.assertIn("DRAFT_SWA", p.mgr.failure_records[ROOM])
+
+    def test_extension_binds_the_sidecar_a_cache_registered(self):
+        """The L2 extension finds the sidecar on the cache: without one it
+        binds two pools as before, with one it binds and shares the third."""
+        scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=SimpleNamespace(page_size=self.PAGE),
+            attn_tp_cpu_group=None,
+        )
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                cache, _ = hybrid_cache(window=self.WINDOW)
+                host = cache.cache_controller.host
+                swa = radix_host_ops.swa_host_pool(cache)
+                sidecar = FakeHostPool(swa.capacity + self.PAGE, page_size=self.PAGE)
+                if registered:
+                    cache.sidecar_pool_specs.append(
+                        SidecarPoolSpec(
+                            PoolName.DRAFT_SWA, indices_from_pool=PoolName.SWA
+                        )
+                    )
+                    cache.cache_controller.mem_pool_host.get_pool = {
+                        PoolName.DRAFT_SWA: sidecar
+                    }.__getitem__
+                channel = MagicMock()
+                extension = dram_offload_hooks.attach_dram_offload_extension(
+                    cache=cache, channel=channel, scheduler=scheduler
+                )
+                if registered:
+                    self.assertIs(radix_host_ops.draft_swa_host_pool(cache), sidecar)
+                    channel.bind_host_pools.assert_called_once_with(
+                        host, swa, sidecar, retain_metadata=False
+                    )
+                else:
+                    self.assertIsNone(radix_host_ops.draft_swa_host_pool(cache))
+                    channel.bind_host_pools.assert_called_once_with(
+                        host, swa, retain_metadata=False
+                    )
+                expected = sidecar if registered else None
+                self.assertIs(extension.push._draft_swa_host_pool, expected)
+                self.assertIs(extension.recall._draft_swa_host_pool, expected)
+
+    def test_engines_without_a_draft_exchange_no_draft_window(self):
+        p, d, prefill, decode, queue = self._pair(
+            prefill_draft=False, decode_draft=False
+        )
+        self._prefill_holds_a_session(p, prefill)
+        push, _ = self._push_to_the_decode(p, d, prefill, decode)
+        self.assertEqual(push.draft_swa_address, "")
+        (landing,) = decode.landing._landings.values()
+        self.assertEqual(len(landing.read_ids), 2)
+        (pushed,) = prefill.push._pushes.values()
+        self.assertEqual(len(pushed.read_ids), 2)
+        self.assertEqual(
+            (p.ctx.draft_swa_host_pool, d.ctx.draft_swa_host_pool), (None, None)
+        )
+        for channel in (p.mgr.dram_offload_channel, d.mgr.dram_offload_channel):
+            self.assertIs(channel.moves_draft_window(), False)
 
 
 class TestReceivedPagesBackUpDeviceOnlyNodes(CustomTestCase):

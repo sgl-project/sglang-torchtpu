@@ -43,6 +43,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
     deletion_orphans_host_only_child,
+    draft_swa_host_pool,
     swa_host_pool,
     window_tokens,
 )
@@ -83,9 +84,17 @@ def attach_dram_offload_extension(
     """Extend the L2 controller to peer DRAM over the P/D backend's channel.
     A decode passes its transfer queue."""
     host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
-    channel.bind_host_pools(
-        host_pool, swa_pool, retain_metadata=decode_queue is not None
-    )
+    # A windowed draft's sidecar, which startup validation accepted; None
+    # (and the two-pool binding as before) without one.
+    draft_pool = draft_swa_host_pool(cache)
+    if draft_pool is None:
+        channel.bind_host_pools(
+            host_pool, swa_pool, retain_metadata=decode_queue is not None
+        )
+    else:
+        channel.bind_host_pools(
+            host_pool, swa_pool, draft_pool, retain_metadata=decode_queue is not None
+        )
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
     ctx = DramOffloadWorkerContext(
         cache=cache,
@@ -95,6 +104,7 @@ def attach_dram_offload_extension(
         lockstep=RankLockstep.of(scheduler),
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
+        draft_swa_host_pool=draft_pool,
     )
     extension = (
         PrefillDramOffloadExtension(
