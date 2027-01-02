@@ -348,6 +348,40 @@ def test_fast_match_prefix_equivalence_across_mutations(
     assert r_reset.full_kv_hit_length == 0
 
 
+def test_streaming_session_matches_are_not_cached():
+    """A session edits its prompt buffer in place between turns."""
+    tree = _make_full_tree(page_size=16)
+    prompt = _make_array(list(range(1, 16 * 4 + 3)))
+    _insert_tokens(tree, prompt)
+    session_req = SimpleNamespace(session=object())
+    for _ in range(2):
+        res = fast_unified_tree_match_prefix(
+            UnifiedTreeCore.match_prefix,
+            tree,
+            MatchPrefixParams(key=RadixKey(prompt), req=session_req),
+        )
+        assert res.full_kv_hit_length == 16 * 4
+    assert not getattr(tree, "_tpu_fast_match_cache", None)
+
+    # The waiting-queue LRU touch matches without the request: it must not pass
+    # the session's buffer in place either.
+    seen = []
+    tree_cache = SimpleNamespace(touch_prefix=lambda key: seen.append(key.token_ids))
+    req = SimpleNamespace(
+        origin_input_ids=prompt,
+        output_ids=array("q"),
+        session=object(),
+        extra_key=None,
+        cache_salt=None,
+    )
+    zero_copy_touch_waiting_prefix(
+        lambda r, c: c.touch_prefix(RadixKey(r.origin_input_ids + r.output_ids)),
+        req,
+        tree_cache,
+    )
+    assert seen and seen[0] is not prompt
+
+
 def test_zero_copy_match_kv_cache_and_touch_waiting_prefix():
     """Verify origin_input_ids is passed without copying when output_ids is empty."""
     origin = _make_array([1, 2, 3, 4])
@@ -362,6 +396,7 @@ def test_zero_copy_match_kv_cache_and_touch_waiting_prefix():
         output_ids=[],
         extra_key=None,
         cache_salt=None,
+        session=None,
     )
     assert zero_copy_match_kv_cache(fake_match_kv_cache, req_empty_out, None) == "ok"
     assert seen_token_ids[-1] is origin
@@ -371,6 +406,7 @@ def test_zero_copy_match_kv_cache_and_touch_waiting_prefix():
         output_ids=[5],
         extra_key=None,
         cache_salt=None,
+        session=None,
     )
     zero_copy_match_kv_cache(fake_match_kv_cache, req_with_out, None)
     assert seen_token_ids[-1] is None

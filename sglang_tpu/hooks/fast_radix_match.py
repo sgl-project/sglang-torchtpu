@@ -103,7 +103,7 @@ def zero_copy_touch_waiting_prefix(
     tree_cache: Any,
 ) -> Any:
     """Avoid copying ``req.origin_input_ids`` when refreshing waiting LRU."""
-    if not req.output_ids:
+    if not req.output_ids and req.session is None:
         tree_cache.touch_prefix(_req_radix_key(tree_cache, req, req.origin_input_ids))
         return None
     return original_fn(req, tree_cache)
@@ -115,7 +115,7 @@ def zero_copy_matched_prefix_len(
     req: Any,
 ) -> int:
     """Avoid copying ``req.origin_input_ids`` inside ``matched_prefix_len``."""
-    if req.output_ids:
+    if req.output_ids or req.session is not None:
         return original_fn(tree_cache, req)
     from sglang.srt.environ import envs as core_envs
 
@@ -368,8 +368,12 @@ def fast_unified_tree_match_prefix(
     # cow_mamba / defer_cow_slot act after the walk (the cache layer's finalizers
     # copy the state); the walk and its validators never read them, so a
     # copy-on-write match of the same prompt replays the same verified path.
+    # A streaming session edits its prompt buffer in place between turns
+    # (SessionController trims and re-extends it), so buffer identity plus
+    # length does not pin its tokens there.
     if (
         params.ignore_swa_kv_miss
+        or (params.req is not None and params.req.session is not None)
         or not isinstance(token_ids, array)
         or not hasattr(self, "_node_arena")
     ):
