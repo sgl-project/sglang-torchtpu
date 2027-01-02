@@ -350,6 +350,25 @@ class TestDllmCommittedTokens(unittest.TestCase):
         req.determine_dllm_phase()
         self.assertFalse(req.is_dllm_prefill())
 
+    def test_separate_context_encoding_never_writes_through_the_prompt(self):
+        req = Req(
+            rid="context-encoding",
+            origin_input_text="",
+            origin_input_ids=array("q", [1, 2, 3, 4, 5]),
+            sampling_params=SamplingParams(max_new_tokens=16, temperature=0),
+            vocab_size=128,
+            dllm_config=DllmConfig(
+                "LowConfidence", {}, 4, 99, 4, requires_separate_context_encoding=True
+            ),
+        )
+        req._init_fill_ids_for_dllm()
+        req._init_fill_ids_for_dllm()
+        self.assertEqual(list(req.origin_input_ids), [1, 2, 3, 4, 5])
+        self.assertIsNot(req.full_untruncated_fill_ids, req.origin_input_ids)
+        self.assertEqual(
+            list(req.full_untruncated_fill_ids), [1, 2, 3, 4, 5, 0, 0, 0, 0]
+        )
+
     def test_repeated_denoise_passes_do_not_subtract_cache_hits(self):
         req = self.make_req([1, 2, 3, 4, 5])
         req._init_fill_ids_for_dllm()

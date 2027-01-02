@@ -499,7 +499,9 @@ class Req(ReqDllmMixin):
         self.output_ids = array("q")
         # Full untruncated sequence: origin + output (+ DLLM mask block).
         # Kept in sync by refresh_fill_ids; admission only updates
-        # extend_end, never mutates this array's length.
+        # extend_end, never mutates this array's length. It may be
+        # origin_input_ids itself while there is no output: copy it before
+        # writing to it in place.
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
@@ -1140,6 +1142,11 @@ class Req(ReqDllmMixin):
         - lengths disagree: fresh req (array still empty), retraction
           (output_ids reset to empty), or set_finish_with_abort (origin
           replaced by a 1-token stub).
+
+        With no output yet the rebuild aliases origin_input_ids instead of
+        copying the prompt; the aliasing branch above copies once output
+        arrives, and the prefix matches of one prompt then share a buffer.
+        A caller that writes the fill ids in place must copy an alias first.
         """
         n_have_output = len(self.full_untruncated_fill_ids) - len(self.origin_input_ids)
         if (
@@ -1147,8 +1154,10 @@ class Req(ReqDllmMixin):
             and 0 <= n_have_output <= len(self.output_ids)
         ):
             self.full_untruncated_fill_ids.extend(self.output_ids[n_have_output:])
-        else:
+        elif self.output_ids:
             self.full_untruncated_fill_ids = self.origin_input_ids + self.output_ids
+        else:
+            self.full_untruncated_fill_ids = self.origin_input_ids
 
     def init_next_round_input(
         self,
