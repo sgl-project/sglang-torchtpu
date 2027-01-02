@@ -292,6 +292,25 @@ class TestShortestPrefillFirst(CustomTestCase):
         queue = self.policy.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
 
+    def test_prefix_match_reads_the_prompt_in_place(self):
+        fresh = self.make_req("fresh", 64)
+        retracted = self.make_req("retracted", 64)
+        retracted.output_ids.extend([7] * 8)
+        seen = {}
+        with patch(
+            "sglang.srt.managers.schedule_policy.match_kv_cache",
+            side_effect=lambda req, tree_cache, token_ids: seen.setdefault(
+                req.rid, token_ids
+            ),
+        ):
+            self.policy._compute_prefix_matches(
+                [fresh, retracted], CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            )
+        self.assertIs(seen["fresh"], fresh.origin_input_ids)
+        self.assertEqual(
+            seen["retracted"], retracted.origin_input_ids + array("q", [7] * 8)
+        )
+
     def test_retracted_output_is_part_of_uncached_work(self):
         replay = self.make_req("replay", 16, cached=1024)
         replay.output_ids.extend([0] * 64)

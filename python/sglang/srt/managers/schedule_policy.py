@@ -603,7 +603,14 @@ class SchedulePolicy:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            # Match the prompt in place unless the request already has output (a
+            # retracted one): a concatenated copy costs O(prompt) per request per
+            # pass and gives the tree a new buffer to compare every time.
+            prefix_ids = (
+                r.origin_input_ids + r.output_ids
+                if r.output_ids
+                else r.origin_input_ids
+            )
             match_kv_cache(r, self.tree_cache, prefix_ids)
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 # Only the first DEPRIORITIZE_THRESHOLD tokens can decide a match.
