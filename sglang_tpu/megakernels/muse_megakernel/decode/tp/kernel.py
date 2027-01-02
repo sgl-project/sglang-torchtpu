@@ -51,6 +51,7 @@ all-gather.
 
 import functools
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -1617,8 +1618,10 @@ def megakernel_call(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None
             compiler_params=pltpu.CompilerParams(
                 vmem_limit_bytes=cfg.vmem_limit_bytes,
                 collective_id=_COLLECTIVE_ID if cfg.tp > 1 else None,
-                # each checked DMA issue adds ~22 serial bundles (shalt.err chain)
-                disable_bounds_checks=True,
+                # each checked DMA issue adds ~22 serial bundles (shalt.err chain);
+                # SGLANG_TPU_MUSE_MK_BOUNDS_CHECKS=1 puts the checks back to locate a halt
+                disable_bounds_checks=os.environ.get("SGLANG_TPU_MUSE_MK_BOUNDS_CHECKS")
+                != "1",
             ),
             name=f"muse_{'ep_' if ep else ''}megakernel_r{cfg.rows}_q{cfg.rows_per_req}",
         )
