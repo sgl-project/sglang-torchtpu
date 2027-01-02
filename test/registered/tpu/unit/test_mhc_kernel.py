@@ -83,9 +83,11 @@ class TestMhcKernel(unittest.TestCase):
 
     def test_pre_post_pre_post_match_torch_path(self):
         norm = dict(out_norm_weight=tpu(self.norm_weight), out_norm_eps=RMS_EPS)
-        # 50 tokens ends the one-block write-back on a partial row tile; 200
-        # exercises the multi-block prefill path with a partial block.
-        for tokens in (1, 16, 50, 200):
+        # 50 tokens ends the one-block write-back on a partial row tile; 64 is
+        # the first block whose projection holds the stream in the MXU, and 100
+        # holds it off the sublane tile; 200 exercises the multi-block prefill
+        # path with a partial block.
+        for tokens in (1, 16, 50, 64, 100, 200):
             with self.subTest(tokens=tokens):
                 res = torch.randn(tokens, HC * HIDDEN, generator=self.gen).bfloat16()
                 out = torch.randn(tokens, HIDDEN, generator=self.gen).bfloat16()

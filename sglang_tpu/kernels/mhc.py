@@ -25,6 +25,9 @@ _MAX_BLOCK_TOKENS = 128
 # hc_post-only tile: one bf16 row tile by up to 512 lanes of every stream.
 _POST_TILE_ROWS = 16
 _POST_TILE_COLS = (512, 256, 128)
+# From this many rows per block the projection holds the stream in the MXU and
+# streams the 2 * mix weight rows through it, instead of streaming every row.
+_STATIONARY_STREAM_ROWS = 64
 _PREFILL_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 
 
@@ -111,14 +114,24 @@ def _gates_and_collapse(
 
     # The streams are bf16-exact; the f32 weight is split into bf16 hi + lo, so
     # two bf16 passes with f32 accumulation track the f32 projection.
+    stationary = streams[0].shape[0] >= _STATIONARY_STREAM_ROWS
     terms = []
     for i, s in enumerate(streams):
         s = s.astype(jnp.bfloat16)
         w = fn_ref[:, i * d : (i + 1) * d]
-        hi = w.astype(jnp.bfloat16)
-        lo = (w - hi.astype(jnp.float32)).astype(jnp.bfloat16)
-        terms += [project(s, hi), project(s, lo)]
-    mixes = functools.reduce(jnp.add, terms) * rms
+        # Both forms take the same bf16 hi and lo; only the operand the MXU
+        # holds, and so the f32 accumulation order, differs.
+        if stationary:
+            hi = w.astype(jnp.bfloat16).astype(jnp.float32)
+            hi_lo = jnp.concatenate([w, w - hi], axis=0).astype(jnp.bfloat16)
+            out = project(hi_lo, s)  # [2 * mix, bt]
+            terms += [out[:mix], out[mix:]]
+        else:
+            hi = w.astype(jnp.bfloat16)
+            lo = (w - hi.astype(jnp.float32)).astype(jnp.bfloat16)
+            terms += [project(s, hi), project(s, lo)]
+    mixes = functools.reduce(jnp.add, terms)
+    mixes = (mixes.T if stationary else mixes) * rms
     base = base_ref[...].reshape(1, mix)
     scale = scale_ref[...].reshape(1, 3)
     s0, s1, s2 = scale[:, 0:1], scale[:, 1:2], scale[:, 2:3]
