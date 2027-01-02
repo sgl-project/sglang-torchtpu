@@ -478,6 +478,14 @@ def _window_kwargs(row_start, row_count: int, decode_query_size: int) -> dict:
     return window
 
 
+def _kv_block_pages(pool_page_size: int) -> tuple[int, int]:
+    """Pages per KV block of streamindex_topk's (mixed and tail, decode) passes."""
+    block_pages = max(1, _NUM_POOLS_PER_BLOCK // pool_page_size)
+    if not tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get():
+        return block_pages, block_pages
+    return block_pages, max(block_pages, _NUM_DECODE_POOLS_PER_BLOCK // pool_page_size)
+
+
 def _pick_pools(
     query: jax.Array,
     head_weights: jax.Array,
@@ -509,12 +517,7 @@ def _pick_pools(
     # page 0 is never a real page and kv_lens masks the padding.
     pages_per_seq = page_indices.shape[0] // num_seqs
     page_table_in_hbm = tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get()
-    block_pages = max(1, _NUM_POOLS_PER_BLOCK // pool_page_size)
-    decode_block_pages = block_pages
-    if page_table_in_hbm:
-        decode_block_pages = max(
-            block_pages, _NUM_DECODE_POOLS_PER_BLOCK // pool_page_size
-        )
+    block_pages, decode_block_pages = _kv_block_pages(pool_page_size)
     pool_pages = _align(pages_per_seq, decode_block_pages)
     pool_page_indices = jnp.pad(
         page_indices.reshape(num_seqs, pages_per_seq),
@@ -608,10 +611,21 @@ def kpool_score_step(
     )
 
 
-# Context split (attention_pallas_mla_sparse._index_topk_kpool_context_split):
-# the ranks' slices of a request start on whole groups of this many pages, the
-# page runs the StreamIndex kernel fetches with one DMA (_PAGE_GROUP there).
-_CONTEXT_SPLIT_PAGE_ALIGN = 8
+def context_split_granularity(
+    page_size: int, kpool: int, decode_query_size: int, num_ranks: int
+) -> tuple[int, int]:
+    """(block_pages, margin_pages) of ``context_split_bounds`` for the pooled
+    indexer: slices are cut at the decode pass's KV blocks, since a slice costs
+    its request one kernel step per block, whole or not. Rows see the pools of
+    their last ``decode_query_size - 1`` tokens past a slice that ends inside
+    its request (``kpool_score_context_slice``); when those close a pool, a cut
+    one page short of a block boundary keeps it in the slice's last block."""
+    _, block_pages = _kv_block_pages(page_size // kpool)
+    margin_pages = 1 if (decode_query_size - 1) // kpool else 0
+    # The margin only balances the ranks: without room for one per cut, none.
+    if margin_pages * (num_ranks - 1) >= block_pages:
+        margin_pages = 0
+    return block_pages, margin_pages
 
 
 def context_split_bounds(
@@ -620,28 +634,43 @@ def context_split_bounds(
     *,
     num_ranks: int,
     page_size: int,
+    block_pages: int,
+    margin_pages: int,
 ) -> jax.Array:  # i32[num_ranks + 1, max_num_seqs]
     """Page boundaries of the ranks' slices of every request: rank ``r`` scores
     pages ``[bounds[r, i], bounds[r + 1, i])`` of request ``i``.
 
-    The real requests' pages, laid end to end in request order, are cut into
-    ``num_ranks`` equal runs (each cut rounded up to a page group within its
-    request), so every rank scores about the same number of pages however the
-    context is spread over the requests. A rank's run covers consecutive
-    requests, so rank ``r``'s slice of request ``i`` is the only one at
-    ``i + r`` (context_split_slot_pack).
+    The real requests' pages, in blocks of ``block_pages`` from each request's
+    start (its last block partial), are laid end to end in request order and
+    cut into ``num_ranks`` runs of equal block counts, so every rank scores
+    about as many blocks as any other however the context is spread over the
+    requests. The ``j``-th cut inside a request falls ``j * margin_pages``
+    pages short of its block boundary, so a slice that ends inside its request
+    is a whole number of blocks less ``margin_pages``. A rank's run covers
+    consecutive requests, so rank ``r``'s slice of request ``i`` is the only
+    one at slot ``i + r`` (context_split_slot_ranges).
     """
+    if margin_pages * (num_ranks - 1) >= block_pages:
+        raise ValueError(f"{num_ranks - 1} cuts of {margin_pages} pages fill a block")
     num_seqs = kv_lens.shape[0]
-    align = _CONTEXT_SPLIT_PAGE_ALIGN
     live = jnp.arange(num_seqs) < distribution[2]
     pages = jnp.where(live, -(-kv_lens // page_size), 0).astype(jnp.int32)
-    ends = jnp.cumsum(pages)
-    starts = ends - pages
+    blocks = -(-pages // block_pages)
+    block_ends = jnp.cumsum(blocks)
+    block_starts = block_ends - blocks
     ranks = jnp.arange(num_ranks + 1, dtype=jnp.int32)
-    cuts = (ranks * ends[-1] + num_ranks - 1) // num_ranks  # [R + 1]
-    rel = cuts[:, None] - starts[None, :]
-    rel = -(-rel // align) * align
-    return jnp.clip(rel, 0, pages[None, :]).astype(jnp.int32)
+    cuts = (ranks * block_ends[-1] + num_ranks - 1) // num_ranks  # [R + 1], blocks
+    rel = cuts[:, None] - block_starts[None, :]  # [R + 1, S], blocks into request
+    inside = (rel > 0) & (rel < blocks[None, :])
+    # Ranks that share a cut (fewer blocks than ranks) share its margin too.
+    new_cut = jnp.concatenate([jnp.ones((1,), bool), cuts[1:] != cuts[:-1]])
+    nth = jnp.cumsum(inside & new_cut[:, None], axis=0)
+    bounds = jnp.where(
+        inside,
+        rel * block_pages - margin_pages * nth,
+        jnp.where(rel >= blocks[None, :], pages[None, :], 0),
+    )
+    return bounds.astype(jnp.int32)
 
 
 def context_split_slot_ranges(

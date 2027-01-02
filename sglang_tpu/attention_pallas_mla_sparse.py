@@ -1415,7 +1415,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         bounds = metadata.context_split_bounds
         if bounds is None:
             bounds = bounds_op(
-                kv_lens, metadata.distribution, self._idx_split_size, self.page_size
+                kv_lens,
+                metadata.distribution,
+                self._idx_split_size,
+                self.page_size,
+                kpool,
+                metadata.decode_query_size,
             )
             metadata.context_split_bounds = bounds
         rank = _rank_tensor("attn_tp", query.device).to(torch.int32).reshape(1)

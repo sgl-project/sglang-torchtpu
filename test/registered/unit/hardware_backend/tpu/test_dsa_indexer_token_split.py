@@ -294,8 +294,9 @@ class TestVerifyContextSplitOp(CustomTestCase):
         bounds_op, split_op, merge_op = backend._kpool_context_ops
         self.assertEqual(self._layer(backend, 2), "rows")
         self.assertEqual(self._layer(backend, 5), "rows")
-        # The bounds are built once per forward, for 8 ranks of 128-token pages.
-        bounds_op.assert_called_once_with("kv_lens", "distribution", 8, 128)
+        # The bounds are built once per forward, for 8 ranks of 128-token pages,
+        # pools of 4 tokens and 4 rows per request.
+        bounds_op.assert_called_once_with("kv_lens", "distribution", 8, 128, 4, 4)
         args = split_op.call_args.args
         self.assertEqual(args[5:7], ("raw5", "index5"))
         self.assertEqual(args[11], "bounds")

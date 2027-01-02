@@ -901,21 +901,39 @@ def build_dsa_kpool_context_bounds_op():
     import jax  # noqa: F401  (force loud failure if JAX is missing)
     from torch_tpu._internal import pallas as _torch_pallas
 
-    from sglang_tpu.attention.pallas.dsa_kpool_topk import context_split_bounds
+    from sglang_tpu.attention.pallas.dsa_kpool_topk import (
+        context_split_bounds,
+        context_split_granularity,
+    )
 
     op_name = "sglang_tpu_pallas::dsa_kpool_context_bounds"
 
     def _wrapped(
-        kv_lens: jax.Array, distribution: jax.Array, num_ranks: int, page_size: int
+        kv_lens: jax.Array,
+        distribution: jax.Array,
+        num_ranks: int,
+        page_size: int,
+        kpool: int,
+        decode_query_size: int,
     ) -> jax.Array:
+        block_pages, margin_pages = context_split_granularity(
+            page_size, kpool, decode_query_size, num_ranks
+        )
         return context_split_bounds(
-            kv_lens, distribution, num_ranks=num_ranks, page_size=page_size
+            kv_lens,
+            distribution,
+            num_ranks=num_ranks,
+            page_size=page_size,
+            block_pages=block_pages,
+            margin_pages=margin_pages,
         )
 
     jax_kernel = _torch_pallas.custom_jax_kernel(
         _wrapped,
         name=f"jax_{op_name}",
-        static_argnums=argnums(_wrapped, "num_ranks", "page_size"),
+        static_argnums=argnums(
+            _wrapped, "num_ranks", "page_size", "kpool", "decode_query_size"
+        ),
         warn_deprecated=False,
     )
 
@@ -925,15 +943,21 @@ def build_dsa_kpool_context_bounds_op():
         distribution: torch.Tensor,
         num_ranks: int,
         page_size: int,
+        kpool: int,
+        decode_query_size: int,
     ) -> torch.Tensor:
         with tpu_info_for_cpu_export():
-            return jax_kernel(kv_lens, distribution, num_ranks, page_size)
+            return jax_kernel(
+                kv_lens, distribution, num_ranks, page_size, kpool, decode_query_size
+            )
 
     def _fake_impl(
         kv_lens: torch.Tensor,
         distribution: torch.Tensor,
         num_ranks: int,
         page_size: int,
+        kpool: int,
+        decode_query_size: int,
     ):
         return torch.empty(
             (num_ranks + 1, kv_lens.shape[0]), dtype=torch.int32, device=kv_lens.device

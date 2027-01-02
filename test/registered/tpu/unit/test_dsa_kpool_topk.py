@@ -418,29 +418,35 @@ class TestKpoolIndexerStep(CustomTestCase):
         # The context split of a verify batch on one device: every rank scores
         # its page slices of the requests; the sum of the ranks' packed slices
         # (the all-reduce), merged, must be the unsplit rows bit for bit. With
-        # page-group cuts, then with cuts at any page: those lengths put a cut
-        # right before a request's last page holding fewer than dqs - 1 tokens,
-        # where the rows see fewer of the slice's pools than it has, at each dqs
-        # and tp. 7 rows per request see one pool past a slice's end.
+        # cuts at blocks of 8 pages less a 1-page margin, at blocks of 4 pages,
+        # then at any page: those lengths put a cut right before a request's
+        # last page holding fewer than dqs - 1 tokens, where the rows see fewer
+        # of the slice's pools than it has, at each dqs and tp. 7 rows per
+        # request see one pool past a slice's end.
         topk, width = 256, 256 + KPOOL - 1
-        # (lens, cut alignment, dead request slots of the bucket)
+        # (lens, block pages, margin pages, dead request slots of the bucket)
         cases = (
-            ([300, 2000, 77, 1500, 900, 128, 640, 1800], 8, 0),
-            ([1213, 125, 725, 1260, 1527, 637, 1, 1405], 1, 0),
-            ([300, 2000, 77, 1500, 900, 128], 8, 2),
+            ([300, 2000, 77, 1500, 900, 128, 640, 1800], 8, 1, 0),
+            ([300, 2000, 77, 1500, 900, 128, 640, 1800], 4, 0, 0),
+            ([1213, 125, 725, 1260, 1527, 637, 1, 1405], 1, 0, 0),
+            ([300, 2000, 77, 1500, 900, 128], 8, 1, 2),
         )
-        for (lens, align, dead), dqs in itertools.product(cases, (4, 7)):
+        for (lens, block, margin, dead), dqs in itertools.product(cases, (4, 7)):
             run, args, full, pooled_next = self._verify_batch(
                 lens, dqs, topk, width, dead=dead
             )
             kv_lens, cu, dist = args[7], args[9], args[10]
             for tp in (8, 4):
-                with (
-                    self.subTest(align=align, dead=dead, dqs=dqs, tp=tp),
-                    mock.patch.object(kp, "_CONTEXT_SPLIT_PAGE_ALIGN", align),
+                with self.subTest(
+                    block=block, margin=margin, dead=dead, dqs=dqs, tp=tp
                 ):
                     bounds = kp.context_split_bounds(
-                        kv_lens, dist, num_ranks=tp, page_size=PAGE
+                        kv_lens,
+                        dist,
+                        num_ranks=tp,
+                        page_size=PAGE,
+                        block_pages=block,
+                        margin_pages=margin,
                     )
                     slices = []
                     for rank in range(tp):
@@ -485,6 +491,47 @@ class TestKpoolIndexerStep(CustomTestCase):
                     np.testing.assert_array_equal(
                         np.asarray(merged(jnp.asarray(gathered))), full
                     )
+
+    def test_context_split_balances_blocks(self):
+        # Every rank's slices cost it one decode block per started block: at
+        # the c32 capture (j-b2cbc085: 6 live requests of 3k-258k tokens, any
+        # slot order) no rank scores more than ceil(blocks / ranks) of them,
+        # and at c4 (one 518k-token request, 7 rows) the rows' pools past a
+        # slice stay inside its last block. Cuts at equal page counts gave 8
+        # and 5.
+        def max_blocks(lens, dqs, slots):
+            kv = np.zeros(slots, np.int64)
+            kv[: len(lens)] = lens
+            block, margin = kp.context_split_granularity(PAGE, KPOOL, dqs, 8)
+            self.assertEqual((block, margin), (128, int(dqs > 4)))
+            bounds = np.asarray(
+                kp.context_split_bounds(
+                    jnp.asarray(kv, jnp.int32),
+                    jnp.asarray([0, 0, len(lens)], jnp.int32),
+                    num_ranks=8,
+                    page_size=PAGE,
+                    block_pages=block,
+                    margin_pages=margin,
+                )
+            )
+            pages = -(-kv // PAGE)
+            np.testing.assert_array_equal(bounds[0], 0)
+            np.testing.assert_array_equal(bounds[-1], pages)
+            self.assertTrue((np.diff(bounds, axis=0) >= 0).all())
+            lo, hi = bounds[:-1], bounds[1:]
+            # Rows see the slice plus dqs - 1 tokens unless it ends the request.
+            tokens = np.minimum(kv - lo * PAGE, (hi - lo) * PAGE + dqs - 1)
+            steps = np.where(
+                hi > lo, -(-(tokens // KPOOL) // (block * PAGE // KPOOL)), 0
+            )
+            return int(steps.sum(axis=1).max())
+
+        with mock.patch.dict(os.environ, {"SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM": "1"}):
+            c32 = [3077, 57106, 68615, 116670, 138428, 258174]
+            for order in list(itertools.permutations(c32))[::12]:
+                with self.subTest(order=order):
+                    self.assertLessEqual(max_blocks(list(order), 4, 8), 6)
+            self.assertEqual(max_blocks([518272], 7, 1), 4)
 
     def test_prefill_raw_cache_matches_the_row_scatter(self):
         # Three requests (mid-page, whole-page, and empty prefix) plus bucket
