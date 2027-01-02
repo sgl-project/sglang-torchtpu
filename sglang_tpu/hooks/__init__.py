@@ -659,6 +659,27 @@ HOOKS.extend(dflash_draft_tokens_hooks())
 _registered = False
 
 
+def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
+    """All enabled TPU hooks in registration order."""
+    hooks: list[tuple[str, object, HookType]] = []
+    # Single-host pacing hooks go first: HookRegistry composes AROUND hooks in
+    # registration order, so any later AROUND hook on the same target wraps them.
+    if (
+        envs.SGLANG_TPU_SINGLEHOST_P90_SHADOW.get()
+        or envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
+    ) and not envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get():
+        from sglang_tpu.hooks.singlehost_p90_pacing import (
+            hook_specs as singlehost_p90_pacing_hooks,
+        )
+
+        hooks.extend(singlehost_p90_pacing_hooks())
+
+    hooks.extend(HOOKS)
+    return hooks
+
+
 def register() -> None:
     # One entry point (tpu_oot_hooks) serves both TPU identities; the guard keeps a
     # repeated call in one process a no-op.
@@ -694,6 +715,7 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    for target, hook, hook_type in HOOKS:
+    hooks = _collect_runtime_hooks()
+    for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)
-    logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
+    logger.info("sglang_tpu: registered %d hook(s).", len(hooks))
