@@ -234,6 +234,16 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     wait_chunk = k.wait_chunk
     yw = k.yw
     is_global, KR_g, cpt_g = geo.is_global, geo.kr, geo.cp * ps
+    # SWA window prefetch: request j's chunks take ring slots from (j * W) % KR, W slots apart,
+    # so request j + 1's window can be in flight during request j's chunk loop. SWA layers
+    # (is_global is False) only run the basic chunk loop below, which reads via ring_slot.
+    W = swa_prefetch_slots(c.window, q, cpt_g, KR_g) if is_global is False else 0
+    swa_pre = W > 0
+    sbase = (j * W) % KR_g if swa_pre else 0
+
+    def ring_slot(i):
+        return (i + sbase) % KR_g if swa_pre else i % KR_g
+
     r0 = pl.multiple_of(j * q, q)
     qg = q * g
     # SWA window prefetch: request j's chunks take ring slots from (j * W) % KR, W slots apart,
@@ -458,6 +468,13 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             refill(ref, i0 + KR_g)
             refill(ref, i1 + KR_g)
         return out
+
+    if swa_pre:
+
+        @pl.when(j + 1 < n_req_live)
+        def _():
+            with _scope("kv_prologue"):
+                kv_prologue(geo, l, j + 1, ((j + 1) * W) % KR_g)
 
     # Global-layer chunks before a request's last one lie wholly in the past of every
     # verify row: chunks [0, n_clean) need only the cross-head mask.
