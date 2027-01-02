@@ -3,7 +3,7 @@
 on TPU.
 
 Rank ``r`` holds slots ``[start_r, start_r + count_r)`` of ``x`` [num_slots,
-rows, 128], and the ranks' ranges do not overlap. Every rank DMA-writes its
+...], and the ranks' ranges do not overlap. Every rank DMA-writes its
 range straight into the same slots of every peer's HBM output, all peers at
 once, so every rank ends up holding every range: what an all-reduce of
 zero-padded buffers computes, in one hop and without its reduction steps.
@@ -19,8 +19,8 @@ SLOT_GATHER_COLLECTIVE_ID = 14
 def _oneshot_slot_gather_kernel(
     ranges_ref,  # SMEM i32[2 * world_size]: every TP rank's start, then its count
     rank_ref,  # SMEM i32[1]: this device's TP rank
-    x_ref,  # HBM [num_slots, rows, 128]: this rank's range is final
-    out_ref,  # HBM [num_slots, rows, 128]
+    x_ref,  # HBM [num_slots, ...]: this rank's range is final
+    out_ref,  # HBM [num_slots, ...]
     send_semaphore,
     receive_semaphore,
     *,
@@ -94,7 +94,8 @@ def oneshot_slot_gather(
     world_size: int,
     collective_id: int = SLOT_GATHER_COLLECTIVE_ID,
 ):
-    """Every rank's slot range of ``x`` [num_slots, rows, 128] on every rank.
+    """Every rank's slot range of ``x`` [num_slots, ...] on every rank: the
+    copies slice only the slot axis, so a slot may have any shape and layout.
 
     ``ranges`` i32[2, world_size] is the same on every rank: each TP rank's
     first slot, then its slot count (0 for none); the ranges must not overlap.

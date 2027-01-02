@@ -1466,8 +1466,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         rank's slots straight from it, in one hop, when the attention-TP group
         is the whole world (the XLA all-reduce of the 0-padded buffers is
         latency-bound at these sizes); else that all-reduce."""
-        # The gather moves whole [rows, 128] tiles of each slot.
-        if self._kpool_context_ranges_op is None or packed[0].numel() % 128:
+        if self._kpool_context_ranges_op is None:
             return self._idx_split_group.all_reduce(packed)
         from sglang_tpu.oneshot_collectives import oneshot_slot_gather
 

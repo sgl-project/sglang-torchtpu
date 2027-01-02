@@ -54,7 +54,7 @@ class TestOneshotSlotGather(CustomTestCase):
             )
         )
 
-    def _case(self, counts, rows, seed):
+    def _case(self, counts, slot_shape, seed):
         """Inputs where rank r holds ``counts[r]`` slots after the previous
         ranks' (with one free slot between ranks), garbage elsewhere."""
         rng = np.random.default_rng(seed)
@@ -64,15 +64,15 @@ class TestOneshotSlotGather(CustomTestCase):
             slot += count + 1
         num_slots = slot
         x = rng.integers(
-            -(2**31), 2**31 - 1, (self.world, num_slots, rows, 128), dtype=np.int64
+            -(2**31), 2**31 - 1, (self.world, num_slots, *slot_shape), dtype=np.int64
         ).astype(np.int32)
-        expected = np.zeros((num_slots, rows, 128), np.int32)
+        expected = np.zeros((num_slots, *slot_shape), np.int32)
         held = np.zeros(num_slots, bool)
         for rank, (start, count) in enumerate(zip(starts, counts)):
             expected[start : start + count] = x[rank, start : start + count]
             held[start : start + count] = True
         ranges = np.asarray([starts, counts], np.int32)
-        return x.reshape(-1, rows, 128), ranges, expected, held
+        return x.reshape(-1, *slot_shape), ranges, expected, held
 
     def _check(self, out, expected, held):
         out = np.asarray(out).reshape(self.world, *expected.shape)
@@ -87,14 +87,16 @@ class TestOneshotSlotGather(CustomTestCase):
         )
         rank_input = jnp.arange(self.world, dtype=jnp.int32)
         w = self.world
-        for name, counts, rows in (
-            ("one slot each", [1] * w, 56),
-            ("uneven", [(3 * r + 1) % 5 for r in range(w)], 32),
-            ("idle ranks", [2] + [0] * (w - 2) + [1], 32),
-            ("one rank holds most", [21] + [1] * (w - 1), 32),
+        # Slots as the context split packs them: [rows per request, 2, 512].
+        for name, counts, slot_shape in (
+            ("one slot each", [1] * w, (7, 2, 512)),
+            ("uneven", [(3 * r + 1) % 5 for r in range(w)], (4, 2, 512)),
+            ("idle ranks", [2] + [0] * (w - 2) + [1], (4, 2, 512)),
+            ("one rank holds most", [21] + [1] * (w - 1), (4, 2, 512)),
+            ("tile rows", [(r + 1) % 3 for r in range(w)], (32, 128)),
         ):
             with self.subTest(name):
-                x, ranges, expected, held = self._case(counts, rows, seed=len(name))
+                x, ranges, expected, held = self._case(counts, slot_shape, len(name))
                 out = fn(jnp.asarray(x), jnp.asarray(ranges), rank_input)
                 self._check(jax.block_until_ready(out), expected, held)
 
@@ -108,9 +110,8 @@ class TestOneshotSlotGather(CustomTestCase):
             # held slots are already every rank's.
             return gather(gather(x, ranges, rank) + 0, ranges, rank)
 
-        x, ranges, expected, held = self._case(
-            [2, 1, 3] + [1] * (self.world - 3), 32, 7
-        )
+        counts = [2, 1, 3] + [1] * (self.world - 3)
+        x, ranges, expected, held = self._case(counts, (4, 2, 512), 7)
         out = self._sharded(twice)(
             jnp.asarray(x), jnp.asarray(ranges), jnp.arange(self.world, dtype=jnp.int32)
         )

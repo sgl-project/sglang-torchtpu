@@ -91,7 +91,7 @@ def _build_slot_gather_op(world_size: int) -> Callable:
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = _get_mesh(world_size)
-    # Each device's [num_slots, rows, 128] input and output: its "model" slice.
+    # Each device's [num_slots, ...] input and output: its "model" slice.
     # The ranges are the same on every device.
     sharded = jax.shard_map(
         functools.partial(kernel, world_size=world_size),
@@ -127,14 +127,9 @@ def oneshot_slot_gather(
     """Each TP rank's slots of ``x`` [num_slots, ...] on every rank
     (kernels/oneshot_slot_gather.py): ``ranges`` i32[2, world_size] holds each
     rank's first slot, then its slot count; slots outside every range are left
-    unwritten. A slot must hold a multiple of 128 elements. TP must span the
-    world (TP rank = mesh position); ``rank_input`` is this rank's TP rank as
-    an int32[1] graph input."""
-    num_slots = x.shape[0]
-    out = get_oneshot_slot_gather_op(world_size)(
-        x.contiguous().view(num_slots, -1, 128), ranges, rank_input
-    )
-    return out.view(x.shape)
+    unwritten. TP must span the world (TP rank = mesh position); ``rank_input``
+    is this rank's TP rank as an int32[1] graph input."""
+    return get_oneshot_slot_gather_op(world_size)(x.contiguous(), ranges, rank_input)
 
 
 _A2A_OPS: dict[int, Callable] = {}
