@@ -113,6 +113,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # When a HiCache load-back starts, on the host.
         "SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_MIN_TOKENS",
         "SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_SLICE_PAGES",
+        "SGLANG_TPU_FAST_RADIX_MATCH",
         # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):
         # its op runs eagerly (torch.compile is refused with it), and torch_tpu
         # keys the op's executable by its program, not by these flags.

@@ -615,6 +615,10 @@ class TpuEnvs:
     # Pages per engine copy of such a load; the next slice starts when the ack
     # poll finds the previous one landed. 0 or less: one copy.
     SGLANG_TPU_HICACHE_OVERLAP_LOAD_BACK_SLICE_PAGES = EnvInt(64)
+    # Lossless host-side radix prefix-match accelerator: zero-copy read-only
+    # prompt views, SIMD/memoryview RadixKey.match_at, and path-verified
+    # O(depth) match_prefix caching with full component validator + LRU replay.
+    SGLANG_TPU_FAST_RADIX_MATCH = EnvBool(True)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.
