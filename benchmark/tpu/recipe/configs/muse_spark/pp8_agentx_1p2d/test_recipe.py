@@ -55,6 +55,10 @@ class RecipeTests(unittest.TestCase):
                 args, env = self.command("serve", role)
                 replay_args, replay = self.command("agentx", role)
                 self.assertEqual(args, replay_args)
+                for settings in (env, replay):
+                    self.assertNotIn(
+                        "xla_tpu_dvfs_p_state", settings["LIBTPU_INIT_ARGS"]
+                    )
                 self.assertEqual(args[0], "serve")
                 self.assertEqual(args[args.index("--disaggregation-mode") + 1], role)
                 self.assertEqual(

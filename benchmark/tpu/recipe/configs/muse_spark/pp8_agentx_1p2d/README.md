@@ -3,7 +3,8 @@
 Use three workers in one low-latency cluster, each on its own TPU v7 host with
 eight logical devices (four chips). Run the client and MiniLB on the same host
 as each other. MiniLB is an experimental debugging frontend. Keep the worker
-ports on a trusted network.
+ports on a trusted network. Both worker commands use the TPU platform
+clock settings.
 
 ## Prepare each worker
 
