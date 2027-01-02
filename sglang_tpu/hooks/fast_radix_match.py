@@ -133,9 +133,9 @@ def zero_copy_matched_prefix_len(
     )
 
 
-# Above this comparison length (tokens), SIMD numpy zero-copy buffer equality
-# beats CPython's element-by-element memoryview.__eq__ loop by ~5x-11x while
-# keeping zero buffer allocations.
+# Above this comparison length (tokens), one SIMD numpy compare over zero-copy
+# views beats CPython's element-by-element memoryview.__eq__ loop by ~5x-11x; it
+# allocates one bool per compared token.
 _NUMPY_MATCH_THRESHOLD_TOKENS = 256
 
 
@@ -147,8 +147,9 @@ def fast_radix_key_match_at(
     page_size: int = 1,
 ) -> int:
     """Compare matching ``array.array`` buffers with zero-copy views: native
-    ``memoryview`` for short edges (< 256 tokens) and SIMD ``np.frombuffer``
-    galloping + vectorized mismatch scan for long edges.
+    ``memoryview`` galloping for short edges (< 256 tokens) and, for long edges,
+    one vectorized compare over ``np.frombuffer`` views plus an argmax for the
+    first mismatch.
 
     Args:
         original_fn: Unhooked ``RadixKey.match_at``.
@@ -172,20 +173,15 @@ def fast_radix_key_match_at(
     n = min(self._raw_len(), other._raw_len() - offset)
     matched_tokens = n
     if n >= _NUMPY_MATCH_THRESHOLD_TOKENS:
+        # One vectorized compare over the whole edge: a walk matches every edge
+        # on its path in full except the last, so galloping buys nothing there.
         dt = np.dtype(t0.typecode)
-        a0 = np.frombuffer(t0, dtype=dt)
-        a1 = np.frombuffer(t1, dtype=dt)
-        lo = 0
-        step = _NUMPY_MATCH_THRESHOLD_TOKENS
-        while lo < n:
-            hi = min(n, lo + step)
-            s0 = a0[lo:hi]
-            s1 = a1[offset + lo : offset + hi]
-            if not np.array_equal(s0, s1):
-                matched_tokens = lo + int(np.argmax(s0 != s1))
-                break
-            lo = hi
-            step *= 2
+        differs = np.frombuffer(t0, dtype=dt, count=n) != np.frombuffer(
+            t1, dtype=dt, count=n, offset=offset * dt.itemsize
+        )
+        first = int(differs.argmax())
+        if differs[first]:
+            matched_tokens = first
     else:
         mv0 = memoryview(t0)
         mv1 = memoryview(t1)
