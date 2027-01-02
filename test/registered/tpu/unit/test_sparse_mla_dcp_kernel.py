@@ -411,15 +411,16 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         # alone; with a zero rope lane on both sides the 640-lane path
         # (gather_rope=True over a zeroed rope cache) computes the same sums.
         rng = np.random.default_rng(13)
-        tokens, width, passes, kv_len = 512, 128, 2, 1024
+        # 40 padded tail rows: the 512-lane output leaves them undefined.
+        tokens, real, width, passes, kv_len = 512, 472, 128, 2, 1024
         pages = kv_len // _PAGE
         nope_spec, rope_spec = _split_specs(pages + 1, _PAGE)  # page 0 unused
         nope = rng.integers(0, 256, size=nope_spec.shape, dtype=np.uint8)
         nope[(nope & 0x7F) == 0x7F] = 0  # no fp8 NaN bytes
         rope = jnp.zeros(rope_spec.shape, rope_spec.jax_dtype)
         rows = np.full((tokens, passes * width), -1, np.int32)
-        for t in range(tokens):
-            causal = kv_len - tokens + t + 1
+        for t in range(real):
+            causal = kv_len - real + t + 1
             count = rng.integers(1, passes * width + 1)
             rows[t, :count] = np.sort(rng.permutation(causal)[:count])
         ql_nope = jnp.asarray(
@@ -433,7 +434,7 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             rope,
             jnp.asarray(rows),
             jnp.arange(1, pages + 1, dtype=jnp.int32),
-            jnp.asarray([0, tokens], jnp.int32),
+            jnp.asarray([0, real], jnp.int32),
             jnp.asarray([0, 0, 1], jnp.int32),
         )
         kwargs = dict(sm_scale=_SM_SCALE, k_scale=1.0, width=width, chunk=256)
@@ -445,10 +446,12 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         )
         self.assertEqual(out_512.shape[-1], NOPE_DIM)
         np.testing.assert_array_equal(
-            np.asarray(out_512, np.float32),
-            np.asarray(out_640[..., :NOPE_DIM], np.float32),
+            np.asarray(out_512[:real], np.float32),
+            np.asarray(out_640[:real, :, :NOPE_DIM], np.float32),
         )
-        np.testing.assert_array_equal(np.asarray(lse_512), np.asarray(lse_640))
+        np.testing.assert_array_equal(
+            np.asarray(lse_512[:real]), np.asarray(lse_640[:real])
+        )
 
     def test_dcp_topk_compact_tc_matches_localize_topk(self):
         self.assertTrue(

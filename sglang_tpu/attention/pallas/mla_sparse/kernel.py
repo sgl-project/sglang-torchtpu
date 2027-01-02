@@ -509,7 +509,10 @@ def _attention_kernel(
     return_lse: bool = False,
     sparsecore_layout: bool = False,
     capped_windows: int | None = None,
+    out_in: bool = False,
 ):
+    # out_in: an output buffer separate from q arrives as the input after the
+    # caches and is aliased to the output, so q is only read.
     # Capped mode (`capped_windows` = W set, SparseCore layout only): the
     # gathered buffers hold W windows of `bkv_sz` rows per token, window-major
     # (`[W * chunk, bkv_sz, ...]`), and the pipelined body attends window 0
@@ -521,6 +524,8 @@ def _attention_kernel(
         assert sparsecore_layout
         fix_refs = refs[-6:]
         refs = refs[:-6]
+    if out_in:
+        refs = refs[1:]  # aliased with o_hbm_ref; never read
     if return_lse:
         (
             _lse_in_hbm_ref,  # aliased with lse_hbm_ref; never read
@@ -1475,7 +1480,9 @@ def sparse_attention_owned_rows_dcp(
     Every chunk of ``chunk`` tokens attends its first ``width`` entries; any
     chunk whose tokens hold more runs overflow ``width``-slices and merges
     them by log-sum-exp. Returns ``(output [T, heads, 576], lse f32[T, heads])``,
-    the output 512 lanes wide when ``gather_rope`` is False.
+    the output 512 lanes wide when ``gather_rope`` is False, in which case its
+    rows past the batch's real tokens are undefined (not q): the caller must
+    mask them, as sparse_mla_attention_dcp does through their -inf LSE.
     """
     num_tokens, heads, _ = ql_nope.shape
     # gather_rope=False gathers zero rope keys, so q_pe never contributes: the
@@ -1523,8 +1530,13 @@ def sparse_attention_owned_rows_dcp(
     floor = jnp.finfo(jnp.float32).min
     lse = jnp.full((num_tokens, q_heads, 1), floor, jnp.float32)
     kv_lens, physical = lookup(rows[:, :width], seq_ids)
+    # The 640-lane q is a new padded buffer the output may overwrite. The
+    # 512-lane q is ql_nope itself, which the overflow passes read again, so
+    # the output gets its own buffer (the first chunk's call allocates it)
+    # instead of a copy of q.
+    out = None
     for start in range(0, num_tokens, chunk):
-        q, lse = attend(
+        out, lse = attend(
             q,
             cache_kv_nope,
             cache_kv_rope,
@@ -1534,7 +1546,11 @@ def sparse_attention_owned_rows_dcp(
             start_pos=start,
             end_pos=start + chunk,
             token_end=token_end,
+            out=out if nope_only else None,
+            alias_q=not nope_only,
         )
+        if not nope_only:
+            q = out
 
     passes = rows.shape[1] // width
     if passes > 1:
@@ -1579,13 +1595,13 @@ def sparse_attention_owned_rows_dcp(
             )
             return out, lse_acc
 
-        q, lse = lax.cond(
+        out, lse = lax.cond(
             jnp.max(counts) > width,
             lambda carry: lax.fori_loop(0, num_tokens // chunk, chunk_body, carry),
             lambda carry: carry,
-            (q, lse),
+            (out, lse),
         )
-    return prepare_outputs(q, heads, head_dim), lse[:, :heads, 0]
+    return prepare_outputs(out, heads, head_dim), lse[:, :heads, 0]
 
 
 def sparse_attention_chunk(
@@ -1620,13 +1636,18 @@ def sparse_attention_chunk(
     topk_cap: int | None = None,
     topk_override: int | None = None,
     gather_rope: bool = True,
+    out: jax.Array | None = None,
+    alias_q: bool = True,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
-    The output aliases `q`. Returns the updated `q`, or `(q, lse)` when `lse`
-    is given. The attention grid is rounded up to its kernel batch size, so
-    up to `attention_kernel_batch_size - 1` rows at or after `token_end` may
-    also be overwritten; rows further on keep their input values. Private
+    The output aliases `q`, or `out` when given: q is then only read. With
+    `alias_q=False` (and no `out`) the output is a new buffer. Returns the
+    output, or `(output, lse)` when `lse` is given. The attention grid is
+    rounded up to its kernel batch size, so up to
+    `attention_kernel_batch_size - 1` rows at or after `token_end` may also
+    be overwritten; rows further on keep the aliased buffer's values, and are
+    undefined in a new buffer. Private
     split routing sets `preserve_suffix` to restrict stores to owned rows.
 
     `topk_cap` (SparseCore layout only; a multiple of 64 dividing topk) gathers
@@ -1681,6 +1702,8 @@ def sparse_attention_chunk(
             pl.BlockSpec(memory_space=pltpu.HBM),  # cache_kv_rope
         ]
 
+        if out is not None:
+            in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))  # o (in)
         out_specs = pl.BlockSpec(memory_space=pltpu.HBM)  # o
         # Each chunk writes only its own token rows, so -- exactly like `q` --
         # the lse buffer is threaded through as an aliased in/out to carry
@@ -1751,6 +1774,7 @@ def sparse_attention_chunk(
             return_lse=return_lse,
             sparsecore_layout=sparsecore_layout,
             capped_windows=capped_windows,
+            out_in=out is not None,
         )
 
         scope_name = (
@@ -1760,6 +1784,14 @@ def sparse_attention_chunk(
         if capped_windows is not None:
             scope_name += f"-capw_{capped_windows}"
         num_prefetch = len(scalar_prefetches)
+        # Operand indices count the scalar prefetches; q is operand 0 after
+        # them (DSV4's "4" also counted attention_sinks).
+        out_operand = 3 if out is not None else (0 if alias_q else None)
+        io_aliases = {}
+        if out_operand is not None:
+            io_aliases[num_prefetch + out_operand] = 0
+        if return_lse:
+            io_aliases[num_prefetch + 3 + (out is not None)] = 1
         kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
                 kernel_body,
@@ -1783,22 +1815,13 @@ def sparse_attention_chunk(
                     if return_lse
                     else jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype)
                 ),
-                input_output_aliases=(
-                    {
-                        num_prefetch: 0,
-                        num_prefetch + 3: 1,
-                    }
-                    if return_lse
-                    else {
-                        # 3 = q; operand indices count the scalar prefetches
-                        # (DSV4's "4" also counted attention_sinks).
-                        num_prefetch: 0,  # Alias output activation with q
-                    }
-                ),
+                input_output_aliases=io_aliases,
                 name=scope_name,
             )
         )
         operands = [q, cache_kv_nope, cache_kv_rope]
+        if out is not None:
+            operands.append(out)
         if return_lse:
             operands.append(lse)
         return kernel(*scalar_prefetches, *operands)
