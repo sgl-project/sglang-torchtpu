@@ -66,6 +66,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.transfer_slots import ServedPrefixes, TransferSlots
 from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
@@ -214,6 +215,11 @@ class _HostStagedAdmissionStats:
 def _bootstrap_addr(req: Req) -> str:
     # FIXME: make a property of a req
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
+
+
+def _prefill_worker(decode_req: DecodeRequest) -> Tuple[str, Optional[int]]:
+    """The prefill worker a request is served by: its queue and its cache."""
+    return _bootstrap_addr(decode_req.req), decode_req.prefill_dp_rank
 
 
 def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
@@ -451,6 +457,17 @@ class DecodeRequest:
     # Its receiver waits for the prefill DP rank to resolve before init.
     awaiting_prefill_dp_rank: bool = False
     host_staged: bool = False
+    # Kind of transfer under SGLANG_DECODE_MAX_TRANSFER_REQS: True for a short
+    # one, False for a long one, None until a preallocation pass has seen it.
+    short_transfer: Optional[bool] = None
+    # The prompt as ServedPrefixes knows it, once the kind has been looked up.
+    prompt_chain: Optional[List[int]] = None
+    # Its place among the transfers in the order they took their slots, and how
+    # many its prefill was sent later that have arrived before it.
+    transfer_order: Optional[int] = None
+    passed_by: int = 0
+    # The prefill DP rank its receiver was initialized with.
+    prefill_dp_rank: Optional[int] = None
     # Queued for transfer but its destination not yet sent to any prefill rank.
     awaiting_publish: bool = False
     # Overlap without the deferred publish: (ready event, send_metadata args,
@@ -534,6 +551,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.gloo_group = parallel.attn_tp_group.cpu_group
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
+        # Prompts whose transfers this decode took: what the prefill has computed.
+        self._served_prefixes = ServedPrefixes.from_env()
+        self._transfers_begun = 0
         self.attn_cp_cpu_group = attn_cp_cpu_group
         # A page-index readback on the WAR-fenced schedule stream would wait on the
         # in-flight forward, so publish on the next call, off that stream.
@@ -1266,6 +1286,103 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req, result, max_prefix_len=max_prefix_len
         )
 
+    def _counts_transfer_kinds(self) -> bool:
+        """Whether the transfer limit counts short and long transfers apart, which
+        admits a short one past the long ones that wait for a slot. Elsewhere
+        every request is a long transfer and the limit is one count:
+
+        - under pipeline parallelism the stages preallocate what they agreed on,
+          and a stage that left an agreed request waiting would part from them;
+        - with host receive, requests received into host memory wait in the
+          transfer queue for device space, and short transfers admitted past
+          them would keep taking that space;
+        - where the decode allocates only once the prefill has finished, no
+          request holds a slot through its prefill: every transfer is a copy."""
+        disagg = get_disagg()
+        return (
+            self.pp_size == 1
+            and disagg.disaggregation_decode_host_receive_threshold == 1
+            and disagg.disaggregation_decode_allocation_policy == "early"
+        )
+
+    def _prefill_tokens(self, decode_req: DecodeRequest) -> int:
+        """Tokens the prefill most likely computes before it can send a request:
+        what it is to fill, less the prefix of its prompt it served before. A
+        rebootstrap is a recompute of the whole."""
+        req = decode_req.req
+        if decode_req.prompt_chain is None:
+            # A prefix is served from the cache of the prefill worker that
+            # computed it, in the namespace of its request.
+            decode_req.prompt_chain = self._served_prefixes.chain(
+                req.origin_input_ids,
+                cache=(*_prefill_worker(decode_req), req.extra_key),
+            )
+        fill_len = pre_alloc_fill_len(req)
+        if decode_req.is_rebootstrap:
+            return fill_len
+        return fill_len - self._served_prefixes.served_tokens(decode_req.prompt_chain)
+
+    def _outranks(
+        self, waiting: Optional[DecodeRequest], decode_req: DecodeRequest
+    ) -> bool:
+        """Whether a request left waiting for a slot of its kind must not be
+        passed by this one: under priority scheduling only requests of its own
+        priority pass it. The queue is in priority order, so any other priority
+        further down is a lower one."""
+        return (
+            waiting is not None
+            and self.scheduler.enable_priority_scheduling
+            and decode_req.req.priority != waiting.req.priority
+        )
+
+    def transfer_slots(self) -> TransferSlots:
+        """The transfer limit, with the requests in transfer counted."""
+        slots = TransferSlots.from_env(kinds=self._counts_transfer_kinds())
+        if slots.limited:
+            slots.count(
+                (r.short_transfer, r.passed_by)
+                for r in self.transfer_queue.queue.items()
+            )
+        return slots
+
+    def _take_transfer_slot(
+        self, slots: TransferSlots, decode_req: DecodeRequest
+    ) -> None:
+        slots.take(decode_req.short_transfer)
+        decode_req.transfer_order = self._transfers_begun
+        self._transfers_begun += 1
+
+    def transfer_arrived(self, decode_req: DecodeRequest) -> None:
+        """The KV of a request arrived.
+
+        The prefill computed its prompt and keeps it, so the turns that follow
+        are short transfers. Not sooner: a second request for a prompt still
+        being computed waits for the same passes.
+
+        And it passed every short transfer its prefill worker was sent earlier
+        and has not finished: the worker served this one first. One passed
+        often enough is a long one after all (`TransferSlots.outlasted`): what
+        the decode took for cached the prefill is computing. Another worker's
+        transfers, and those no prefill serves, say nothing about this one's
+        queue."""
+        if decode_req.prompt_chain is not None:
+            self._served_prefixes.remember(decode_req.prompt_chain)
+        if decode_req.transfer_order is None:
+            return
+        worker = _prefill_worker(decode_req)
+        for earlier in self.transfer_queue.queue.items():
+            if (
+                earlier.short_transfer
+                and earlier.transfer_order is not None
+                and earlier.transfer_order < decode_req.transfer_order
+                and _prefill_worker(earlier) == worker
+            ):
+                earlier.passed_by += 1
+
+    def forget_served_prompts(self) -> None:
+        """The caches were flushed: what the prefill computed before is gone."""
+        self._served_prefixes.clear()
+
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
         prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
         # If None, it will go to the slow path and resolve prefill_info by _ensure_prefill_info then cache it
@@ -1525,6 +1642,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _init_receiver(self, decode_req: DecodeRequest, prefill_dp_rank: int) -> None:
         decode_req.awaiting_prefill_dp_rank = False
+        decode_req.prefill_dp_rank = prefill_dp_rank
         decode_req.kv_receiver.init(prefill_dp_rank)
         if (
             get_disagg().disaggregation_decode_allocation_policy == "prefill_complete"
@@ -1859,6 +1977,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        # SGLANG_DECODE_MAX_TRANSFER_REQS: slots for requests whose KV is in
+        # transfer, so in-flight transfers cannot take the pool from the running
+        # batch. Short and long transfers have slots of their own: a long one
+        # holds its slot through a prefill of many chunks, and must not keep a
+        # turn that needs one pass waiting meanwhile. A short one that outlasted
+        # its slot gives it back, up to a bound of its own (`TransferSlots`): the
+        # most in transfer at once is both limits and that bound.
+        slots = self.transfer_slots()
+        # The first request left waiting for a slot of its kind in this pass.
+        waiting_for_slot: Optional[DecodeRequest] = None
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1869,6 +1997,23 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             if not decode_req.waiting_for_input:
                 continue
+
+            if slots.limited:
+                if slots.none_left or self._outranks(waiting_for_slot, decode_req):
+                    # Leave the rest waiting on the prefill side.
+                    break
+                if decode_req.short_transfer is None:
+                    # Decided once: by the time a turn arrives, the KV of the
+                    # one before it has arrived.
+                    decode_req.short_transfer = slots.kinds and slots.is_short(
+                        self._prefill_tokens(decode_req)
+                    )
+                if not slots.has_room(decode_req.short_transfer):
+                    # Its kind's slots are taken; a request of the other kind
+                    # further down the queue may still be admitted.
+                    if waiting_for_slot is None:
+                        waiting_for_slot = decode_req
+                    continue
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
@@ -1888,6 +2033,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ):
                 if not self._pre_alloc_host(decode_req):
                     break
+                if slots.limited:
+                    # Long, as every request is with host receive.
+                    self._take_transfer_slot(slots, decode_req)
                 preallocated_reqs.append(decode_req)
                 indices_to_remove.add(i)
                 if self.scheduler.enable_lora:
@@ -2159,6 +2307,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     fill_len=fill_len,
                 )
             num_device_preallocated += 1
+            if slots.limited:
+                self._take_transfer_slot(slots, decode_req)
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
@@ -4009,6 +4159,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         decode_req.req.finished_reason.message
                     )
                 else:
+                    self.scheduler.disagg_decode_prealloc_queue.transfer_arrived(
+                        decode_req
+                    )
                     transferred_reqs.append(decode_req.req)
             elif poll in [
                 KVPoll.Bootstrapping,

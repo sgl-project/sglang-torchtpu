@@ -1020,6 +1020,12 @@ class SchedulerMetricsReporter:
             msg += f"pre-allocated usage: {self.scheduler.disagg_decode_prealloc_queue.num_tokens_pre_allocated / self.scheduler.max_total_num_tokens:.2f}, "
             msg += f"#prealloc-req: {len(self.scheduler.disagg_decode_prealloc_queue.queue)}, "
             msg += f"#transfer-req: {len(self.scheduler.disagg_decode_transfer_queue.queue)}, "
+            slots = self.scheduler.disagg_decode_prealloc_queue.transfer_slots()
+            if slots.limited:
+                # The transfer limit counts long and short transfers apart, and
+                # those that outlasted their short slots apart from both.
+                msg += f"#long-transfer-req: {slots.taken(False)}, "
+                msg += f"#outlasted-transfer-req: {slots.outlasting}, "
             if get_disagg().disaggregation_decode_host_receive_threshold < 1:
                 msg += f"#host-receive-req: {self.stats.num_decode_host_receive_queue_reqs.total}, "
             msg += f"#retracted-req: {len(self.scheduler.disagg_decode_prealloc_queue.retracted_queue)}, "
