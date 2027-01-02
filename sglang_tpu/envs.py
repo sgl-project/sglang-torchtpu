@@ -935,12 +935,8 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_ALIAS_U_PADU = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16 = EnvInt(None)
-    SGLANG_TPU_MUSE_MK_DEV_RING4 = EnvInt(None)
     # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)
@@ -956,9 +952,6 @@ class TpuEnvs:
     # Global-layer pipelined attention loop takes the last chunks masked; unset = on for
     # q4 decode/tp (ops._q4_tuned) and opted FP8 SAL dot >= 2.
     SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL = EnvInt(None)
-    # Global-layer shallow Depth-2 BF16-Q/BF16-P attention pipeline override:
-    # 0 forces the non-shallow stack2 global loop, unset keeps the heuristic default.
-    SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW = EnvInt(None)
     # EP decode paradigm: gather (EP, rows replicated) | a2a (SP + EP, rows sharded) |
     # mixed (gather up to 128 rows, a2a above).
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")

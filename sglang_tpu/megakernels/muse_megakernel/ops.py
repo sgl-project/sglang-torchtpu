@@ -846,16 +846,10 @@ class MuseMegakernel(torch.nn.Module):
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG,
                 1 if (opt and (tiled or (self.tp_size == 8 and rows >= 32))) else 0,
             ),
-            pair_ag_relay=dev_int(
-                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY,
-                2 if (opt and tiled and self.moe_mode != "ep" and rows >= 48) else 0,
+            pair_ag_relay=(
+                2 if (opt and tiled and self.moe_mode != "ep" and rows >= 48) else 0
             ),
-            alias_u_padu=bool(
-                dev_int(
-                    tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ALIAS_U_PADU,
-                    int(opt and tiled and self.moe_mode != "ep"),
-                )
-            ),
+            alias_u_padu=opt and tiled and self.moe_mode != "ep",
             # Unpaired VMEM-Y sends overlap behind expert groups and avoid a second int8
             # requantization across all QBLOCK tiled shapes.
             tiled_pair_y=dev_int(
@@ -987,10 +981,7 @@ class MuseMegakernel(torch.nn.Module):
             ex_pair_odd=tiled
             and use_ex_pair
             and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD, 1)),
-            ex_pair16=tiled
-            and use_ex_pair
-            and rows >= 128
-            and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16, 1)),
+            ex_pair16=tiled and use_ex_pair and rows >= 128,
         )
         # TP QBLOCK with stacked experts: prefer depth-5 expert ring (two pairs in flight)
         # while keeping the KV ring at depth 3, falling back to depth 3 when VMEM is tight.
@@ -1025,6 +1016,8 @@ class MuseMegakernel(torch.nn.Module):
                 fold_f=do_fold,
             )
         dev_ex_depth = tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH.get()
+        # Non-divisor depth-4 KV ring under the ring4 VMEM budget (TP, >= 256 rows).
+        ring4 = self.moe_mode != "ep" and rows >= 256
         vmem_limit = (
             dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB,
@@ -1121,10 +1114,7 @@ class MuseMegakernel(torch.nn.Module):
                                 _Q4_EXPERT_DEPTH,
                             ),
                         )
-                        if dev_int(
-                            tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
-                            int(self.moe_mode != "ep" and rows >= 256),
-                        ):
+                        if ring4:
                             plans.append(
                                 (
                                     c_tl_trim,
@@ -1320,12 +1310,8 @@ class MuseMegakernel(torch.nn.Module):
                         continue
                 cand_depth = ex_depth or depth
                 kv_d = min(depth, cand_depth, 3) if (ex_depth or cand_depth > 3) else 0
-                cand_p16 = (
-                    False
-                    if tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16.get() is None
-                    and cand_depth + 1 < 6
-                    else base_cfg.ex_pair16
-                )
+                # Pair16 needs the depth-5 expert ring; drop it on shallower fallbacks.
+                cand_p16 = False if cand_depth + 1 < 6 else base_cfg.ex_pair16
                 cand = msgspec.structs.replace(
                     base_cfg,
                     expert_depth=cand_depth,
@@ -1343,12 +1329,7 @@ class MuseMegakernel(torch.nn.Module):
                     ex_pair16=cand_p16,
                 )
                 allow_nd = bool(
-                    dev_int(
-                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
-                        int(self.moe_mode != "ep" and rows >= 256),
-                    )
-                    and cap == 4
-                    and budget == _Q4_TILED_VY2_D5_RING4_VMEM_BUDGET
+                    ring4 and cap == 4 and budget == _Q4_TILED_VY2_D5_RING4_VMEM_BUDGET
                 )
                 slots = fit_ring_slots(cand, cap=cap, allow_non_divisor=allow_nd)
                 if (
