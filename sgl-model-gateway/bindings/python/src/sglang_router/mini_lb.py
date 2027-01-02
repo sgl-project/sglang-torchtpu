@@ -158,6 +158,10 @@ class MiniLoadBalancer:
         self.host = router_args.host
         self.port = router_args.port
         self.timeout = router_args.request_timeout_secs
+        self._prefill_queue_limit = (
+            router_args.queue_size if router_args.mini_lb_wait_for_prefill else 0
+        )
+        self._prefill_queue_timeout = min(router_args.queue_timeout_secs, self.timeout)
         self.prefill_urls = [url[0] for url in router_args.prefill_urls]
         self.prefill_bootstrap_ports = [url[1] for url in router_args.prefill_urls]
         self.decode_urls = router_args.decode_urls
@@ -239,6 +243,14 @@ class MiniLoadBalancer:
             raise ValueError(
                 f"Unknown MiniLB policy {router_args.mini_lb_policy!r}, "
                 f"expected one of {MINI_LB_POLICY_CHOICES}"
+            )
+
+        if (
+            router_args.mini_lb_wait_for_prefill
+            and router_args.mini_lb_policy != "session_affinity"
+        ):
+            raise ValueError(
+                "--mini-lb-wait-for-prefill requires --mini-lb-policy session_affinity"
             )
 
         if not router_args.pd_disaggregation:
@@ -378,6 +390,34 @@ class MiniLoadBalancer:
                 status if error is None else error,
             )
             health.unhealthy.add(url)
+
+    async def select_pair_for_request(self, **kwargs):
+        """Finish admission before forwarding to either engine."""
+        start = None
+        while True:
+            try:
+                pair = self.select_pair(**kwargs)
+                if start is not None:
+                    logger.info(
+                        "[MiniLB] admitted after prefill queue wait %.3f s",
+                        asyncio.get_running_loop().time() - start,
+                    )
+                return pair
+            except EngineOverloaded as error:
+                if (
+                    self._prefill_queue_limit <= 0
+                    or error.metric != "num_waiting_uncached_tokens"
+                    or error.engine not in self.prefill_urls
+                ):
+                    raise
+                if start is None:
+                    start = asyncio.get_running_loop().time()
+                if not await self._load_poller.wait_for_update(
+                    self.prefill_urls,
+                    limit=self._prefill_queue_limit,
+                    deadline=start + self._prefill_queue_timeout,
+                ):
+                    raise
 
     def _routable(self, role: str, urls: List[str]) -> List[str]:
         """Candidates of `role` for select_pair: healthy and reachable backends,
@@ -981,7 +1021,11 @@ async def _forward_to_backend(
         for _ in range(batch_size if batch_size is not None else 1)
     ]
     try:
-        prefill_server, bootstrap_port, decode_server = lb.select_pair(
+        (
+            prefill_server,
+            bootstrap_port,
+            decode_server,
+        ) = await lb.select_pair_for_request(
             routing_key=routing_key,
             room=bootstrap_rooms[0] if bootstrap_rooms else None,
         )

@@ -128,6 +128,8 @@ class EngineOverloaded(Exception):
     """No sampled engine of a pool passes its guardrails."""
 
     def __init__(self, *, engine: str, metric: str, load: float):
+        self.engine = engine
+        self.metric = metric
         super().__init__(
             f"engine {engine} overloaded on {metric}: load={_format_load(load)}"
         )
@@ -158,6 +160,8 @@ class EngineLoads:
 
 
 def _sum_over_dp_ranks(payload: dict, metric_names: FrozenSet[str]) -> Dict[str, float]:
+    if not payload["loads"]:
+        raise ValueError("empty load sample")
     totals = dict.fromkeys(metric_names, 0.0)
     for rank_load in payload["loads"]:
         for name in metric_names:
@@ -188,6 +192,25 @@ class LoadPoller:
         self._timeout_secs = timeout_secs
         self._timeout_counts: Dict[str, int] = {}
         self._malformed_engines: Set[str] = set()
+        self._waiters: Dict[asyncio.Future, List[str]] = {}
+
+    async def wait_for_update(
+        self, urls: List[str], *, limit: int, deadline: float
+    ) -> bool:
+        """Wait for a successful poll of any member of the pool."""
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0 or len(self._waiters) >= limit:
+            return False
+        waiter = loop.create_future()
+        self._waiters[waiter] = urls
+        try:
+            await asyncio.wait_for(waiter, remaining)
+            return loop.time() < deadline
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            del self._waiters[waiter]
 
     async def run(self, get_engine_urls: Callable[[], List[str]]) -> None:
         polls: Dict[str, asyncio.Task] = {}
@@ -243,9 +266,16 @@ class LoadPoller:
         self._timeout_counts.pop(url, None)
         try:
             metrics = _sum_over_dp_ranks(payload, self._metric_names)
-        except (KeyError, TypeError) as error:
+        except (KeyError, TypeError, ValueError) as error:
             self._warn_malformed(url, error)
             return
+        # set_result schedules a single retry for the next loop turn.
+        # Publish the sample on this turn before yielding to the waiter.
+        for waiter, urls in self._waiters.items():
+            if not waiter.done() and url in urls:
+                waiter.set_result(None)
+                break
+
         if not self._loads.is_reachable(url):
             logger.info("[MiniLB] engine %s is reachable again", url)
         self._malformed_engines.discard(url)

@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import socket
-from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -46,7 +45,7 @@ async def _stream(request):
 
 
 def _lb(prefill_url, decode_url):
-    args = SimpleNamespace(
+    args = RouterArgs(
         host="127.0.0.1",
         port=0,
         policy="random",

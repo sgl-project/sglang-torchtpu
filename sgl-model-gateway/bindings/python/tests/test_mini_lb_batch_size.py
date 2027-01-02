@@ -3,12 +3,12 @@ request whose prompt is empty or malformed: it forwards the request and
 returns the engines' own rejection instead of a bare 500."""
 
 import asyncio
-from types import SimpleNamespace
 
 import orjson
 import pytest
 from aiohttp import web
 from sglang_router import mini_lb
+from sglang_router.router_args import RouterArgs
 
 EMPTY_INPUT_IDS_ERROR = {"error": {"message": "input_ids cannot be empty."}}
 
@@ -68,7 +68,7 @@ async def _generate(monkeypatch, request_data, test_external_dp_routing=False):
     decode_runner, decode_url = await _serve(_engine(received))
     try:
         lb = mini_lb.MiniLoadBalancer(
-            SimpleNamespace(
+            RouterArgs(
                 host="127.0.0.1",
                 port=0,
                 policy="random",
