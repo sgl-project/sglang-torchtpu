@@ -89,11 +89,18 @@ class RequestRetirer:
         self.stream_output([req], req.return_logprob)
 
     def release(
-        self, req: Req, *, checkpoint: bool, defer_kv_release: bool = False
+        self,
+        req: Req,
+        *,
+        checkpoint: bool,
+        defer_kv_release: bool = False,
+        preserve_write_horizon: bool = False,
     ) -> None:
         """Give back what an ended request holds; the caller finishes and streams it.
         ``defer_kv_release`` keeps its KV pages for the caller to free later (a PD
-        prefill abort whose sender has not drained yet)."""
+        prefill abort whose sender has not drained yet). ``preserve_write_horizon``
+        releases the tree lock without re-stamping the path's write horizon (a lock
+        that only covered a read)."""
         _leave_owner_list(req)
         record_exit(req, "release")
         if isinstance(req.finished_reason, FINISH_ABORT):
@@ -107,7 +114,11 @@ class RequestRetirer:
             self.beam_coordinator.retire_group(req)
         discard_kv_cache_backup(req, self.tree_cache)
         if not defer_kv_release:
-            self._release_kv(req, checkpoint=checkpoint)
+            self._release_kv(
+                req,
+                checkpoint=checkpoint,
+                preserve_write_horizon=preserve_write_horizon,
+            )
 
     def release_deferred_kv(self, req: Req) -> None:
         """Free the KV pages a `release` with ``defer_kv_release`` kept."""
@@ -178,12 +189,19 @@ class RequestRetirer:
         its release already recorded the exit."""
         _leave_owner_list(req)
 
-    def _release_kv(self, req: Req, *, checkpoint: bool) -> None:
+    def _release_kv(
+        self, req: Req, *, checkpoint: bool, preserve_write_horizon: bool = False
+    ) -> None:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
         if req.kv.holds_kv or req.kv.holds_mamba:
-            release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
+            release_kv_cache(
+                req,
+                self.tree_cache,
+                checkpoint=checkpoint,
+                preserve_write_horizon=preserve_write_horizon,
+            )
 
     def _detach(self, req: Req) -> None:
         """Drop an aborted request from the components tracking it and free its
