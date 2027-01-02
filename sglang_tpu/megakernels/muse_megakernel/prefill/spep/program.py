@@ -148,6 +148,37 @@ def build_forward(c: PFConfig, axis: str = "model"):
     nc = len(chunk_experts)
     # xe8 as row tiles when the pool writes them ([Ts, He / 128, 128]): one row DMA per pair
     attn_layer = build_attention(c, axis, xe_tiles=True)
+    # c.fused_moe: the fp4 layers' MoE on moe/pallas/fused_moe_v3, reading decode EP's layout
+    # (u32 / e2m1 words along K, per-chunk [gate | up] w13 columns) in place
+    fused_fns = {}
+
+    def fused_moe(me, xe8, xs, ids, w13, s13, w2, s2, expert_offset=0):
+        """Slot-major [K * Ts, 16, 128] bf16 pair-row words through fused_moe_v3."""
+        from sglang_tpu.moe.pallas import fused_moe_v3
+
+        ep_chunk = w13.shape[-1] // (2 * tp)
+        inter = w2.shape[1] * 8 if w2.dtype == jnp.int32 else w2.shape[1]
+        key = (inter, s13.shape[1], expert_offset)
+        if key not in fused_fns:
+            fused_fns[key] = fused_moe_v3.shard_moe_fn(
+                tokens_per_shard=Ts, num_shards=tp, hidden=He, inter=inter,
+                experts_per_shard=El, top_k=K, tile_rows=256, axis=axis,
+                weight_block=He // s13.shape[1],
+                config=fused_moe_v3.Config(activation_block=2048),
+                ep_chunk=ep_chunk, expert_offset=expert_offset,
+            )  # fmt: skip
+        # the pool's e4m3 rows and row scales go in as they are (no bf16 round trip)
+        return fused_fns[key](
+            xe8.reshape(Ts, He),
+            ids,
+            w13,
+            w2,
+            s13,
+            s2,
+            me.reshape(1),
+            row_scales=xs.reshape(Ts, 1).astype(_F32),
+        )
+
     # few rows per expert want a small tile_m (swept on v7x, 6 layers, ctx 4096: R=64 rows 64
     # beat 256 by 4%)
     tiles_of = {k: SMALL_TILES if T <= 1024 else t for k, t in EXPERT_TILES.items()}
@@ -311,6 +342,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
             raise ValueError(f"{Ts} own rows: a multiple of {R} needed")
         tw3 = tw.astype(_F32).T.reshape(K, Ts, 1)
 
+        # fused_moe_v3's int32 row words are read as they are (an XLA bitcast to u32 would be an
+        # HBM copy): the high half's arithmetic >> then << 16 equals the logical one
+
         def kernel(y_ref, tw_ref, post_ref, u_ref, s_ref, q_ref):
             y2 = y_ref.reshape(K * R * NS, LANE)
             pw = [post_ref[:, j * LANE : (j + 1) * LANE] for j in range(2 * NS)]
@@ -461,7 +495,22 @@ def build_forward(c: PFConfig, axis: str = "model"):
             )  # fmt: skip
             # lane-dense [k, Ts] / [1, Ts] kernel outputs -> per own row
             ids, tw, xs = ids.T, tw.T, xs.reshape(Ts, 1)
-            u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
+            if c.fused_moe and c.expert_kinds[l] == "fp4":
+                u = 4 * unit_of[l][0]
+                w13, s13, w2, s2 = experts[u : u + 4]
+                ig = unit_of[l][1]
+                off = 0
+                if ig is not None:  # a stacked expert group: refs [n, E, ...] flattened
+                    off = ig * w13.shape[1]  # this layer's first expert slot
+                    w13, s13, w2, s2 = (
+                        t.reshape(-1, *t.shape[2:]) for t in (w13, s13, w2, s2)
+                    )
+                y = fused_moe(me, xe8, xs, ids, w13, s13, w2, s2, off)
+                post = small_row(sm, "post_expert_w")[0, :He]
+                # the gathered [K * Ts, 16, 128] row words as they are (a2a.Y_SUB word order)
+                u8, u_s = _wsum_tiles(y.reshape(K, Ts, *y.shape[1:]), tw, post[None])
+            else:
+                u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
             # bf16: the unpool output feeds the post-FFN norm
             f = dense(u8, u_s, wunpool[l], sm, "wunpool", H).astype(_BF16)
             stream = residual(

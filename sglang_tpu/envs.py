@@ -879,6 +879,10 @@ class TpuEnvs:
     # SP program reads decode EP's weight layout, so prefill SP and decode EP share one copy of
     # the weights (w13 then runs unfused: silu * up after the gmm).
     SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT = EnvBool(False)
+    # SP program (needs SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT): the fp4 layers' MoE on the fused EP
+    # MoE kernel (sglang_tpu/moe/pallas/fused_moe_v3): all-gather dispatch, one fused
+    # w13 / act / w2 pass per expert, weights read in place; the fp8 layers keep the a2a path.
+    SGLANG_TPU_MUSE_MK_SP_FUSED_MOE = EnvBool(False)
     # Kernel-level weight layouts (anvil / numerics only); serving raises on them.
     SGLANG_TPU_MUSE_MK_KPERM = EnvBool(False)
     SGLANG_TPU_NVFP4_E4M3_SCALES = EnvBool(False)
