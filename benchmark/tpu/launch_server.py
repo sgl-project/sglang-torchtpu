@@ -243,14 +243,29 @@ def python_command(module: str) -> list[str]:
     return [path]
 
 
+_MINI_LB_POLICIES = ("random", "session_affinity")
+
+
 def router_command(
-    prefill_urls, decode_urls, *, bootstrap_port=8998, host="0.0.0.0", port=30000
+    prefill_urls,
+    decode_urls,
+    *,
+    bootstrap_port=8998,
+    host="0.0.0.0",
+    port=30000,
+    mini_lb_policy=None,
 ):
+    if mini_lb_policy is not None and mini_lb_policy not in _MINI_LB_POLICIES:
+        raise ValueError(
+            f"Unknown MINI_LB_POLICY {mini_lb_policy!r}; expected one of {_MINI_LB_POLICIES}"
+        )
     command = [
         *python_command("sglang_router.launch_router"),
         "--pd-disaggregation",
         "--mini-lb",
     ]
+    if mini_lb_policy is not None:
+        command.extend(["--mini-lb-policy", mini_lb_policy])
     for url in prefill_urls:
         command.extend(["--prefill", url, str(bootstrap_port)])
     for url in decode_urls:
@@ -536,11 +551,13 @@ def _plan_pd_group(config, group, topology, common_env, overrides, *, inherited,
             raise ValueError(
                 "LB_PORT must differ from the rank-zero prefill server port"
             )
+        mini_lb_policy = env.get("MINI_LB_POLICY") or None
         router = router_command(
             urls[:prefill_count],
             urls[prefill_count:],
             bootstrap_port=bootstrap,
             port=lb_port,
+            mini_lb_policy=mini_lb_policy,
         )
     return selected, hosts, router, urls
 

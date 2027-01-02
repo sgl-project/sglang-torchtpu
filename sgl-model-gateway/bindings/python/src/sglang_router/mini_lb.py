@@ -8,6 +8,7 @@ import functools
 import ipaddress
 import logging
 import math
+import os
 import random
 import urllib
 import warnings
@@ -24,6 +25,8 @@ from sglang_router.mini_lb_policy import (
     EngineOverloaded,
     LoadPoller,
     SessionAffinityPolicy,
+    build_engine_loads_from_env,
+    build_pools_from_env,
 )
 from sglang_router.router_args import MINI_LB_POLICY_CHOICES, RouterArgs
 
@@ -61,6 +64,66 @@ def _spawn_background(coro) -> asyncio.Task:
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
     return task
+
+
+async def _aclose_iterator(iterator, *, timeout: float = 5.0) -> None:
+    """Close an async iterator safely, shielding cleanup from outer cancellation."""
+    aclose = getattr(iterator, "aclose", None)
+    if aclose is None:
+        return
+    task = asyncio.ensure_future(aclose())
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except BaseException:
+        if task.done():
+            if not task.cancelled():
+                task.exception()
+        else:
+            task.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+
+
+class _ManagedAsyncStream:
+    """Async iterator wrapper that guarantees ``on_close`` runs on ``aclose()``
+    even if the underlying async generator was never started.
+
+    In Python, calling ``aclose()`` on an unstarted async generator closes it
+    without executing its ``try ... finally`` block. Wrapping streaming
+    generators here ensures upstream aiohttp responses and sessions are still
+    closed on pre-first-send client disconnects.
+    """
+
+    def __init__(self, agen, on_close):
+        self._agen = agen
+        self._on_close = on_close
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._agen.__anext__()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._agen.aclose()
+        finally:
+            await self._on_close()
+
+
+class _CloseOnExitStreamingResponse(StreamingResponse):
+    """StreamingResponse that always closes its ``body_iterator`` when ASGI
+    serving exits (including pre-first-send and mid-body disconnects)."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _aclose_iterator(self.body_iterator)
 
 
 async def _read_to_eof(response) -> None:
@@ -142,6 +205,63 @@ async def _probe_status(
         return None, f"{type(e).__name__}: {e}"
 
 
+def _load_poll_interval_secs() -> float:
+    raw = os.environ.get("SGLANG_MINI_LB_LOAD_POLL_INTERVAL_SECS")
+    if raw is None or not raw.strip():
+        return 1.0
+    interval = float(raw)
+    if not (math.isfinite(interval) and interval > 0):
+        raise ValueError(
+            "SGLANG_MINI_LB_LOAD_POLL_INTERVAL_SECS must be finite and > 0, "
+            f"got {raw!r}"
+        )
+    return interval
+
+
+def _estimate_request_tokens(request: dict) -> float:
+    """Cheap event-loop-safe prompt token estimate for LB-side KV accounting.
+
+    Uses exact lengths for ``input_ids`` payloads and a ~4 chars/token estimate
+    for OpenAI ``messages`` / ``prompt`` / ``text`` payloads without calling a
+    tokenizer. Malformed fields safely evaluate to ``0.0``.
+    """
+    input_ids = request.get("input_ids")
+    if isinstance(input_ids, list):
+        if input_ids and isinstance(input_ids[0], list):
+            return float(sum(len(row) for row in input_ids if isinstance(row, list)))
+        return float(len(input_ids))
+
+    messages = request.get("messages")
+    if isinstance(messages, list):
+        chars = 0
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        chars += len(part["text"])
+        return float(max(1, chars // 4)) if chars > 0 else 0.0
+
+    for field in ("prompt", "text"):
+        value = request.get(field)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            return float(max(1, len(value) // 4)) if value else 0.0
+        if isinstance(value, list):
+            if value and isinstance(value[0], int):
+                return float(len(value))
+            if value and isinstance(value[0], list):
+                return float(sum(len(row) for row in value if isinstance(row, list)))
+            chars = sum(len(item) for item in value if isinstance(item, str))
+            return float(max(1, chars // 4)) if chars > 0 else 0.0
+    return 0.0
+
+
 class MiniLoadBalancer:
     """Debug P/D router with opt-in prefill affinity and sampled load placement.
 
@@ -164,16 +284,20 @@ class MiniLoadBalancer:
         self.test_external_dp_routing = router_args.test_external_dp_routing
         self.prefill_dp_size = None
         self.decode_dp_size = None
-        self.affinity_policy = (
-            SessionAffinityPolicy()
-            if router_args.mini_lb_policy == "session_affinity"
-            else None
-        )
+        if router_args.mini_lb_policy == "session_affinity":
+            prefill_pool, decode_pool = build_pools_from_env()
+            self.affinity_policy = SessionAffinityPolicy(
+                prefill_pool=prefill_pool,
+                decode_pool=decode_pool,
+                loads=build_engine_loads_from_env(),
+            )
+        else:
+            self.affinity_policy = None
         self._load_poller = (
             LoadPoller(
                 loads=self.affinity_policy.loads,
                 metric_names=self.affinity_policy.metric_names,
-                interval_secs=1.0,
+                interval_secs=_load_poll_interval_secs(),
                 timeout_secs=5.0,
             )
             if self.affinity_policy is not None
@@ -258,7 +382,13 @@ class MiniLoadBalancer:
                 format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
                 force=True,
             )
-        uvicorn.run(app, host=self.host, port=self.port)
+        timeout_keep_alive = int(os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE", "900"))
+        uvicorn.run(
+            app,
+            host=self.host,
+            port=self.port,
+            timeout_keep_alive=timeout_keep_alive,
+        )
 
     def start_load_polling(self) -> Optional[asyncio.Task]:
         """Poll engine loads only when session affinity is enabled."""
@@ -452,7 +582,14 @@ class MiniLoadBalancer:
 
         return prefill_req, decode_req, d_rank
 
-    def select_pair(self, routing_key=None, room=None):
+    def select_pair(
+        self,
+        routing_key=None,
+        room=None,
+        *,
+        est_tokens: float = 0.0,
+        req_count: float = 1.0,
+    ):
         """Return a random or affinity-selected (prefill, bootstrap port, decode).
 
         Only healthy backends are candidates (see _routable), so session
@@ -466,11 +603,20 @@ class MiniLoadBalancer:
             prefill = prefill_urls[random.randint(0, len(prefill_urls) - 1)]
             decode = decode_urls[random.randint(0, len(decode_urls) - 1)]
         else:
-            decisions = self.affinity_policy.select(
-                prefill_urls=prefill_urls,
-                decode_urls=decode_urls,
-                routing_key=routing_key,
-            )
+            if self.affinity_policy.decode_uses_resident_kv:
+                decisions = self.affinity_policy.select(
+                    prefill_urls=prefill_urls,
+                    decode_urls=decode_urls,
+                    routing_key=routing_key,
+                    est_tokens=est_tokens,
+                    req_count=req_count,
+                )
+            else:
+                decisions = self.affinity_policy.select(
+                    prefill_urls=prefill_urls,
+                    decode_urls=decode_urls,
+                    routing_key=routing_key,
+                )
             for decision in decisions:
                 logger.info(
                     "[MiniLB] routing decision %s",
@@ -479,6 +625,22 @@ class MiniLoadBalancer:
             prefill, decode = (decision.engine for decision in decisions)
         pidx = self.prefill_urls.index(prefill)
         return prefill, self.prefill_bootstrap_ports[pidx], decode
+
+    def acquire_decode_inflight(
+        self, decode_server: str, *, req_count: float, est_tokens: float
+    ) -> Optional[int]:
+        """Track an active request lease on ``decode_server`` until completion."""
+        if self.affinity_policy is None or req_count <= 0.0:
+            return None
+        return self.affinity_policy.loads.acquire_inflight(
+            decode_server, req_count=req_count, est_tokens=est_tokens
+        )
+
+    def release_decode_inflight(self, lease_id: Optional[int]) -> None:
+        """Release a decode in-flight lease tracked by ``acquire_decode_inflight``."""
+        if self.affinity_policy is None or lease_id is None:
+            return
+        self.affinity_policy.loads.release_inflight(lease_id)
 
     def current_role_and_port(self, worker_url):
         """Return (role, bootstrap_port) of a registered server, or (None, None)
@@ -519,7 +681,12 @@ class MiniLoadBalancer:
         self.add_worker(worker_url, new_role, bootstrap_port)
 
     async def generate(
-        self, modified_request, prefill_server, decode_server, endpoint
+        self,
+        modified_request,
+        prefill_server,
+        decode_server,
+        endpoint,
+        headers=None,
     ) -> ORJSONResponse:
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
@@ -533,6 +700,7 @@ class MiniLoadBalancer:
             prefill_req = modified_request
             decode_req = modified_request
 
+        post_kwargs = {"headers": headers} if headers else {}
         async with aiohttp.ClientSession(timeout=self._client_timeout()) as session:
             tasks = [
                 self._engine_request(
@@ -540,12 +708,14 @@ class MiniLoadBalancer:
                     session.post,
                     f"{prefill_server}/{endpoint}",
                     json=prefill_req,
+                    **post_kwargs,
                 ),
                 self._engine_request(
                     decode_server,
                     session.post,
                     f"{decode_server}/{endpoint}",
                     json=decode_req,
+                    **post_kwargs,
                 ),
             ]
 
@@ -591,7 +761,12 @@ class MiniLoadBalancer:
             )
 
     async def generate_stream(
-        self, modified_request, prefill_server, decode_server, endpoint="generate"
+        self,
+        modified_request,
+        prefill_server,
+        decode_server,
+        endpoint="generate",
+        headers=None,
     ):
 
         if self.test_external_dp_routing:
@@ -601,11 +776,17 @@ class MiniLoadBalancer:
 
         session = aiohttp.ClientSession(timeout=self._client_timeout())
         responses = []
+        drain_started = False
 
         async def close_upstreams():
             for response in responses:
                 response.close()
-            await session.close()
+            if not session.closed:
+                await session.close()
+
+        async def close_if_not_draining():
+            if not drain_started:
+                await close_upstreams()
 
         async def drain_prefill_then_close():
             # The decode has answered in full, but the prefill may not have
@@ -628,6 +809,7 @@ class MiniLoadBalancer:
                 await close_upstreams()
 
         async def stream_results():
+            nonlocal drain_started
             completed = False
             upstream = prefill_server
             try:
@@ -682,13 +864,16 @@ class MiniLoadBalancer:
             finally:
                 if completed and responses:
                     _spawn_background(drain_prefill_then_close())
+                    drain_started = True
                 else:
                     await close_upstreams()
 
         # The session and both upstream responses stay open only for an
-        # accepted request, whose stream_results() closes them when the
-        # stream ends; every other exit closes them here.
+        # accepted request, whose _ManagedAsyncStream closes them when the
+        # stream ends or is closed before first yield; every other exit closes
+        # them here.
         streaming = False
+        post_kwargs = {"headers": headers} if headers else {}
         try:
             # Both servers answer the headers before any token is produced, so
             # a request either server rejects is known here, before the
@@ -699,12 +884,14 @@ class MiniLoadBalancer:
                     session.post,
                     f"{prefill_server}/{endpoint}",
                     json=modified_request,
+                    **post_kwargs,
                 ),
                 self._engine_request(
                     decode_server,
                     session.post,
                     f"{decode_server}/{endpoint}",
                     json=modified_request,
+                    **post_kwargs,
                 ),
             )
             responses.extend((prefill_response, decode_response))
@@ -717,8 +904,8 @@ class MiniLoadBalancer:
                         media_type=response.content_type,
                     )
             streaming = True
-            return StreamingResponse(
-                stream_results(),
+            return _CloseOnExitStreamingResponse(
+                _ManagedAsyncStream(stream_results(), close_if_not_draining),
                 media_type="text/event-stream",
             )
         finally:
@@ -965,17 +1152,100 @@ async def get_model_info():
     return await _get_model_info_impl()
 
 
+def _normalize_header_value(value: Optional[str]) -> Optional[str]:
+    """Treat FastAPI Header() sentinel defaults as None when handlers are called directly."""
+    return value if isinstance(value, str) else None
+
+
+def _build_forward_headers(
+    x_routing_key: Optional[str], x_correlation_id: Optional[str]
+) -> Optional[Dict[str, str]]:
+    x_routing_key = _normalize_header_value(x_routing_key)
+    x_correlation_id = _normalize_header_value(x_correlation_id)
+    headers: Dict[str, str] = {}
+    if x_correlation_id is not None:
+        headers["X-Correlation-ID"] = x_correlation_id
+    if x_routing_key is not None:
+        headers["X-Routing-Key"] = x_routing_key
+    return headers or None
+
+
 @app.post("/generate")
 async def handle_generate_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    x_correlation_id: Optional[str] = Header(default=None),
 ):
-    return await _forward_to_backend(request_data, "generate", x_routing_key)
+    x_routing_key = _normalize_header_value(x_routing_key)
+    x_correlation_id = _normalize_header_value(x_correlation_id)
+    return await _forward_to_backend(
+        request_data,
+        "generate",
+        x_routing_key or x_correlation_id,
+        headers=_build_forward_headers(x_routing_key, x_correlation_id),
+    )
+
+
+class _LeaseTrackedStreamingResponse(StreamingResponse):
+    """StreamingResponse that closes its upstream iterator and releases its
+    decode inflight lease exactly once whether consumed via ASGI ``__call__``
+    or directly via ``body_iterator``, including pre-first-send disconnects,
+    send failures, and cancellation during upstream iterator closure."""
+
+    def __init__(self, inner: StreamingResponse, on_close):
+        self._orig_iterator = inner.body_iterator
+        self._on_close = on_close
+        self._released = False
+        self._upstream_closed = False
+        super().__init__(
+            content=_ManagedAsyncStream(
+                self._tracked_iterator(), self._close_upstream_and_release
+            ),
+            status_code=inner.status_code,
+            media_type=inner.media_type,
+            background=inner.background,
+        )
+        self.raw_headers = list(inner.raw_headers)
+
+    def _release_once(self) -> None:
+        if not self._released:
+            self._released = True
+            self._on_close()
+
+    async def _close_upstream_and_release(self) -> None:
+        try:
+            if not self._upstream_closed:
+                self._upstream_closed = True
+                await _aclose_iterator(self._orig_iterator)
+        finally:
+            self._release_once()
+
+    async def _tracked_iterator(self):
+        try:
+            async for chunk in self._orig_iterator:
+                yield chunk
+        finally:
+            await self._close_upstream_and_release()
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await _aclose_iterator(self.body_iterator)
+            finally:
+                self._release_once()
 
 
 async def _forward_to_backend(
-    request_data: dict, endpoint_name: str, routing_key: Optional[str]
+    request_data: dict,
+    endpoint_name: str,
+    routing_key: Optional[str],
+    headers: Optional[Dict[str, str]] = None,
 ):
     batch_size = _get_request_batch_size(request_data)
+    req_count = float(batch_size if batch_size is not None else 1)
+    est_tokens = _estimate_request_tokens(request_data)
     bootstrap_rooms = [
         _generate_bootstrap_room()
         for _ in range(batch_size if batch_size is not None else 1)
@@ -984,6 +1254,8 @@ async def _forward_to_backend(
         prefill_server, bootstrap_port, decode_server = lb.select_pair(
             routing_key=routing_key,
             room=bootstrap_rooms[0] if bootstrap_rooms else None,
+            est_tokens=est_tokens,
+            req_count=req_count,
         )
     except EngineOverloaded as error:
         logger.warning(f"[MiniLB] POST /{endpoint_name} failed: {error}")
@@ -991,6 +1263,14 @@ async def _forward_to_backend(
             content={"error": {"message": str(error)}},
             status_code=HTTPStatus.TOO_MANY_REQUESTS,
         )
+
+    # Acquire immediately after select_pair() (no intervening await) so the
+    # very next request observes this active decode context across the full
+    # prefill + KV transfer + decode lifetime.
+    decode_lease = lb.acquire_decode_inflight(
+        decode_server, req_count=req_count, est_tokens=est_tokens
+    )
+    lease_handed_off = False
 
     parsed_url = urllib.parse.urlparse(prefill_server)
     hostname = maybe_wrap_ipv6_address(parsed_url.hostname)
@@ -1012,29 +1292,65 @@ async def _forward_to_backend(
     )
     forward = lb.generate_stream if request_data.get("stream", False) else lb.generate
     try:
-        return await forward(
-            modified_request, prefill_server, decode_server, endpoint=endpoint_name
-        )
+        if headers:
+            response = await forward(
+                modified_request,
+                prefill_server,
+                decode_server,
+                endpoint=endpoint_name,
+                headers=headers,
+            )
+        else:
+            response = await forward(
+                modified_request, prefill_server, decode_server, endpoint=endpoint_name
+            )
+        if isinstance(response, StreamingResponse) and decode_lease is not None:
+            response = _LeaseTrackedStreamingResponse(
+                response, lambda: lb.release_decode_inflight(decode_lease)
+            )
+            lease_handed_off = True
+        return response
     except _UpstreamConnectionError as error:
         logger.warning("[MiniLB] upstream unreachable: %s", error)
         return ORJSONResponse(
             content={"error": {"message": f"upstream unreachable: {error}"}},
             status_code=HTTPStatus.BAD_GATEWAY,
         )
+    finally:
+        if decode_lease is not None and not lease_handed_off:
+            lb.release_decode_inflight(decode_lease)
 
 
 @app.post("/v1/chat/completions")
 async def handle_chat_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    x_correlation_id: Optional[str] = Header(default=None),
 ):
-    return await _forward_to_backend(request_data, "v1/chat/completions", x_routing_key)
+    x_routing_key = _normalize_header_value(x_routing_key)
+    x_correlation_id = _normalize_header_value(x_correlation_id)
+    return await _forward_to_backend(
+        request_data,
+        "v1/chat/completions",
+        x_routing_key or x_correlation_id,
+        headers=_build_forward_headers(x_routing_key, x_correlation_id),
+    )
 
 
 @app.post("/v1/completions")
 async def handle_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    x_correlation_id: Optional[str] = Header(default=None),
 ):
-    return await _forward_to_backend(request_data, "v1/completions", x_routing_key)
+    x_routing_key = _normalize_header_value(x_routing_key)
+    x_correlation_id = _normalize_header_value(x_correlation_id)
+    return await _forward_to_backend(
+        request_data,
+        "v1/completions",
+        x_routing_key or x_correlation_id,
+        headers=_build_forward_headers(x_routing_key, x_correlation_id),
+    )
 
 
 def _generate_bootstrap_room():
