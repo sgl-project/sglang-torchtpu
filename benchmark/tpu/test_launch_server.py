@@ -223,6 +223,62 @@ class TestRuntimeEnvironment(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     get_config(concurrency, mode=mode, mk_prefill=True)
 
+    def test_agentx_megakernel_pd_modes(self):
+        """MUSE_PD_PREFILL_TP8=1: TP8 megakernel engines on both hosts over plain Raiden."""
+        import os
+        from unittest import mock
+
+        from benchmark.tpu.recipe.configs.muse_spark.agentic import (
+            GOLDEN_AL,
+            get_config,
+        )
+
+        with mock.patch.dict(os.environ, {"MUSE_PD_PREFILL_TP8": "1"}):
+            prefill, decode = (get_config(24, mode=m) for m in ("prefill", "decode"))
+            # The mixed engine is untouched by the switch.
+            self.assertNotIn("disaggregation_mode", get_config(24)["server_args"])
+            with mock.patch.dict(os.environ, {"MUSE_PD_PREFILL": "sptp"}):
+                sptp = get_config(24, mode="prefill")
+            with mock.patch.dict(os.environ, {"MUSE_PD_PROFILE": "8:8:128"}):
+                wide = get_config(24, mode="decode")
+            with mock.patch.dict(os.environ, {"MUSE_PD_PROFILE": "8:5:64"}):
+                with self.assertRaises(ValueError):
+                    get_config(24, mode="decode")
+        for config, mode in ((prefill, "prefill"), (decode, "decode")):
+            args, env = config["server_args"], config["runtime_env"]
+            self.assertEqual(args["disaggregation_mode"], mode)
+            self.assertEqual(args["tp_size"], 8)
+            self.assertNotIn("pp_size", args)
+            self.assertEqual(env["SGLANG_TPU_MUSE_MEGAKERNEL"], "1")
+            self.assertEqual(env["SGLANG_LAUNCHER_RANK"], "0")
+            # No pipeline producer on either side.
+            self.assertNotIn("SGLANG_RAIDEN_PIPELINE_TRANSFER", env)
+            # 16 requests verifying 4 tokens: 64 rows on the tuned plan's switches.
+            self.assertEqual(args["max_running_requests"], 16)
+            self.assertEqual(args["speculative_num_draft_tokens"], 4)
+            self.assertEqual(env["SGLANG_SIMULATE_ACC_LEN"], GOLDEN_AL[4])
+            self.assertEqual(env["SGLANG_TPU_MUSE_MK_MAX_ROWS"], "64")
+            self.assertEqual(env["SGLANG_TPU_MUSE_MK_OPT"], "1")
+            self.assertEqual(env["SGLANG_TPU_MUSE_MK_QBLOCK"], "256")
+            self.assertEqual(config["group"], {"hosts": 1})
+        # prefill/spep: whole experts per rank on the EP weight layout.
+        self.assertEqual(prefill["server_args"]["ep_size"], 8)
+        self.assertEqual(prefill["runtime_env"]["SGLANG_TPU_MUSE_MOE_MODE"], "ep")
+        self.assertEqual(prefill["runtime_env"]["SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT"], "1")
+        self.assertEqual(prefill["runtime_env"]["SGLANG_TPU_MUSE_MK_PREFILL_SP"], "1")
+        self.assertEqual(prefill["server_args"]["chunked_prefill_size"], 8192)
+        # prefill/sptp keeps the TP layout.
+        self.assertEqual(sptp["server_args"]["ep_size"], 1)
+        self.assertNotIn("SGLANG_TPU_MUSE_MOE_MODE", sptp["runtime_env"])
+        self.assertEqual(sptp["runtime_env"]["SGLANG_TPU_MUSE_MK_PREFILL_SP"], "1")
+        # The decode keeps its radix tree for HiCache.
+        self.assertTrue(decode["server_args"]["disaggregation_decode_enable_radix_cache"])
+        self.assertEqual(decode["runtime_env"]["SGLANG_TPU_MUSE_MK_EXPERT_GROUP"], "15")
+        # Another profile: 8 requests verifying 8 tokens.
+        self.assertEqual(wide["server_args"]["speculative_num_draft_tokens"], 8)
+        self.assertEqual(wide["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"], GOLDEN_AL[8])
+        self.assertEqual(wide["server_args"]["tpu_compile_bs"], list(range(1, 9)))
+
 
 if __name__ == "__main__":
     unittest.main()
