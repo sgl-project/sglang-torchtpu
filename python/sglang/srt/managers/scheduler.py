@@ -105,6 +105,7 @@ from sglang.srt.disaggregation.decode import (
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
 )
+from sglang.srt.disaggregation.dram_offload_diag import log_dram_offload_diag
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -2349,6 +2350,7 @@ class Scheduler(
     def increment_scheduler_iterations(self) -> None:
         if get_observability().enable_metrics:
             self.metrics_collector.increment_scheduler_iterations()
+        log_dram_offload_diag(self)
 
     @DynamicGradMode()
     def event_loop_normal(self):
