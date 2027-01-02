@@ -17,7 +17,7 @@
 # SGLang changes: packed SMEM metadata and packed KDA weights operands, the
 # decode/verify compact path (no f32 copy, no row padding), the batch
 # padding to lcm(packing, INVERT_BLOCK), and the KDA decode call's VMEM limit
-# sized to its tile with its HBM operands pinned (v7).
+# sized to its tile and its HBM operands pinned (see call_kernel) on v7.
 # Synced with vllm-project/vllm-torchtpu#1927 (split state in/out windows)
 # and #1999 (VMEM-sized decode and prefill tiles for GDN and KDA).
 
@@ -842,23 +842,34 @@ def fused_conv1d_gdn(
 
         if in_act is None and zero_initialize_out:
             in_act = jnp.zeros_like(out_shape)
-        # The kernel DMAs its activations and states from / to HBM. With VMEM
-        # left free (see decode_call_vmem_limit_bytes), XLA may place small
-        # ones in VMEM, where the pipeline's copies become vector load/store
-        # loops on the core; pin them, as sconv_wrapper does.
-        pin = (
+        # With VMEM left free (see decode_call_vmem_limit_bytes), XLA may place
+        # small HBM operands in VMEM. The state pools stay pinned. The
+        # activations (and the aliased output) are left to XLA for small
+        # batches: their producers then skip the HBM round trip, while the
+        # pipeline's copies from VMEM become vector load/store loops (Mosaic is
+        # given the operands' memory space) whose cost grows with the rows;
+        # past DECODE_VMEM_OPERAND_MAX_ROWS the loops cost more, so pin them
+        # there too, as sconv_wrapper does.
+        pin_states = (
             decode_call_vmem_limit_bytes < decode_vmem_limit_bytes
             and mode != config.GDNMode.PER_SEQ
+        )
+        pin = (
+            pin_states
+            and padded_batch_size > config.GDNConfig.DECODE_VMEM_OPERAND_MAX_ROWS
         )
         act_inputs = (qkv, b, a)
         if pin:
             act_inputs = tuple(
                 pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in act_inputs
             )
+        if pin_states:
             in_conv_state, in_recurrent_state = (
                 pltpu.with_memory_space_constraint(x, pltpu.HBM)
                 for x in (in_conv_state, in_recurrent_state)
             )
+        if in_act is None and pin:
+            out_shape = pltpu.HBM(shape=out_shape.shape, dtype=out_shape.dtype)
         if in_act is not None:
             if pin:
                 in_act = pltpu.with_memory_space_constraint(in_act, pltpu.HBM)

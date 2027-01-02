@@ -291,6 +291,11 @@ class GDNConfig:
     # VMEM a decode / verify call reserves beyond its tile's estimate, for
     # Mosaic's internal scratch; the rest stays free for XLA's prefetches.
     DECODE_VMEM_HEADROOM_BYTES: ClassVar[int] = 8 * 1024 * 1024
+    # Most rows a lowered-limit decode call lets XLA keep its activation
+    # operands in VMEM for. Measured on tpu7x with 8 KDA heads of 128 per rank
+    # (3072-wide qkv rows): faster up to 64 rows, even at 96, slower from 128;
+    # wider rows would move the break-even down.
+    DECODE_VMEM_OPERAND_MAX_ROWS: ClassVar[int] = 64
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
     @classmethod
