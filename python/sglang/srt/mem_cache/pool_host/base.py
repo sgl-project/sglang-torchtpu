@@ -86,6 +86,11 @@ def prepare_page_unified_write_back_staging(
 _host_memory_budget: ContextVar[Optional[tuple[int, int]]] = ContextVar(
     "hicache_host_memory_budget", default=None
 )
+# (this rank's need, the need of every rank on its host) while the ranks of a
+# host split its budget by need; None splits it equally.
+_host_budget_share: ContextVar[Optional[tuple[int, int]]] = ContextVar(
+    "hicache_host_budget_share", default=None
+)
 
 
 def uses_shared_host_layout(host_pool: object) -> TypeGuard[HostKVCache]:
@@ -122,6 +127,26 @@ def host_memory_budget_scope(budget: Union[int, tuple[int, int]]):
         yield
     finally:
         _host_memory_budget.reset(token)
+
+
+@contextmanager
+def host_budget_share_scope(need: int, host_need: int):
+    """Give this rank ``need / host_need`` of the host budget, not an equal part.
+
+    Ranks that build different pools need different amounts: ``need`` is this
+    rank's bytes and ``host_need`` the bytes of every rank on its host. Equal
+    needs reproduce the equal split exactly.
+    """
+    if not 0 < need <= host_need:
+        raise ValueError(
+            f"A rank's host need must be positive and within its host's, got "
+            f"{need} of {host_need} bytes."
+        )
+    token = _host_budget_share.set((need, host_need))
+    try:
+        yield
+    finally:
+        _host_budget_share.reset(token)
 
 
 def ranks_per_host() -> int:
@@ -206,8 +231,9 @@ def host_memory_budget_plain_hugetlb(
     """The (plain RAM, hugetlb pool) bytes this rank may claim for HiCache.
 
     Bound machine availability by the visible cgroup limits before splitting
-    among local ranks. Independent engines with separate container budgets
-    therefore size against their own remaining allowance.
+    among local ranks: equally, or by need inside ``host_budget_share_scope``.
+    Independent engines with separate container budgets therefore size against
+    their own remaining allowance.
     Auto-sizing requires successful cgroup discovery; explicit pool sizing
     can fall back to checking host availability when discovery fails.
     The pool is credited only when ``allocator`` (an instance, or its class
@@ -228,6 +254,10 @@ def host_memory_budget_plain_hugetlb(
             if free_hugetlb_bytes is None
             else free_hugetlb_bytes
         )
+    share = _host_budget_share.get()
+    if share is not None:
+        need, host_need = share
+        return plain * need // host_need, pool * need // host_need
     ranks = ranks_per_host()
     return plain // ranks, pool // ranks
 
