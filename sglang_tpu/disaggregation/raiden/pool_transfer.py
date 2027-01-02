@@ -24,7 +24,12 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
-from sglang_tpu.disaggregation.raiden import pool_ring_engine, pool_side_engine
+from sglang_tpu.disaggregation.raiden import (
+    copy_bound,
+    landing_log,
+    pool_ring_engine,
+    pool_side_engine,
+)
 from sglang_tpu.disaggregation.raiden.common import (
     _NULL_CONTEXT,
     is_profiler_enabled,
@@ -81,6 +86,11 @@ _MISSING_REGISTRATION = "Missing producer block registration"
 _EARLY_COMPLETION = "Only an empty producer registration may complete before"
 # tpu-sync plans at most 2**20 copies per transfer (pages x pools x consumer ranks).
 _TPU_SYNC_MAX_TRANSFER_COPIES = 1 << 20
+# Pieces of one room's closing transfer a decode keeps in flight: the parts
+# cut from it (copy_bound) in order, then the transfer itself. Each is seated
+# in a staging slot of its own and lands on the chips as one copy, so a long
+# request would otherwise take every slot and land its pieces together.
+_ROOM_TRANSFERS_IN_FLIGHT = 1
 
 
 def _pool(tag: str, tensor, *, index: int, region: str) -> dict:
@@ -712,6 +722,9 @@ class RaidenPoolTransfer:
         """Early-part and stage-group configuration and state, both off by default."""
         self.early_parts = envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.get()
         self.part_min_pages = max(1, envs.SGLANG_RAIDEN_PIPELINE_PART_PAGES.get())
+        # A producer's own limit on the pages of one transfer, 0 for none. The
+        # limit that applies by default is the one a room's decode names
+        # (_transfer_page_cap).
         self.max_transfer_pages = 0
         self.stage_parts = (
             envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS.get() and self.producer
@@ -1237,12 +1250,17 @@ class RaidenPoolTransfer:
             state["pending"] = None
             self._reply_part(room, self._add_part(state, p_start, p_blocks))
 
-    def _add_part(self, state: dict, start: int, pages: list[int]) -> dict:
-        """Append the part of ``pages``, the room's pages from ``start`` on."""
+    def _add_part(
+        self, state: dict, start: int, pages: list[int], *, cut: bool = False
+    ) -> dict:
+        """Append the part of ``pages``, the room's pages from ``start`` on;
+        ``cut`` for one cut from the closing transfer (_cap_closing), which
+        the decode takes in its turn (_start_parts)."""
         part = dict(
             index=len(state["parts"]),
             start=start,
             full=pages,
+            cut=cut,
             registered=False,
             replied=set(),
             done=False,
@@ -1253,38 +1271,45 @@ class RaidenPoolTransfer:
         return part
 
     def _transfer_page_cap(self, room) -> int:
-        """Maximum pages per transfer part so one transfer stays within
-        tpu-sync's 2**20 copy-plan limit (pages x pools x consumer ranks).
-        Returns 0 if consumer metadata has not arrived yet."""
+        """Maximum pages per transfer part: what the room's consumers take in
+        one copy (copy_bound, named in their requests), this producer's own
+        limit if it has one, and tpu-sync's 2**20 copy-plan limit (pages x
+        pools x consumer ranks), in whole page stripes. Returns 0 if consumer
+        metadata has not arrived yet."""
         replies = self.replies.get(room)
-        max_stripe = (
-            max((int(v) for v in self._dst_page_stripes(room).values()), default=1)
-            if replies
-            else 1
+        if not replies:
+            return 0
+        max_stripe = max(
+            (int(v) for v in self._dst_page_stripes(room).values()), default=1
         )
-        if self.max_transfer_pages > 0:
-            cap = self.max_transfer_pages
-        else:
-            if not replies:
-                return 0
-            dst_attn_tp = max(
-                (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
-                default=1,
+        dst_attn_tp = max(
+            (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
+            default=1,
+        )
+        pool_count = max(
+            (int(meta.get("pool_count") or 0) for meta in replies.values()),
+            default=0,
+        ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
+        copies_per_page = max(1, pool_count * dst_attn_tp)
+        cap = max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        named = {int(meta.get("max_transfer_pages") or 0) for meta in replies.values()}
+        if len(named) > 1:
+            raise ValueError(
+                f"Raiden pipeline consumers of room {room} disagree on the pages "
+                "of one transfer"
             )
-            pool_count = max(
-                (int(meta.get("pool_count") or 0) for meta in replies.values()),
-                default=0,
-            ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
-            copies_per_page = max(1, pool_count * dst_attn_tp)
-            cap = max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        for limit in (*named, self.max_transfer_pages):
+            if limit > 0:
+                cap = min(cap, limit)
         if max_stripe > 1:
             cap = max(max_stripe, (cap // max_stripe) * max_stripe)
         return cap
 
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
-        page cap as sequential parts of that many pages. Hold the manager's
-        state lock."""
+        page cap as parts of that many pages, in the order of the pages; the
+        decode takes them one after another (_start_parts). Hold the
+        manager's state lock."""
         cap = self._transfer_page_cap(room)
         offered = self.early.get(room, {}).get("offered", 0)
         if not cap or self.stripe is not None or len(full) - offered <= cap:
@@ -1294,7 +1319,7 @@ class RaidenPoolTransfer:
         state["pending"] = None
         while len(full) - state["offered"] > cap:
             start = state["offered"]
-            self._add_part(state, start, full[start : start + cap])
+            self._add_part(state, start, full[start : start + cap], cut=True)
 
     def _prefix_pages(self, room) -> int:
         """Pages of the request the decode already holds (its radix cache).
@@ -1641,7 +1666,10 @@ class RaidenPoolTransfer:
                 # empty registration is left to the controller (_poll_producer).
                 part["done"] = True
         payload = self._source_metadata(
-            part=part["index"], start=part["start"], full=len(part["full"])
+            part=part["index"],
+            start=part["start"],
+            full=len(part["full"]),
+            **({"cut": True} if part["cut"] else {}),
         )
         self._announce(room, part, payload, b"", "replied")
 
@@ -2054,6 +2082,7 @@ class RaidenPoolTransfer:
                 **(dict(page_stripes=page_stripes) if page_stripes else {}),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
+                max_transfer_pages=self._copy_pages(),
                 **pool_ring_engine.consumer_fields(self),
             )
         ).encode()
@@ -2068,6 +2097,16 @@ class RaidenPoolTransfer:
                     consumer,
                 ],
             )
+
+    def _copy_pages(self) -> int:
+        """Prefill pages this decode rank takes in one transfer: one copy onto
+        its chips (copy_bound). Of a pool whose pages are striped across the
+        ranks, one page in ``stripes`` lands here."""
+        page_bytes = sum(
+            slot_host_bytes([tensor], 1) / int(pool.get("stripes", 1))
+            for pool, tensor in zip(self.pools, self.tensors)
+        )
+        return copy_bound.copy_pages(page_bytes)
 
     def on_message(self, msg):
         mgr = self.manager
@@ -2206,6 +2245,12 @@ class RaidenPoolTransfer:
                 return True
             if time.monotonic() < request.next_attempt:
                 return False
+            if not all(
+                part["done"] for part in request.parts.values() if self._is_cut(part)
+            ):
+                # The parts cut from the closing transfer land before it,
+                # _ROOM_TRANSFERS_IN_FLIGHT at a time.
+                return False
             sources, args, twin, ring = self._plan_closing(room, request)
             reason = pool_side_engine.unplaceable(self, args, twin)
             if reason is not None:
@@ -2222,6 +2267,8 @@ class RaidenPoolTransfer:
                                 str(mgr.pp_size).encode(),
                             ],
                         )
+                if room not in self.done_recv:
+                    self._count_room_landed(room, closing=False)
                 self.done_recv.add(room)
                 return True
             paired = twin is not None or ring is not None
@@ -2359,10 +2406,30 @@ class RaidenPoolTransfer:
         if waiting == room or (isinstance(waiting, tuple) and waiting[0] == room):
             self.admission.forget(waiting)
 
+    @staticmethod
+    def _is_cut(part: dict) -> bool:
+        """Whether the stages cut this part from the room's closing transfer
+        (_cap_closing): such parts and the closing transfer are one transfer
+        in pieces, which this decode takes one after another. An early part
+        overlaps the prefill and starts as soon as it is announced."""
+        return any(meta.get("cut") for meta in part["sources"].values())
+
+    @staticmethod
+    def _in_flight(part: dict) -> bool:
+        """Whether a part this rank started has yet to settle."""
+        return (part["future"] is not None or part["accepted"]) and not part["done"]
+
     def _start_parts(self, room, request) -> bool:
-        """Start every early part all stages have announced. False only when
-        staging admission has to be retried."""
+        """Start the parts all stages have announced: an early part at once,
+        the parts cut from the closing transfer in order and at most
+        _ROOM_TRANSFERS_IN_FLIGHT at a time, a later one waiting for one in
+        flight to land. False only when staging admission has to be retried."""
         mgr = self.manager
+        in_flight = sum(
+            self._in_flight(part)
+            for part in request.parts.values()
+            if self._is_cut(part)
+        )
         for index in sorted(request.parts):
             part = request.parts[index]
             if part["accepted"] or part["future"] is not None:
@@ -2373,6 +2440,9 @@ class RaidenPoolTransfer:
                 continue
             if set(part["sources"]) != request.ranks:
                 continue
+            if self._is_cut(part) and in_flight >= _ROOM_TRANSFERS_IN_FLIGHT:
+                # Cut parts follow the early ones, so every later part waits too.
+                break
             if time.monotonic() < part["next_attempt"]:
                 continue
             sources = [part["sources"][rank] for rank in sorted(request.ranks)]
@@ -2385,6 +2455,7 @@ class RaidenPoolTransfer:
             start, count = geometries.pop()
             if not self._admit(room, request, ("p", index)):
                 return False
+            in_flight += self._is_cut(part)
             if mgr.attn_tp_rank != 0:
                 part["accepted"] = True
                 continue
@@ -2645,7 +2716,11 @@ class RaidenPoolTransfer:
             self.admission.forget((room, "g", group))
 
     def _part_landed(self, room: int, index: int, *, failed: bool = False) -> None:
-        """An early part's transfer settled natively: it landed, or failed."""
+        """An early part's transfer settled natively: it landed, or failed.
+
+        The decode takes a room's transfers one after another, so a landing
+        restarts the room's clocks on both sides: each transfer has the native
+        deadline from the landing before it, not from the room's first."""
         if self.producer:
             parts = self.early.get(room, {}).get("parts", [])
             if index < len(parts) and not parts[index]["done"]:
@@ -2653,6 +2728,8 @@ class RaidenPoolTransfer:
                 self.client.complete_request_blocks(
                     part_req_id(room, index), part_uuid(room, index), self.unit
                 )
+                if not failed:
+                    self._renew_expiry(room)
             return
         request = self.receives.get(room)
         if request is not None:
@@ -2660,10 +2737,26 @@ class RaidenPoolTransfer:
             state = request.parts.setdefault(index, _new_transfer_state())
             state["armed_until"] = 0.0
             if not failed:
+                if not state["done"] and self._counts_landings():
+                    landing_log.COUNTERS.transfer(self._source_pages(state["sources"]))
                 state["done"] = True
+                request.deadline = max(
+                    request.deadline, time.monotonic() + self.manager._timeout_s
+                )
             self._release_admission(room, request, ("p", index))
             # Landed before this rank admitted it: it no longer waits in line.
             self.admission.forget((room, "p", index))
+
+    def _renew_expiry(self, room) -> None:
+        """Give the room's transfers the decode has yet to claim, its
+        remaining parts and its closing transfer, a full deadline from now."""
+        expires = time.monotonic() + self.manager._timeout_s
+        for part in self.early.get(room, {}).get("parts", []):
+            if not part["done"]:
+                part["expires"] = expires
+        item = self.sent.get(room)
+        if item is not None:
+            item["expires"] = expires
 
     def _settle_coordination(self, room, request) -> None:
         """Take a finished coordinate_transfer. A registration the producer has
@@ -2771,7 +2864,30 @@ class RaidenPoolTransfer:
             for room in list(self.cleared):
                 if not self.active(room):
                     self._forget(room)
+        if self._counts_landings():
+            landing_log.COUNTERS.log(producer=self.producer)
         return sent_rooms, received_rooms, failed_rooms
+
+    def _counts_landings(self) -> bool:
+        """Whether this worker keeps the landing counters and writes their
+        line (landing_log): rank 0 of a decode, and of the first stage."""
+        mgr = self.manager
+        return mgr.attn_tp_rank == 0 and (not self.producer or mgr.pp_rank == 0)
+
+    @staticmethod
+    def _source_pages(sources: dict) -> int:
+        """Pages of the transfer the stages announced with ``sources``."""
+        return int(next(iter(sources.values()), {}).get("full", 0))
+
+    def _count_room_landed(self, room, *, closing: bool) -> None:
+        """Count a room whose KV landed, with its closing transfer or, when
+        that had nothing left to move, without one."""
+        request = self.receives.get(room)
+        if request is None or not self._counts_landings():
+            return
+        if closing:
+            landing_log.COUNTERS.transfer(self._source_pages(request.sources))
+        landing_log.COUNTERS.room(len(request.parts) + closing)
 
     def _record_native_status(self, sent, received, failed) -> None:
         mgr = self.manager
@@ -2779,6 +2895,8 @@ class RaidenPoolTransfer:
             for t in transfers:
                 room, key = parse_req_id(mgr._norm_req_id(t.req_id))
                 if key is None:
+                    if done is self.done_recv and room not in done:
+                        self._count_room_landed(room, closing=True)
                     done.add(room)
                     if room in self.receives:
                         self.receives[room].armed_until = 0.0
@@ -2806,6 +2924,9 @@ class RaidenPoolTransfer:
             if entry["done"] and entry["aux"] is not None:
                 self.done_send.add(room)
         for room in (self.done_send | self.failed) - self.retired:
+            if room in self.sent and room in self.done_send and self._counts_landings():
+                parts = self.early.get(room, {}).get("parts", [])
+                landing_log.COUNTERS.closing(sum(part["cut"] for part in parts))
             if room in self.sent:
                 # An empty registration is left to the controller: completing
                 # it could come before the decode claims the transfer.

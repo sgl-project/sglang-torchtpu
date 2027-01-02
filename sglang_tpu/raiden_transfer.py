@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, List, Literal
 
 from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.utils.network import get_free_port
+from sglang_tpu.disaggregation.raiden import copy_bound, landing_log
 from sglang_tpu.disaggregation.raiden.common import PORTS_PER_RANK
 from sglang_tpu.envs import envs
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, page_major_tensors
@@ -103,6 +106,51 @@ class RaidenFutureEvent:
         return None
 
 
+class PiecewiseEvent:
+    """One completion surface for a copy issued as consecutive pieces, one in
+    flight at a time.
+
+    ``issue(i)`` starts piece ``i`` and returns its event. The first piece
+    starts here; each later one is started by the poll, or the blocking wait,
+    that finds the piece before it landed. So the event is ready only once the
+    last piece has landed, and whatever a single copy's event gates (a restored
+    request joining the batch) stays gated until then. Each piece has the DMA
+    deadline from its own issue, and a piece's error raises at that poll.
+    """
+
+    def __init__(self, issue: Callable[[int], Any], count: int):
+        assert count >= 1
+        self._issue = issue
+        self._count = count
+        self._started = 1
+        # A poll and a blocking flush may come from different threads.
+        self._lock = threading.Lock()
+        self._event = issue(0)
+
+    def query(self) -> bool:
+        with self._lock:
+            while self._event.query():
+                if self._started == self._count:
+                    return True
+                self._event = self._issue(self._started)
+                self._started += 1
+            return False
+
+    def synchronize(self) -> None:
+        with self._lock:
+            self._event.synchronize()
+            while self._started < self._count:
+                self._event = self._issue(self._started)
+                self._started += 1
+                self._event.synchronize()
+
+    def record(self, *args, **kwargs) -> None:
+        """Event-API no-op."""
+
+    def wait(self, *args, **kwargs) -> None:
+        """Event-API no-op."""
+
+
 # Above every rank's Raiden KV port block on the node (PORTS_PER_RANK ports
 # per worker, well under 64 workers).
 HOST_POOL_CONTROL_PORT_OFFSET = PORTS_PER_RANK * 64
@@ -146,6 +194,9 @@ class RaidenKVTransfer:
     dereference freed buffers (segfault). We retain it on ``self``.
     """
 
+    # Pages per piece of a load, 0 for the whole load as one copy.
+    _load_piece_pages = 0
+
     def __init__(
         self,
         device_pool: TpuFusedMHATokenToKVPool,
@@ -160,6 +211,9 @@ class RaidenKVTransfer:
         tensors = [
             t for pool in (device_pool, *draft_pools) for t in page_major_tensors(pool)
         ]
+        # A decode behind a pipeline prefill restores a long prefix in pieces.
+        page_bytes = sum(t.nbytes // t.shape[0] for t in tensors)
+        self._load_piece_pages = copy_bound.decode_restore_pages(page_bytes)
         self.layer_num = len(tensors)
         self._device_tensors = [[t] for t in tensors]
         self._host_transfers: dict[str, HostTransferStatus | None] = {}
@@ -228,10 +282,14 @@ class RaidenKVTransfer:
                     f"(tried {tried}); check what listens on them"
                 )
         logger.info(
-            "Raiden KV transfer ready: %d tensors, %d host pages, %.2f MiB per page",
+            "Raiden KV transfer ready: %d tensors, %d host pages, %.2f MiB per page, "
+            "loads in %s",
             self.layer_num,
             num_host_pages,
-            sum(t.nbytes // t.shape[0] for t in tensors) / 2**20,
+            page_bytes / 2**20,
+            f"pieces of {self._load_piece_pages} pages"
+            if self._load_piece_pages
+            else "one copy",
         )
 
     def backup(
@@ -255,14 +313,32 @@ class RaidenKVTransfer:
 
     def load(
         self, host_page_ids: List[int], device_page_ids: List[int]
-    ) -> RaidenFutureEvent:
-        """Host->device (H2D): load host pages back into the fused KV buffer."""
+    ) -> RaidenFutureEvent | PiecewiseEvent:
+        """Host->device (H2D): load host pages back into the fused KV buffer.
+
+        A load longer than ``_load_piece_pages`` goes as pieces of that many
+        pages, in the order given and one in flight at a time; its event is
+        ready once the last has landed (PiecewiseEvent)."""
         n = len(host_page_ids)
         assert n == len(device_page_ids)
         if n == 0 or self._mgr is None:
             return NOOP_EVENT
-        fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
-        return RaidenFutureEvent(fut)
+        piece = self._load_piece_pages
+        landing_log.COUNTERS.restore(n, piece if piece > 0 else n)
+        if piece <= 0 or n <= piece:
+            fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
+            return RaidenFutureEvent(fut)
+        # The caller's lists may change before a later piece is issued.
+        host, device = list(host_page_ids), list(device_page_ids)
+
+        def issue(index: int) -> RaidenFutureEvent:
+            lo = index * piece
+            hi = min(n, lo + piece)
+            return RaidenFutureEvent(
+                self._mgr.h2d(host[lo:hi], device[lo:hi], [1] * (hi - lo))
+            )
+
+        return PiecewiseEvent(issue, -(-n // piece))
 
     def host_control_address(self, local_ip: str) -> str:
         """Reachable pull-serve endpoint, distinct from the block data port."""
