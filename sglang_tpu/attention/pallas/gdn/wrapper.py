@@ -15,7 +15,7 @@
 # Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
 # Source: src/vllm_torchtpu/kernels/gdn/v3/wrapper.py
 # SGLang changes: packed SMEM metadata and packed KDA weights operands, the
-# plain-decode compact path (no f32 copy, no row padding), and the batch
+# decode/verify compact path (no f32 copy, no row padding), and the batch
 # padding to lcm(packing, INVERT_BLOCK).
 # Synced with vllm-project/vllm-torchtpu#1927 (split state in/out windows)
 # and #1999 (VMEM-sized decode and prefill tiles for GDN and KDA).
@@ -431,7 +431,7 @@ def fused_conv1d_gdn(
         qkv: Mixed query, key, value input tensor of shape [batch_size, dim_size],
             where `dim_size = n_kq * d_k * 2 + n_v * d_v`. `qkv`, `b` and `a`
             may differ in dtype: they are upcast to f32 up front, except on a
-            plain decode (`batched_only`, no spec tokens, dense states) with
+            decode or verify window alone (`batched_only`, dense states) with
             one shared dtype, whose compact load path upcasts in-kernel.
         b: b tensor (for beta) of shape [batch_size, n_v].
         a: a tensor (for g) of shape [batch_size, n_v].
@@ -543,14 +543,15 @@ def fused_conv1d_gdn(
         recurrent_out_dtype = recurrent_state.dtype
         conv_state = conv_state.astype(jnp.float32)
 
-    # Plain decode only reads activations on the compact path, which upcasts
-    # on load; skipping the f32 copy (for one shared input dtype) and the row
-    # padding is bit-identical. The output zero fill stays: the kernel writes
-    # only the first distribution[0] rows, and padding rows (even the only
+    # Decode and speculative verify windows (the batched segment alone) only
+    # read activations on the compact path, which upcasts on load; skipping
+    # the f32 copy (for one shared input dtype) and the row padding is
+    # bit-identical. The output zero fill stays: the kernel writes only the
+    # first distribution[0] sequences' rows, and padding rows (even the only
     # row, e.g. an idle DP-attention rank run as a one-row decode) feed
     # residual / MoE / collectives downstream, so they must be finite.
-    decode_only = batched_only and num_spec_tokens == 0 and not pooled
-    if not (decode_only and qkv.dtype == b.dtype == a.dtype):
+    batched_dense_only = batched_only and not pooled
+    if not (batched_dense_only and qkv.dtype == b.dtype == a.dtype):
         qkv = qkv.astype(jnp.float32)
         b = b.astype(jnp.float32)
         a = a.astype(jnp.float32)
@@ -613,7 +614,9 @@ def fused_conv1d_gdn(
     packing = 4 // act_in_dtype.itemsize
     # Preserve SGLang's ragged-prefill fix: the triangular inverse operates
     # on whole blocks. Packing alignment alone truncates a 40-token chunk.
-    batch_align = 1 if decode_only else math.lcm(packing, compute_gdn.INVERT_BLOCK)
+    batch_align = (
+        1 if batched_dense_only else math.lcm(packing, compute_gdn.INVERT_BLOCK)
+    )
     padded_batch_size = pl.cdiv(batch_size, batch_align) * batch_align
     aligned_num_v_heads = pl.cdiv(n_v, num_lanes) * num_lanes
     window_size = num_spec_tokens + 1

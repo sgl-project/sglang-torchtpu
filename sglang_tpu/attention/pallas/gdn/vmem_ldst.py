@@ -15,7 +15,7 @@
 # Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
 # Source: src/vllm_torchtpu/kernels/gdn/v3/vmem_ldst.py
 # SGLang changes: load_activation_as_compact slices the conv output value
-# when the input buffer is bf16 (plain-decode compact path, no f32 copy).
+# when the input buffer is bf16 (decode/verify compact path, no f32 copy).
 
 import math
 
