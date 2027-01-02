@@ -231,6 +231,12 @@ SKIP_PAD_Q_LARGE_BQ_MIN_TOKENS = 1024
 SKIP_PAD_Q_LARGE_BQ_MIN_GROUPS = 16
 SKIP_PAD_Q_LARGE_BQ_MAX_LIVE_FRACTION = 0.75
 
+# At bkv >= 2048 keys/tile, roll the KV-head loop on unmasked full-Q tiles so
+# total VLIW bundles stay near ~38.6K (~10K headroom under TPU7x's ~48.5K IMEM
+# cliff) even with 4x masked-loop unrolling.
+_UNMASKED_KV_LOOP_MIN_BKV = 2048
+_MASKED_LOOP_UNROLL = 4
+
 
 def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
     """Query tokens per partial-block loop iteration: the configured group rounded down
@@ -269,29 +275,44 @@ def skip_pad_q_max_rows(cfgs: configs.RpaConfigs) -> int:
     return max_rows
 
 
-def _kq(k: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
+def _head(x: jax.Array, kv_head) -> jax.Array:
+    """Select ``x[0, kv_head]`` from ``[1, Hkv, rows, cols]`` fp8.
+
+    When ``kv_head`` is traced inside ``pl.loop`` (rolled KV heads), selects among
+    the packed uint32 words of each head.
+    """
+    if isinstance(kv_head, int):
+        return x[0, kv_head]
+    words = [pltpu.bitcast(x[0, h], jnp.uint32) for h in range(x.shape[1])]
+    out = words[0]
+    for h in range(1, len(words)):
+        out = jnp.where(kv_head == h, words[h], out)
+    return pltpu.bitcast(out, x.dtype)
+
+
+def _kq(k: jax.Array, kv_head, cfgs: configs.RpaConfigs) -> jax.Array:
     """[2 * hd, bkv] fp8 K of one head, contracted on dim 0 against Q^T (hi, lo)."""
-    kh = k[0, kv_head]
+    kh = _head(k, kv_head)
     return jnp.concatenate([kh, kh], axis=0)
 
 
-def _vt(v: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
+def _vt(v: jax.Array, kv_head, cfgs: configs.RpaConfigs) -> jax.Array:
     """[acc rows, bkv] bf16 V^T of one head with the ones rows that yield l."""
     ones_rows = cfgs.acct_scratch_shape[1] - cfgs.aligned_kv_head_dim
     return jnp.concatenate(
         [
-            v[0, kv_head].astype(jnp.bfloat16),
+            _head(v, kv_head).astype(jnp.bfloat16),
             jnp.ones((ones_rows, cfgs.bkv_sz), jnp.bfloat16),
         ],
         axis=0,
     )
 
 
-# Largest key sub-chunk streamed in registers for no_max tiles. At head_dim=64
-# and 256 query lanes, 1536 keys hold [1536, 256] f32 scores (1.5 MiB) and bf16
-# probabilities (0.75 MiB); wider bkv tiles (2048, 4096) stage V^T in VMEM and
-# stream kc=1024 key sub-chunks (1.0 MiB scores + 0.5 MiB probs).
-_NO_MAX_KEY_CHUNK_CAP = 1536
+# Largest key sub-chunk streamed in a single pass for no_max tiles. At
+# head_dim=64 and 256 query lanes, 2048 keys eliminate the inner key-chunk
+# loop on bkv=2048 tiles and double PV contraction depth while staying inside
+# VMEM; wider bkv tiles (e.g. 4096) stage V^T in VMEM and stream sub-chunks.
+_NO_MAX_KEY_CHUNK_CAP = 2048
 
 # Key sub-chunk width for interleaved static-head masked tiles. At 256 query
 # lanes (bq_c_sz=32, 8 q-heads/kv-head), [256, 256] int32 q_kv_diff occupies
@@ -395,7 +416,7 @@ def _key_chunk_size(bkv: int, cap: int = _NO_MAX_KEY_CHUNK_CAP) -> int:
 
     Returns:
         Positive divisor ``kc`` of ``bkv`` with ``kc <= min(bkv, cap)``.
-        For example: 1024 -> 1024, 1536 -> 1536, 2048 -> 1024, 4096 -> 1024.
+        For example: 1024 -> 1024, 1536 -> 1536, 2048 -> 2048, 4096 -> 2048.
     """
     if bkv <= cap:
         return bkv
@@ -489,7 +510,11 @@ def tile(
     n_qc = cfgs.bq_sz // cfgs.bq_c_sz
     # Roll masked tiles once n_qc * num_kv_heads >= 32 (both bq=1024 global and
     # bq=512 SWA with 2 KV heads) to keep the hot full tile unrolled under 48K IMEM.
-    mask_loop_unroll = 4 if apply_mask and n_qc * cfgs.model.num_kv_heads >= 32 else 0
+    mask_loop_unroll = (
+        _MASKED_LOOP_UNROLL
+        if apply_mask and n_qc * cfgs.model.num_kv_heads >= 32
+        else 0
+    )
 
     # Interleave static KV heads (<= 2 to stay under 48K IMEM) inside one grouped
     # 4-chunk loop and 2-chunk tail when V^T stays out of shared vt_ref (bkv <= 1536).
@@ -696,7 +721,7 @@ def tile(
         q_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
         q_kv_diff = q_iota - kv_iota
 
-    for kv_head in range(cfgs.model.num_kv_heads):
+    def head_body(kv_head):
         kq = _kq(k, kv_head, cfgs)
         if vt_ref is not None:
             vt_ref[...] = _vt(v, kv_head, cfgs)
@@ -808,6 +833,12 @@ def tile(
         else:
             for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
                 q_chunk(bq_start, slice(bq_start * heads, bq_start * heads + lanes))
+
+    if not apply_mask and not grouped and bkv >= _UNMASKED_KV_LOOP_MIN_BKV:
+        pl.loop(0, cfgs.model.num_kv_heads)(head_body)
+    else:
+        for kv_head in range(cfgs.model.num_kv_heads):
+            head_body(kv_head)
 
 
 def _tile_shifted(

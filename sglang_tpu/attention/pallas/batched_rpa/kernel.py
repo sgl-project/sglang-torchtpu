@@ -680,7 +680,11 @@ def rpa_body(
             )
             pl.when(full_tile)(lambda: run_tile(apply_mask=False))
             masked = jnp.logical_not(full_tile)
-            if cfgs.serve.transposed_tri:
+            # Static-offset masked tiles (`tile_tri`) expand straight-line code per
+            # offset; skip them above 1536 keys/tile so wide-bkv kernels stay under
+            # TPU7x's ~48.5K IMEM bundle cliff and fall through to the rolled path.
+            _transposed_tri_max_bkv = 1536
+            if cfgs.bkv_sz <= _transposed_tri_max_bkv and cfgs.serve.transposed_tri:
                 # Masked tiles of a whole q block at a static query - key offset.
                 s_tri = jnp.maximum(0, schedule_ref.s_idx[step, 0])
                 q_rows_tri = (
