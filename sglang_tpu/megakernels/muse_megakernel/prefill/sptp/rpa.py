@@ -97,7 +97,6 @@ def rpa_configs(
     blocks: tuple[int, int] | None = None,
     skip_zero_roll_stitch: bool = True,
     out_head_norm_eps: float | None = None,
-    streams_fused: bool = False,
 ) -> configs.RpaConfigs:
     """The MIXED-pass configs of one sptp attention call (SEQ_ALONG_LANE, causal).
 
@@ -118,17 +117,8 @@ def rpa_configs(
         skip_zero_roll_stitch: Skip zero-roll new-KV stitch on page-aligned blocks.
         out_head_norm_eps: Optional weightless per-head output RMSNorm epsilon fused
             into ``transposed.store_tile``.
-        streams_fused: Enable explicit dual-MXU fused streaming on global layers
-            (default False; Mosaic dot_general dual-MXU scheduling is faster on TPU7x).
     """
     bq_sz, bkv_sz = _resolve_blocks(sliding_window, blocks)
-    use_streams = bool(streams_fused) and sliding_window is None
-    valu_every = tpu_envs.SGLANG_TPU_RPA_VALU_EXP2_EVERY.get()
-    if valu_every is None:
-        valu_every = 3
-    stream_piece = tpu_envs.SGLANG_TPU_RPA_STREAM_PIECE.get()
-    if stream_piece is None:
-        stream_piece = 32
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
@@ -162,13 +152,6 @@ def rpa_configs(
         skip_pad_q_group=_DEFAULT_SKIP_PAD_Q_GROUP,
         transposed_tri=True,
         transposed_out_tok=True,
-        transposed_kv_loop=use_streams,
-        transposed_streams_fused=use_streams,
-        transposed_valu_exp2_every=int(valu_every) if use_streams else 0,
-        transposed_valu_exp2_unmasked=bool(
-            tpu_envs.SGLANG_TPU_RPA_VALU_EXP2_UNMASKED.get()
-        ),
-        transposed_stream_piece=int(stream_piece) if use_streams else 32,
         guard_new_kv=True,
         skip_zero_roll_stitch=skip_zero_roll_stitch,
         out_head_norm_eps=out_head_norm_eps,

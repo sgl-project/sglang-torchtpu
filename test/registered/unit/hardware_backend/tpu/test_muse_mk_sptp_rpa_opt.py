@@ -6,7 +6,6 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -15,10 +14,8 @@ from jax.experimental.pallas import tpu as pltpu
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.attention.pallas.batched_rpa import (
     configs,
-    kernel,
     schedule,
     transposed,
-    transposed_streams,
 )
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa
 
@@ -38,7 +35,6 @@ def _muse_cfgs(
     sliding_window: int | None = None,
     blocks: tuple[int, int] | None = None,
     out_head_norm_eps: float | None = 1e-5,
-    streams_fused: bool = False,
 ) -> configs.RpaConfigs:
     with patch.object(pltpu, "get_tpu_info", return_value=_FAKE_TPU7X):
         return rpa.rpa_configs(
@@ -56,7 +52,6 @@ def _muse_cfgs(
             vmem_limit_bytes=64 * 2**20,
             blocks=blocks,
             out_head_norm_eps=out_head_norm_eps,
-            streams_fused=streams_fused,
         )
 
 
@@ -116,7 +111,6 @@ def test_rpa_configs_defaults_and_partial_q_cap(
     assert cfgs.bkv_sz == expected_bkv
     assert cfgs.serve.skip_pad_q is True
     assert cfgs.serve.skip_pad_q_group == 64
-    assert cfgs.serve.transposed_streams_fused is False
     assert cfgs.serve.out_head_norm_eps == 1e-5
     assert transposed.skip_pad_q_max_rows(cfgs) == expected_max_rows
     assert schedule.use_swa_page_phase(cfgs) == (sliding_window is not None)
@@ -195,54 +189,6 @@ def test_key_chunk_size(bkv, expected_kc):
     assert kc == expected_kc
     assert bkv % kc == 0
     assert kc <= transposed._NO_MAX_KEY_CHUNK_CAP
-
-
-def test_exp2_valu_quad_bf16_ref_exhaustive_accuracy():
-    """Every finite BF16 value in [-62, 63] stays within 1 BF16 ULP of exact 2^x."""
-    all_u16 = jnp.arange(0, 65536, dtype=jnp.uint16)
-    all_bf16 = jax.lax.bitcast_convert_type(all_u16, jnp.bfloat16)
-    xs_f32 = all_bf16.astype(jnp.float32)
-    mask = jnp.isfinite(xs_f32) & (xs_f32 >= -62.0) & (xs_f32 <= 63.0)
-    xs = all_bf16[mask]
-    got = transposed_streams.exp2_valu_quad_bf16_ref(xs)
-    ref = jnp.exp2(xs.astype(jnp.float32)).astype(jnp.bfloat16)
-    got_u16 = jax.lax.bitcast_convert_type(got, jnp.uint16).astype(jnp.int32)
-    ref_u16 = jax.lax.bitcast_convert_type(ref, jnp.uint16).astype(jnp.int32)
-    max_ulp = int(jnp.max(jnp.abs(got_u16 - ref_u16)))
-    assert max_ulp <= 1, f"Expected <= 1 BF16 ULP, got {max_ulp}"
-
-
-@pytest.mark.parametrize(
-    ("val", "expected_clamped"),
-    [(-1e30, -62.0), (-100.0, -62.0), (-62.0, -62.0), (63.0, 63.0), (100.0, 63.0)],
-)
-def test_exp2_valu_quad_bf16_ref_extreme_clamping(val, expected_clamped):
-    got = transposed_streams.exp2_valu_quad_bf16_ref(
-        jnp.asarray([val], dtype=jnp.bfloat16)
-    )
-    ref = transposed_streams.exp2_valu_quad_bf16_ref(
-        jnp.asarray([expected_clamped], dtype=jnp.bfloat16)
-    )
-    assert bool(jnp.all(jnp.isfinite(got)))
-    assert bool(jnp.array_equal(got, ref))
-
-
-def test_valu_exp2_unmasked_offload_is_opt_in():
-    """The VALU exp2 offload is not bit-exact vs EUP exp2: off unless the env opts in,
-    and opting in changes the kernel metadata (so compiled kernels never collide)."""
-    env = {
-        k: v for k, v in os.environ.items() if k != "SGLANG_TPU_RPA_VALU_EXP2_UNMASKED"
-    }
-    with patch.dict(os.environ, env, clear=True):
-        off = _muse_cfgs()
-    assert off.serve.transposed_valu_exp2_unmasked is False
-    assert "serve.transposed_valu_exp2_unmasked" not in kernel.get_kernel_metadata(off)
-    with patch.dict(
-        os.environ, {**env, "SGLANG_TPU_RPA_VALU_EXP2_UNMASKED": "1"}, clear=True
-    ):
-        on = _muse_cfgs()
-    assert on.serve.transposed_valu_exp2_unmasked is True
-    assert kernel.get_kernel_metadata(on)["serve.transposed_valu_exp2_unmasked"] == 1
 
 
 if __name__ == "__main__":
