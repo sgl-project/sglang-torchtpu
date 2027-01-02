@@ -675,6 +675,11 @@ class TpuEnvs:
     # Also attribute eager compiles to sglang source lines. ~9 us per eager op.
     SGLANG_TPU_CHECK_RECOMPILATION_SITES = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
+    # Feed the TP rank to compiled graphs as a tensor input (vocab shard bounds,
+    # gather slots, rank slices) so every rank traces the same graph.
+    SGLANG_TPU_ENABLE_RANK_INVARIANT_GRAPHS = EnvBool(True)
+    # After warmup, compare the ranks' traced graphs: error, warn or off.
+    SGLANG_TPU_CHECK_RANK_INVARIANCE = EnvStr("error")
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill
     # row (CaptureHiddenMode.FULL), and capture_hidden_mode is part of the
@@ -874,6 +879,10 @@ class TpuEnvs:
     # SP program reads decode EP's weight layout, so prefill SP and decode EP share one copy of
     # the weights (w13 then runs unfused: silu * up after the gmm).
     SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT = EnvBool(False)
+    # SP program (needs SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT): the fp4 layers' MoE on the fused EP
+    # MoE kernel (sglang_tpu/moe/pallas/fused_moe_v3): all-gather dispatch, one fused
+    # w13 / act / w2 pass per expert, weights read in place; the fp8 layers keep the a2a path.
+    SGLANG_TPU_MUSE_MK_SP_FUSED_MOE = EnvBool(False)
     # Kernel-level weight layouts (anvil / numerics only); serving raises on them.
     SGLANG_TPU_MUSE_MK_KPERM = EnvBool(False)
     SGLANG_TPU_NVFP4_E4M3_SCALES = EnvBool(False)

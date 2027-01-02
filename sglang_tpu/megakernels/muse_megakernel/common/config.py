@@ -539,6 +539,8 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
     expert_kinds: tuple = ()
     # SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT: experts / pool / unpool in decode EP's layout
     sp_ep_layout: bool = False
+    # SGLANG_TPU_MUSE_MK_SP_FUSED_MOE: fp4 layers' MoE on moe/pallas/fused_moe_v3
+    fused_moe: bool = False
 
     def validate(self) -> "PFConfig":
         self.validate_kv_maps()
@@ -550,5 +552,10 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
             raise ValueError(
                 f"{self.rows}-row extend step: the Muse prefill program needs multiples of "
                 f"{ROW_ALIGN} (tpu_compile_tokens)"
+            )
+        if self.fused_moe and not self.sp_ep_layout:
+            raise ValueError(
+                "SGLANG_TPU_MUSE_MK_SP_FUSED_MOE reads decode EP's weight layout in place: it "
+                "needs SGLANG_TPU_MUSE_MK_PREFILL_SP and SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT"
             )
         return self
