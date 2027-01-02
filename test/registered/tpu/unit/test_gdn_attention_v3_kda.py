@@ -721,11 +721,11 @@ class TestGDNAttentionV3KDA(CustomTestCase):
         # MAX_KDA_FULL_GROUP_CHUNK (64) where the intra-chunk pipeline saturates.
         for n_kq, n_v, w_sz, expected in (
             (3, 3, 1, (16, 128)),
-            (3, 3, 4, (16, 128)),
+            (3, 3, 4, (8, 128)),
             (12, 12, 1, (8, 64)),
             (12, 12, 4, (4, 64)),
             (4, 4, 1, (16, 128)),
-            (4, 4, 4, (16, 128)),
+            (4, 4, 4, (8, 128)),
             (32, 32, 1, (4, 64)),
             (32, 32, 4, (2, 64)),
         ):

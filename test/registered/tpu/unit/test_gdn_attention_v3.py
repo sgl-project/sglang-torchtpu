@@ -1600,14 +1600,14 @@ class TestGDNTileSelection(CustomTestCase):
             self.assertEqual(limit_w4, int(0.90 * vmem_64m))
 
             for n_kq, n_v, state_dt, w_sz, expected in (
-                # TP8 (2, 8): decode T=8, prefill C=128
+                # TP8 (2, 8): decode T=8 at W=1, T=4 at W=4, prefill C=128
                 (2, 8, jnp.float32, 1, (8, 128)),
-                (2, 8, jnp.float32, 4, (8, 128)),
+                (2, 8, jnp.float32, 4, (4, 128)),
                 (2, 8, jnp.bfloat16, 1, (8, 128)),
                 # DP4TP2 (8, 32): decode T=4 at W=1, T=2 at W=4, prefill C=128
                 (8, 32, jnp.float32, 1, (4, 128)),
                 (8, 32, jnp.float32, 4, (2, 128)),
-                (8, 32, jnp.bfloat16, 4, (4, 128)),
+                (8, 32, jnp.bfloat16, 4, (2, 128)),
                 # DP8 (16, 64): decode T=2 at W=1, T=1 at W=4, prefill C=64 in f32 & bf16
                 (16, 64, jnp.float32, 1, (2, 64)),
                 (16, 64, jnp.float32, 4, (1, 64)),
@@ -1851,14 +1851,14 @@ class TestGDNTileSelection(CustomTestCase):
             # MAX_KDA_FULL_GROUP_CHUNK (64) where the intra-chunk pipeline saturates.
             for n_kq, n_v, w_sz, expected in (
                 (3, 3, 1, (16, 128)),
-                (3, 3, 4, (16, 128)),
-                (3, 3, 8, (8, 128)),
+                (3, 3, 4, (8, 128)),
+                (3, 3, 8, (4, 128)),
                 (12, 12, 1, (8, 64)),
                 (12, 12, 4, (4, 64)),
                 (12, 12, 8, (2, 64)),
                 (4, 4, 1, (16, 128)),
-                (4, 4, 4, (16, 128)),
-                (4, 4, 8, (8, 128)),
+                (4, 4, 4, (8, 128)),
+                (4, 4, 8, (4, 128)),
                 (32, 32, 1, (4, 64)),
                 (32, 32, 4, (2, 64)),
                 (32, 32, 8, (1, 64)),
