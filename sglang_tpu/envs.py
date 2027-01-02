@@ -1096,13 +1096,6 @@ class TpuEnvs:
     SGLANG_TPU_SINGLEHOST_STRATZ_FAST_DUTY_U = EnvFloat(0.0)
     SGLANG_TPU_SINGLEHOST_STRATZ_FAST_CEIL_MS = EnvFloat(0.0)
 
-    # Fraction in [0.0, 1.0] of deterministic predicted decode time executed
-    # while the prefill pass is parked (by a HiCache readiness deferral hook) to
-    # credit into the next Strategy Z decode debt upon prefill arm (capped to
-    # leave at least STRATZ_REFILL_MIN_MS of decode debt so p90 stays guarded).
-    # 0.0 (default) disables park debt credit.
-    SGLANG_TPU_SINGLEHOST_STRATZ_PARK_CREDIT_FRAC = EnvFloat(0.0)
-
     # Gate HiCache H2D issue during active decode steps (defer L3 storage
     # prefetch retries in _process_hicache_events, suppress speculative
     # lookahead load_back(req=None) while decoding, and fence in-flight overlap

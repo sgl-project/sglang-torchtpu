@@ -196,7 +196,7 @@ def test_hook_specs_registers_expected_targets(
         assert suffixes == expected_suffixes
 
 
-def test_collect_runtime_hooks_composes_cleanly_with_other_hooks():
+def test_collect_runtime_hooks_registers_pacing_innermost():
     from sglang_tpu.hooks import _collect_runtime_hooks
 
     with ExitStack() as stack:
@@ -209,7 +209,15 @@ def test_collect_runtime_hooks_composes_cleanly_with_other_hooks():
         specs = _collect_runtime_hooks()
 
     around_targets = [t for t, _, ht in specs if ht is HookType.AROUND]
-    assert len(around_targets) == len(set(around_targets))
+    # HookRegistry wraps in registration order: each pacing hook must be the first
+    # AROUND hook on its target so every other TPU hook wraps it.
+    pacing = [
+        t for t, fn, _ in specs if "singlehost_p90" in getattr(fn, "__name__", "")
+    ]
+    assert pacing
+    for target in pacing:
+        first = next(fn for t, fn, ht in specs if t == target and ht is HookType.AROUND)
+        assert "singlehost_p90" in getattr(first, "__name__", "")
     assert (
         "sglang.srt.managers.scheduler.Scheduler._get_new_batch_prefill_raw"
         in around_targets
@@ -790,6 +798,74 @@ def test_aging_cliff_guard_cadence_and_t_hard_bound():
     assert ret_admit is not None and [r.rid for r in ret_admit.reqs] == ["too_big"]
 
 
+def test_oldest_aged_long_request_not_starved_by_smaller_aged_requests():
+    """Mixed aged sizes must check the oldest aged request first so smaller
+    aged requests fitting T_eff or T_hard cannot indefinitely starve an older
+    long-context request whose T_after exceeds T_hard."""
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=14.5,
+        iso_t_mid_ms=13.8,
+        iso_t_hard_ms=15.5,
+        iso_max_wait_steps=50,
+        iso_aged_cadence_steps=10,
+        iso_queue_slope_ms=0.0,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    arm_hook = make_stratz_arm_hook(cfg)
+
+    # Running batch: bs=8, sigma=1.2M.
+    # oldest_big (900k): T_after > T_hard=15.5.
+    # younger_med (300k): T_after in (T_eff=14.5, T_hard=15.5].
+    # younger_small (20k): T_after <= T_eff=14.5.
+    running = _make_batch([_make_req(f"r{i}", 150_000) for i in range(8)])
+    oldest_big = _make_req("oldest_big", 900_000)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[oldest_big],
+        running_batch=running,
+    )
+    t = lambda bs, sigma: p90_mod.predict_decode_step_ms(bs, sigma, cfg=cfg)  # noqa: E731
+    assert t(9, 2_100_000) > 15.5
+    assert 14.5 < t(9, 1_500_000) <= 15.5
+    assert t(9, 1_220_000) <= 14.5
+    assert 14.5 < t(8, 1_950_000) <= 15.5
+
+    def orig_admit(s, prefill_delayer_single_pass=None, running_batch=None):
+        admitted = [s.waiting_queue.pop(0)]
+        return _make_batch(admitted, is_extend=True), running_batch
+
+    # Age oldest_big by 20 steps before younger aged requests arrive.
+    for _ in range(20):
+        arm_hook(lambda s, b: None, sched, running)
+
+    younger_med = _make_req("younger_med", 300_000)
+    younger_small = _make_req("younger_small", 20_000)
+    sched.waiting_queue.extend([younger_med, younger_small])
+
+    # Advance 55 more steps: oldest_big has age=75, younger_* have age=55 >= 50.
+    for _ in range(55):
+        arm_hook(lambda s, b: None, sched, running)
+
+    # Neither younger_small (<= T_eff) nor younger_med (<= T_hard) may cut in
+    # front of oldest_big while oldest_big exceeds T_hard: hold all admissions
+    # so the running batch drains.
+    ret_hold, _ = pacer(orig_admit, sched, None, running)
+    assert ret_hold is None
+    assert [r.rid for r in sched.waiting_queue] == [
+        "oldest_big",
+        "younger_med",
+        "younger_small",
+    ]
+
+    # Once running_batch drains to bs=7, sigma=1.05M, oldest_big's T_after lands
+    # in (T_eff, T_hard] while younger_small still fits T_eff: the oldest aged
+    # request is admitted first, alone.
+    drained = _make_batch(running.reqs[:7])
+    ret_admit, _ = pacer(orig_admit, sched, None, drained)
+    assert ret_admit is not None and [r.rid for r in ret_admit.reqs] == ["oldest_big"]
+    assert [r.rid for r in sched.waiting_queue] == ["younger_med", "younger_small"]
+
+
 # ---------------------------------------------------------------------------
 # 7. Stage 2 Strategy Z deterministic duty cycle + Band-Pass B_lo floor
 # ---------------------------------------------------------------------------
@@ -925,6 +1001,54 @@ def test_stratz_dp_sync_empty_local_batch_terminates_deterministically():
         assert steps < 100
     assert steps > 0
     assert sched._tpu_stratz_debt_ms == 0.0
+
+
+def _dp_sync_scheduler(running_batch: Any, *, min_bs: int) -> SimpleNamespace:
+    sched = _make_scheduler(running_batch=running_batch, require_mlp_sync=True)
+    sched.prefill_delayer = object()
+    sched.prefill_decode_interval_min_bs = min_bs
+    return sched
+
+
+@pytest.mark.parametrize("peer_busy", [False, True])
+def test_stratz_stands_down_under_dp_sync_without_min_bs(peer_busy: bool):
+    """require_mlp_sync + prefill delayer + interval_min_bs=0: a deferring rank
+    skips the delayer negotiation, so Strategy Z must not arm or defer on any
+    rank; empty and busy peers both follow the native interval."""
+    cfg = SingleHostP90Config(stratz_duty_u=0.50, stratz_min_bs=0)
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+    ext = _make_batch(
+        [_make_req("p0", 1024)], is_extend=True, prefix_lens=[0], extend_lens=[512]
+    )
+    batch = (
+        _make_batch([_make_req(f"r{i}", 50_000) for i in range(8)])
+        if peer_busy
+        else _make_batch([])
+    )
+    sched = _dp_sync_scheduler(batch, min_bs=0)
+    arm_hook(lambda s, b: None, sched, ext)
+    assert sched._tpu_stratz_debt_ms == 0.0
+    # Every call returns the native decision unchanged.
+    assert defer_hook(lambda s, rb: True, sched, batch) is True
+    assert defer_hook(lambda s, rb: False, sched, batch) is False
+    assert sched._tpu_stratz_debt_ms == 0.0
+
+
+def test_stratz_stays_armed_under_dp_sync_with_min_bs():
+    """With interval_min_bs > 0 the native negotiation covers deferring ranks,
+    so Strategy Z keeps pacing under require_mlp_sync."""
+    cfg = SingleHostP90Config(stratz_duty_u=0.50, stratz_min_bs=0)
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+    ext = _make_batch(
+        [_make_req("p0", 1024)], is_extend=True, prefix_lens=[0], extend_lens=[512]
+    )
+    empty = _make_batch([])
+    sched = _dp_sync_scheduler(empty, min_bs=4)
+    arm_hook(lambda s, b: None, sched, ext)
+    assert sched._tpu_stratz_debt_ms > 0.0
+    assert defer_hook(lambda s, rb: False, sched, empty) is True
 
 
 # ---------------------------------------------------------------------------
@@ -1593,10 +1717,7 @@ def test_chunked_req_default_preserves_v4_unscoped_copack():
 def test_compile_cache_ignores_bubble_removal_env_knobs():
     from sglang_tpu import compile_cache
 
-    for name in (
-        "SGLANG_TPU_SINGLEHOST_SCOPE_CHUNK_SHARER",
-        "SGLANG_TPU_SINGLEHOST_STRATZ_PARK_CREDIT_FRAC",
-    ):
+    for name in ("SGLANG_TPU_SINGLEHOST_SCOPE_CHUNK_SHARER",):
         assert name in compile_cache._ENV_FIELDS_NOT_KEYED
 
 

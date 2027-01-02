@@ -204,7 +204,6 @@ class SingleHostP90Config:
     stratz_refill_min_ms: float = 180.0
     stratz_fast_duty_u: float = 0.0
     stratz_fast_ceil_ms: float = 0.0
-    stratz_park_credit_frac: float = 0.0
     defer_h2d_during_decode: bool = False
     kill_switch: bool = False
     dec_kv_ms_per_mtok: float = 0.0
@@ -264,9 +263,6 @@ class SingleHostP90Config:
             ),
             stratz_fast_ceil_ms=_sanitize_positive_finite(
                 float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_FAST_CEIL_MS.get())
-            ),
-            stratz_park_credit_frac=_sanitize_unit_frac(
-                float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_PARK_CREDIT_FRAC.get())
             ),
             defer_h2d_during_decode=bool(
                 envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
@@ -743,9 +739,7 @@ class _SingleHostP90State:
         self.last_aged_admit_step: int | None = None
         self.stratz_debt_ms: float = 0.0
         self.stratz_accum_ms: float = 0.0
-        self.stratz_park_credit_ms: float = 0.0
-        self.parked_prefill_this_step: bool = False
-        self.stratz_parked_decode_ms: float = 0.0
+        self.stratz_dp_sync_warned: bool = False
         # Telemetry counters (monotonically incremented deterministically).
         self.iso_admit_count: int = 0
         self.iso_defer_count: int = 0
@@ -757,8 +751,6 @@ class _SingleHostP90State:
         self.stratz_t_pre_sum_ms: float = 0.0
         self.stratz_t_pre_le87_count: int = 0
         self.la_chunk_proj_flip_count: int = 0
-        self.stratz_park_credit_count: int = 0
-        self.stratz_park_credit_sum_ms: float = 0.0
         self.h2d_storage_retry_defer_count: int = 0
         self.h2d_lookahead_defer_count: int = 0
         self.h2d_fence_sync_count: int = 0
@@ -867,8 +859,7 @@ class _SingleHostP90State:
             "h2d_retry_defer=%d h2d_lookahead_defer=%d h2d_fence_sync=%d "
             "decision_hash=%08x "
             "stratz_fast_clear=%d stratz_t_pre_mean=%.1f "
-            "stratz_t_pre_le87=%d/%d la_chunk_flip=%d "
-            "park_credit=%d(%.1fms)",
+            "stratz_t_pre_le87=%d/%d la_chunk_flip=%d",
             mode,
             self.total_steps,
             self.decode_steps,
@@ -896,8 +887,6 @@ class _SingleHostP90State:
             self.stratz_t_pre_le87_count,
             self.stratz_arm_count,
             self.la_chunk_proj_flip_count,
-            self.stratz_park_credit_count,
-            self.stratz_park_credit_sum_ms,
         )
 
 
@@ -1064,23 +1053,22 @@ def _select_iso_candidates(
                 )
                 aged_entries.append((idx, age, req, t_after))
 
-    # Anti-cliff aged handling:
-    # 1. If any aged request waits and cadence allows an aged admission:
-    #    - If an aged request fits within T_eff, let normal scoring admit it
-    #      (its age_ratio >= 1.0 naturally places it first without burning an
-    #      over-T_eff aged override).
-    #    - Else if an aged request fits within T_hard, admit strictly ONE aged
-    #      request (oldest first, tie-broken by lowest T_after, then queue index).
-    #    - Else (aged request exceeds T_hard), defer admission so running_batch
-    #      drains slightly instead of backfilling newcomers that starve it.
+    # Anti-cliff aged handling, checking the OLDEST aged request first (oldest
+    # age desc, lowest T_after asc, earliest queue index asc) so smaller or
+    # younger aged requests cannot indefinitely starve an older long-context one:
+    # - If the oldest aged request fits within T_eff, let normal scoring admit
+    #   it without burning an over-T_eff aged override (its age_ratio >= 1.0
+    #   naturally prioritizes it).
+    # - Else if it fits within T_hard, admit strictly ONE aged request (the
+    #   oldest) with used_aged_override=True.
+    # - Else (it exceeds T_hard), defer ALL admissions so running_batch drains
+    #   until it fits T_hard.
     if aged_entries and aged_cadence_ok:
-        aged_fitting_eff = [e for e in aged_entries if e[3] <= t_eff]
-        if not aged_fitting_eff:
-            aged_fitting_hard = [e for e in aged_entries if e[3] <= t_hard]
-            if aged_fitting_hard:
-                # Deterministic tie-break: oldest age desc, t_after asc, idx asc.
-                aged_fitting_hard.sort(key=lambda e: (-e[1], e[3], e[0]))
-                return [aged_fitting_hard[0][2]], True
+        aged_entries.sort(key=lambda e: (-e[1], e[3], e[0]))
+        _, _, oldest_req, oldest_t_after = aged_entries[0]
+        if oldest_t_after > t_eff:
+            if oldest_t_after <= t_hard:
+                return [oldest_req], True
             return [], False
 
     if t_curr >= t_eff:
@@ -1206,7 +1194,6 @@ def make_iso_prefill_pacer(
 
         self._tpu_singlehost_p90_cfg = cfg
         state = _get_state(self)
-        state.parked_prefill_this_step = False
         waiting_q = getattr(self, "waiting_queue", None)
         state.observe_waiting_queue(waiting_q)
 
@@ -1239,10 +1226,6 @@ def make_iso_prefill_pacer(
         #    PrefillChunkSharer co-packing against the post-chunk Iso ceiling.
         # 3. Pass through when waiting_queue is empty or holds only health probes.
         if running_bs <= 0:
-            if hasattr(self, "_tpu_whole_batch_park_state"):
-                self._tpu_whole_batch_park_state = None
-            if hasattr(self, "_tpu_whole_batch_first_park_step"):
-                self._tpu_whole_batch_first_park_step = None
             with ExitStack() as stack:
                 _enter_h2d_decode_fence(
                     stack, self, state, running_bs=running_bs, cfg=cfg
@@ -1509,8 +1492,6 @@ def make_iso_prefill_pacer(
                     kwargs,
                 )
 
-            if ret is not None:
-                self._tpu_whole_batch_first_park_step = None
             extra_admitted = [r for r in _batch_reqs(ret) if r is not chunked_req]
             if extra_admitted:
                 state.iso_admit_count += len(extra_admitted)
@@ -1714,7 +1695,6 @@ def make_iso_prefill_pacer(
         admitted_reqs = _batch_reqs(ret)
         admitted_rids = [str(getattr(r, "rid", "")) for r in admitted_reqs]
         if ret is not None and len(admitted_reqs) > 0:
-            self._tpu_whole_batch_first_park_step = None
             state.iso_admit_count += len(admitted_reqs)
             if used_aged_override:
                 aged_req = chosen[0]
@@ -1740,6 +1720,37 @@ def make_iso_prefill_pacer(
     return _pace_prefill_raw
 
 
+def _stratz_unsafe_under_dp_sync(scheduler: Any) -> bool:
+    """Whether Strategy Z must stand down for the scheduler's DP sync setup.
+
+    With ``require_mlp_sync``, a prefill delayer and native
+    ``prefill_decode_interval_min_bs == 0``, a deferring rank skips the delayer
+    negotiation (``Scheduler._negotiate_prefill_delayer_while_deferring``) on the
+    assumption that every rank defers on the same native cadence. Strategy Z
+    defers per rank from local debt and batch size, so a peer could enter the
+    delayer all-gather alone. The check reads only server config, so every rank
+    decides identically.
+    """
+    return (
+        bool(getattr(scheduler, "require_mlp_sync", False))
+        and getattr(scheduler, "prefill_delayer", None) is not None
+        and not getattr(scheduler, "prefill_decode_interval_min_bs", 0)
+    )
+
+
+def _stratz_disabled_for(scheduler: Any, state: _SingleHostP90State) -> bool:
+    if not _stratz_unsafe_under_dp_sync(scheduler):
+        return False
+    if not state.stratz_dp_sync_warned:
+        state.stratz_dp_sync_warned = True
+        logger.warning(
+            "singlehost_p90_pacing: Strategy Z disabled: require_mlp_sync with a "
+            "prefill delayer needs prefill_decode_interval_min_bs > 0; using the "
+            "native prefill/decode interval."
+        )
+    return True
+
+
 def make_stratz_arm_hook(
     config: SingleHostP90Config | None = None,
 ) -> Callable[..., Any]:
@@ -1761,8 +1772,6 @@ def make_stratz_arm_hook(
 
         self._tpu_singlehost_p90_cfg = cfg
         state = _get_state(self)
-        was_parked = state.parked_prefill_this_step
-        state.parked_prefill_this_step = False
         # Observe waiting_queue BEFORE advancing decode_steps so newly arrived
         # requests stamp their arrival at the current deterministic step.
         state.observe_waiting_queue(getattr(self, "waiting_queue", None))
@@ -1771,10 +1780,9 @@ def make_stratz_arm_hook(
         if batch is not None:
             state.total_steps += 1
             if is_extend:
-                self._tpu_whole_batch_first_park_step = None
                 state.extend_steps += 1
                 state.last_step_was_decode = False
-                if cfg.stratz_duty_u > 0.0:
+                if cfg.stratz_duty_u > 0.0 and not _stratz_disabled_for(self, state):
                     u = max(_STRATZ_DUTY_MIN, min(_STRATZ_DUTY_MAX, cfg.stratz_duty_u))
                     t_pre_ms = predict_prefill_batch_ms(batch, cfg=cfg)
                     if t_pre_ms > 0.0:
@@ -1783,25 +1791,7 @@ def make_stratz_arm_hook(
                         if t_pre_ms <= 87.5:
                             state.stratz_t_pre_le87_count += 1
                         state.stratz_debt_ms = t_pre_ms * (1.0 - u) / u
-                        park_credit_ms = 0.0
-                        if (
-                            cfg.stratz_park_credit_frac > 0.0
-                            and state.stratz_parked_decode_ms > 0.0
-                        ):
-                            max_credit = max(
-                                0.0, state.stratz_debt_ms - cfg.stratz_refill_min_ms
-                            )
-                            park_credit_ms = min(
-                                state.stratz_parked_decode_ms
-                                * cfg.stratz_park_credit_frac,
-                                max_credit,
-                            )
-                            if park_credit_ms > 0.0:
-                                state.stratz_park_credit_count += 1
-                                state.stratz_park_credit_sum_ms += park_credit_ms
-                        state.stratz_park_credit_ms = park_credit_ms
                         state.stratz_accum_ms = 0.0
-                        state.stratz_parked_decode_ms = 0.0
                         state.sync_scheduler_mirrors(self)
                         state.record_decision(
                             "arm",
@@ -1811,12 +1801,6 @@ def make_stratz_arm_hook(
                             ],
                             debt_ms=state.stratz_debt_ms,
                         )
-                    else:
-                        state.stratz_park_credit_ms = 0.0
-                        state.stratz_parked_decode_ms = 0.0
-                else:
-                    state.stratz_park_credit_ms = 0.0
-                    state.stratz_parked_decode_ms = 0.0
             else:
                 state.decode_steps += 1
                 state.last_step_was_decode = True
@@ -1824,15 +1808,6 @@ def make_stratz_arm_hook(
                 if 0 < dec_bs <= _SMALL_BS_ALERT_THRESHOLD:
                     state.decode_small_bs_steps += 1
                 t_hat_dec_ms = predict_decode_step_ms(dec_bs, dec_sigma, cfg=cfg)
-                # Only bank parked decode time when previous debt is already
-                # cleared (fast-clear steps already credited stratz_accum_ms).
-                if (
-                    was_parked
-                    and state.stratz_debt_ms <= 0.0
-                    and cfg.stratz_park_credit_frac > 0.0
-                    and t_hat_dec_ms > 0.0
-                ):
-                    state.stratz_parked_decode_ms += t_hat_dec_ms
                 state.maybe_log_shadow(
                     self,
                     cfg,
@@ -1842,7 +1817,6 @@ def make_stratz_arm_hook(
                 )
         else:
             state.last_step_was_decode = False
-            state.stratz_parked_decode_ms = 0.0
 
         if cfg.defer_h2d_during_decode:
             decode_active = (
@@ -1868,24 +1842,6 @@ def _sanitize_positive_finite(raw: float) -> float:
     if not math.isfinite(raw) or raw <= 0.0:
         return 0.0
     return raw
-
-
-def _sanitize_unit_frac(raw: float) -> float:
-    """Return finite fraction clamped to [0.0, 1.0], or 0.0 when invalid."""
-    if not math.isfinite(raw) or raw <= 0.0:
-        return 0.0
-    return min(1.0, raw)
-
-
-def _effective_threshold_with_park_credit(
-    threshold_ms: float, park_credit_ms: float, refill_min_ms: float
-) -> float:
-    """Apply optional parked-decode credit to any Strategy Z threshold while
-    preserving ``min(threshold_ms, refill_min_ms)`` of post-arm decode time."""
-    if park_credit_ms <= 0.0 or threshold_ms <= 0.0:
-        return threshold_ms
-    floor_ms = min(threshold_ms, max(0.0, refill_min_ms))
-    return max(floor_ms, threshold_ms - park_credit_ms)
 
 
 def _resolve_cached_config(
@@ -2020,6 +1976,8 @@ def make_stratz_defer_hook(
 
         self._tpu_singlehost_p90_cfg = cfg
         state = _get_state(self)
+        if _stratz_disabled_for(self, state):
+            return bool(original_fn(self, running_batch, *args, **kwargs))
         if state.stratz_debt_ms <= 0.0:
             # Strategy Z owns deferral; ensure any armed native PDI counter
             # does not double-defer after Strategy Z clears its debt.
@@ -2034,8 +1992,6 @@ def make_stratz_defer_hook(
         if nothing_decodes and not require_mlp_sync:
             state.stratz_debt_ms = 0.0
             state.stratz_accum_ms = 0.0
-            state.stratz_park_credit_ms = 0.0
-            state.stratz_parked_decode_ms = 0.0
             state.sync_scheduler_mirrors(self)
             if hasattr(self, "_prefill_decode_interval_remaining"):
                 self._prefill_decode_interval_remaining = 0
@@ -2049,20 +2005,14 @@ def make_stratz_defer_hook(
             if dec_bs > 0
             else predict_decode_step_ms(1, 0, cfg=cfg)
         )
-        credit_ms = state.stratz_park_credit_ms
         # Check completion BEFORE accumulating this step's predicted decode
         # time so a non-zero debt_ms or refill_min_ms always guarantees at
         # least one decode step (preventing pdi=0 burst storms).
         if cfg.stratz_min_bs > 0 and dec_bs < cfg.stratz_min_bs:
-            refill_threshold_ms = _effective_threshold_with_park_credit(
-                _effective_stratz_refill_min_ms(state, cfg, step_ms),
-                credit_ms,
-                cfg.stratz_refill_min_ms,
-            )
+            refill_threshold_ms = _effective_stratz_refill_min_ms(state, cfg, step_ms)
             if state.stratz_accum_ms >= refill_threshold_ms:
                 state.stratz_debt_ms = 0.0
                 state.stratz_accum_ms = 0.0
-                state.stratz_park_credit_ms = 0.0
                 state.stratz_refill_count += 1
                 state.sync_scheduler_mirrors(self)
                 if hasattr(self, "_prefill_decode_interval_remaining"):
@@ -2070,13 +2020,9 @@ def make_stratz_defer_hook(
                 state.record_decision("stratz_refill", defer=False, debt_ms=0.0)
                 return False
 
-        eff_debt_ms = _effective_threshold_with_park_credit(
-            state.stratz_debt_ms, credit_ms, cfg.stratz_refill_min_ms
-        )
-        if state.stratz_accum_ms >= eff_debt_ms:
+        if state.stratz_accum_ms >= state.stratz_debt_ms:
             state.stratz_debt_ms = 0.0
             state.stratz_accum_ms = 0.0
-            state.stratz_park_credit_ms = 0.0
             state.sync_scheduler_mirrors(self)
             if hasattr(self, "_prefill_decode_interval_remaining"):
                 self._prefill_decode_interval_remaining = 0
@@ -2102,15 +2048,12 @@ def make_stratz_defer_hook(
             u_eff = min(u_fast_cap, 1.0 - step_ms / fast_ceil_ms)
             if u_eff > u:
                 t_pre_ms = state.stratz_debt_ms * u / (1.0 - u)
-                raw_fast_thr_ms = min(
+                fast_thr_ms = min(
                     state.stratz_debt_ms,
                     max(
                         cfg.stratz_refill_min_ms,
                         t_pre_ms * (1.0 - u_eff) / u_eff,
                     ),
-                )
-                fast_thr_ms = _effective_threshold_with_park_credit(
-                    raw_fast_thr_ms, credit_ms, cfg.stratz_refill_min_ms
                 )
                 if (
                     state.stratz_accum_ms >= fast_thr_ms
