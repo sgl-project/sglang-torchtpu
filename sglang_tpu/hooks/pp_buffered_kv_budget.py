@@ -10,12 +10,16 @@ reserve_pp_buffered_handoff
        free memory, the pool can leave no room for them, and the stage runs
        out of memory under load.
   How: AROUND KVCacheConfigurator._profile_available_bytes: with the switch on
-       and more than one pipeline stage, subtract the hand-off's worst case
-       (pp_scheduler.buffered_handoff_reserve_bytes) from the bytes the KV
-       pool may use, as core does for multimodal runtime memory
-       (mm_runtime_reservation_gb). The hand-off checks the same bound when it
-       starts (PPBufferedHandoff.check_hbm), which also covers a
-       --max-total-tokens below the profiled capacity.
+       and more than one pipeline stage, subtract the worst case of this
+       stage's hand-off (pp_scheduler.buffered_handoff_reserve_bytes) from the
+       bytes the KV pool may use, as core does for multimodal runtime memory
+       (mm_runtime_reservation_gb). The first stage receives nothing and the
+       last sends nothing, so each stage takes off only what its hand-off can
+       hold; the token capacity is then the minimum over the stages
+       (_apply_token_constraints), so the stages still agree on one pool
+       size. The hand-off checks the same bound when it starts
+       (PPBufferedHandoff.check_hbm), which also covers a --max-total-tokens
+       below the profiled capacity.
   Upstream PR or issue: sgl-project/sglang-torchtpu#1901 (review).
   Remove when: the KV budget takes runtime reservations from the platform.
 """
@@ -39,7 +43,12 @@ def reserve_pp_buffered_handoff(original, kvc, *args, **kwargs) -> int:
         return available
     from sglang_tpu.pp_scheduler import buffered_handoff_reserve_bytes
 
+    # The stage's place in its pipeline, as the hand-off reads it when it is
+    # built (build_pp_buffered_handoff).
+    pp_rank = kvc.pp_group.rank_in_group
     reserved = buffered_handoff_reserve_bytes(
+        pp_rank=pp_rank,
+        pp_size=kvc.pp_size,
         model=kvc.model,
         model_config=kvc.model_config,
         model_dtype=kvc.model_dtype,
@@ -47,7 +56,10 @@ def reserve_pp_buffered_handoff(original, kvc, *args, **kwargs) -> int:
         spec_aux_config=kvc.spec_aux_config,
     )
     logger.info(
-        "Reserving %.2f GB of the KV budget for the buffered PP hand-off.",
+        "Reserving %.2f GB of the KV budget for the buffered PP hand-off "
+        "(stage %d of %d).",
         reserved / (1 << 30),
+        pp_rank,
+        kvc.pp_size,
     )
     return available - reserved

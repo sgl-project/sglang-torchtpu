@@ -505,6 +505,9 @@ class TestHbmReserve(unittest.TestCase):
         transfer = 16384 * 2880 * 2
         zero_rows = 512 + 1024 + 2048 + 4096 + 8192 + 16384 + 8 + 16 + 32 + 64
         args = dict(
+            # A middle stage receives and sends.
+            rank=3,
+            size=8,
             max_rows=16384,
             hidden=2880,
             dtype=torch.bfloat16,
@@ -529,8 +532,8 @@ class TestHbmReserve(unittest.TestCase):
     def test_an_mhc_hand_off_carries_the_aux_slots_at_the_hidden_size(self):
         handoff = PPBufferedHandoff(
             rank=1,
-            size=2,
-            pp_ranks=(10, 11),
+            size=3,
+            pp_ranks=(10, 11, 12),
             hidden=4 * HIDDEN,
             aux_hidden=HIDDEN,
             num_aux=2,
@@ -553,11 +556,182 @@ class TestHbmReserve(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "worst case of .* GiB"):
             handoff.check_hbm(zero_residual_rows=96)
 
+    def _stage_reserves(self, size, **overrides):
+        args = dict(
+            size=size,
+            max_rows=64,
+            hidden=HIDDEN,
+            num_aux=2,
+            dtype=torch.float32,
+            aux_dtype=torch.bfloat16,
+            depth=2,
+            zero_residual_rows=96,
+        )
+        args.update(overrides)
+        return [hbm_reserve_bytes(rank=rank, **args) for rank in range(size)]
+
+    def test_each_stage_reserves_what_its_hand_off_can_hold(self):
+        """The first stage posts no receives: no landing buffers and no zero
+        residuals. The last stage sends nothing: no outgoing transfers."""
+        transfer = 64 * (HIDDEN * 4 + 2 * HIDDEN * 2)
+        zero = 96 * HIDDEN * 4
+        first, *middle, last = self._stage_reserves(4)
+        self.assertEqual(first, 3 * transfer)
+        self.assertEqual(middle, [(_MAX_RECEIVES + 3) * transfer + zero] * 2)
+        self.assertEqual(last, _MAX_RECEIVES * transfer + zero)
+        # Together the two ends hold what one middle stage does.
+        self.assertEqual(first + last, middle[0])
+
+    def test_send_depth_changes_only_the_stages_that_send(self):
+        shallow = self._stage_reserves(3, depth=1)
+        deep = self._stage_reserves(3, depth=4)
+        transfer = 64 * (HIDDEN * 4 + 2 * HIDDEN * 2)
+        self.assertEqual(
+            [d - s for d, s in zip(deep, shallow)], [3 * transfer, 3 * transfer, 0]
+        )
+
+    def test_two_stages_are_a_first_and_a_last(self):
+        transfer = 64 * (HIDDEN * 4 + 2 * HIDDEN * 2)
+        first, last = self._stage_reserves(2)
+        self.assertEqual(first, 3 * transfer)
+        self.assertEqual(last, _MAX_RECEIVES * transfer + 96 * HIDDEN * 4)
+
+    def test_a_stage_outside_the_pipeline_is_refused(self):
+        for rank in (-1, 3):
+            with (
+                self.subTest(rank=rank),
+                self.assertRaisesRegex(ValueError, "pipeline stages"),
+            ):
+                hbm_reserve_bytes(
+                    rank=rank,
+                    size=3,
+                    max_rows=64,
+                    hidden=HIDDEN,
+                    num_aux=0,
+                    dtype=torch.float32,
+                    aux_dtype=torch.float32,
+                    depth=2,
+                    zero_residual_rows=0,
+                )
+
+    def test_start_up_check_uses_the_stage_bound(self):
+        """check_hbm asks for the bytes the KV budget left for this stage, and
+        a shortfall names the receives and sends the stage can hold."""
+        transfer = 64 * HIDDEN * 4
+        zero = 96 * HIDDEN * 4
+        want = {
+            0: (3 * transfer, "0 receives and 3 sends"),
+            1: ((_MAX_RECEIVES + 3) * transfer + zero, "7 receives and 3 sends"),
+            2: (_MAX_RECEIVES * transfer + zero, "7 receives and 0 sends"),
+        }
+        for rank, (nbytes, counts) in want.items():
+            with self.subTest(rank=rank):
+                handoff = make_handoff(rank, 3, FakeNet(), max_rows=64, depth=2)
+                self.assertEqual(handoff.check_hbm(zero_residual_rows=96), nbytes)
+                self.assertEqual(handoff._transport.checked, [nbytes])
+                handoff._transport.fail_check = True
+                with self.assertRaisesRegex(RuntimeError, counts):
+                    handoff.check_hbm(zero_residual_rows=96)
+
+
+class CountingTransport(FakeTransport):
+    """Counts the bytes of the landing buffers a stage posts and of the
+    transfers it sends."""
+
+    def __init__(self, net, rank):
+        super().__init__(net, rank)
+        self.landing_bytes = 0
+        self.sent_bytes = 0
+
+    def landing_buffer(self, shape, dtype, device):
+        buffer = super().landing_buffer(shape, dtype, device)
+        self.landing_bytes += buffer.numel() * buffer.element_size()
+        return buffer
+
+    def send_list(self, tensors, dst, tag):
+        self.sent_bytes += sum(x.numel() * x.element_size() for x in tensors)
+        return super().send_list(tensors, dst, tag)
+
+
+class TestStageHoldsOnlyItsSide(unittest.TestCase):
+    """What the per-stage reserve leaves out is memory the stage never
+    allocates: a pipeline run over every bucket, with the transports counting."""
+
+    BUCKETS = (8, 16, 32, 64)
+
+    def _run(self, size, num_aux=2):
+        net = FakeNet()
+        handoffs = [
+            PPBufferedHandoff(
+                rank=rank,
+                size=size,
+                pp_ranks=tuple(range(10, 10 + size)),
+                hidden=HIDDEN,
+                num_aux=num_aux,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                max_rows=64,
+                depth=2,
+                transport=CountingTransport(net, 10 + rank),
+            )
+            for rank in range(size)
+        ]
+        schedule = [*self.BUCKETS, None, *reversed(self.BUCKETS)]
+        errors = []
+        threads = [
+            threading.Thread(
+                target=run_stage, args=(handoff, schedule, num_aux, [], errors)
+            )
+            for handoff in handoffs
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertFalse(any(t.is_alive() for t in threads), "a stage hung")
+        self.assertEqual(errors, [])
+        return handoffs
+
+    def test_first_stage_allocates_no_landing_buffers_or_zero_residuals(self):
+        for size in (2, 4):
+            with self.subTest(size=size):
+                first = self._run(size)[0]
+                self.assertEqual(first._transport.landing_bytes, 0)
+                self.assertEqual(first._zero_residuals, {})
+                self.assertEqual(len(first._landing), 0)
+                self.assertGreater(first._transport.sent_bytes, 0)
+
+    def test_last_stage_queues_and_sends_nothing(self):
+        for size in (2, 4):
+            with self.subTest(size=size):
+                last = self._run(size)[-1]
+                self.assertEqual(last._transport.sent_bytes, 0)
+                self.assertEqual(last.sent, 0)
+                self.assertEqual(len(last._sends), 0)
+                # The send thread starts with the first queued transfer.
+                self.assertIsNone(last._thread)
+                self.assertGreater(last._transport.landing_bytes, 0)
+
+    def test_receiving_stages_keep_one_zero_residual_per_bucket(self):
+        """The zero-residual term: a stage that receives ends up holding one
+        per row count, zero_residual_rows rows in all."""
+        handoffs = self._run(3)
+        held = sum(self.BUCKETS) * HIDDEN * 4
+        for handoff in handoffs[1:]:
+            zeros = handoff._zero_residuals.values()
+            self.assertEqual(sum(z.numel() * z.element_size() for z in zeros), held)
+            # The stage's reserve counts exactly these on top of its transfers.
+            self.assertEqual(
+                handoff.reserve_bytes(sum(self.BUCKETS)) - handoff.reserve_bytes(0),
+                held,
+            )
+
 
 class TestKvBudgetReserve(unittest.TestCase):
-    def _kvc(self, *, pp_size=8, is_draft_worker=False):
+    def _kvc(self, *, pp_size=8, pp_rank=3, is_draft_worker=False):
         return SimpleNamespace(
             pp_size=pp_size,
+            pp_group=SimpleNamespace(rank_in_group=pp_rank, world_size=pp_size),
             is_draft_worker=is_draft_worker,
             model=SimpleNamespace(),
             model_config=SimpleNamespace(context_len=4096, hidden_size=16),
@@ -578,6 +752,39 @@ class TestKvBudgetReserve(unittest.TestCase):
                 reserve_pp_buffered_handoff(original, self._kvc()), 9 << 30
             )
         reserve.assert_called_once()
+        # The reserve is the one of this stage of the pipeline.
+        self.assertEqual(reserve.call_args.kwargs["pp_rank"], 3)
+        self.assertEqual(reserve.call_args.kwargs["pp_size"], 8)
+
+    def test_each_stage_takes_its_own_reserve_off_its_budget(self):
+        """The first stage gives up only its queued sends and the last only
+        its landing buffers and zero residuals; a middle stage both."""
+        buckets = (
+            Bucketer(name="Token", buckets=[64, 256]),
+            Bucketer(name="Bs", buckets=[1, 32]),
+        )
+        transfer = 256 * 16 * 2
+        zero = (64 + 256 + 1 + 32) * 16 * 2
+        reserves = {0: 3 * transfer, 3: 10 * transfer + zero, 7: 7 * transfer + zero}
+        left = {}
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
+            tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(2),
+            patch(
+                "sglang_tpu.compilation.decoder_compile_policy.forward_bucketers",
+                return_value=buckets,
+            ),
+        ):
+            for rank, reserved in reserves.items():
+                with self.subTest(rank=rank):
+                    original = Mock(return_value=1 << 30)
+                    left[rank] = reserve_pp_buffered_handoff(
+                        original, self._kvc(pp_rank=rank)
+                    )
+                    self.assertEqual(left[rank], (1 << 30) - reserved)
+        # The ends keep more of their budget than a middle stage does.
+        self.assertGreater(left[0], left[7])
+        self.assertGreater(left[7], left[3])
 
     def test_budget_is_unchanged_without_the_switch_one_stage_or_for_a_draft(self):
         cases = [
@@ -607,6 +814,8 @@ class TestKvBudgetReserve(unittest.TestCase):
             return_value=buckets,
         ):
             got = pp_scheduler.buffered_handoff_reserve_bytes(
+                pp_rank=kvc.pp_group.rank_in_group,
+                pp_size=kvc.pp_size,
                 model=kvc.model,
                 model_config=kvc.model_config,
                 model_dtype=kvc.model_dtype,
@@ -636,6 +845,8 @@ class TestKvBudgetReserve(unittest.TestCase):
             return_value=buckets,
         ):
             got = pp_scheduler.buffered_handoff_reserve_bytes(
+                pp_rank=kvc.pp_group.rank_in_group,
+                pp_size=kvc.pp_size,
                 model=kvc.model,
                 model_config=kvc.model_config,
                 model_dtype=kvc.model_dtype,
