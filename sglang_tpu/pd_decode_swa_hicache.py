@@ -500,6 +500,10 @@ def _build_full_swa_host_stack(
     )
     _register_decode_host_cache(cache, cache_controller)
     _window_host_caches.add(cache)
+    # This host pool also holds the prefixes the prefill pushed for recall:
+    # reclaiming the host copy of a device-resident node first would drop a
+    # path the prefill was told is here, and the prefill recomputes it.
+    cache.tree_core.keeps_full_host_duplicates = True
     return hybrid_pool_assembler.StackBuildResult(
         host_pool_group=host_pool_group,
         cache_controller=cache_controller,

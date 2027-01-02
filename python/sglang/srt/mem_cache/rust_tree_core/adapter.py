@@ -471,6 +471,8 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def __init__(self, params: CacheInitParams):
         assert params.tree_slots is not None
+        # See UnifiedTreeCore.keeps_full_host_duplicates.
+        self.keeps_full_host_duplicates = False
         self.tree_components = params.tree_components
         families = {slot.family for slot in params.tree_slots}
         # Each family's slot id: the adapter names a slot by its family, never
@@ -990,13 +992,19 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
     def end_insert(self) -> list[CacheAction | ComponentAction]:
         return self._cache_actions_from_tagged(self._binding.end_insert())
 
+    def skips_host_duplicate_reclaim(self) -> bool:
+        return (
+            self.keeps_full_host_duplicates
+            or envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get()
+        )
+
     def drive_host_eviction(
         self, component_type: ComponentType, num_tokens: int
     ) -> DriveHostEvictionResult:
         binding_result = self._binding.drive_host_eviction(
             self._ids.core(component_type),
             num_tokens,
-            envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get(),
+            self.skips_host_duplicate_reclaim(),
         )
         return self._fill_evict_result(binding_result, DriveHostEvictionResult())
 
