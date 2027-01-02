@@ -241,6 +241,11 @@ TUNED_BLOCK_SIZES = {
         256 * 24,
         256 * 6,
     ),
+    # Kimi-K3's packed MXFP4 down projection at TP32 / EP8, measured on gmm_v2: its
+    # experts get 18 / 73 rows on average at 1024 / 4096 tokens, and the default
+    # tile (256 / 512 rows, half of n) is mostly padding.
+    (16384, 768, 3584, 112, 112, "bfloat16", "float4_e2m1fn", 32): (128, 768, 3584),
+    (65536, 768, 3584, 112, 112, "bfloat16", "float4_e2m1fn", 32): (128, 768, 3584),
     (2, 8192, 2048, 8, 8, "bfloat16", "bfloat16", 8192): (
         2,
         256 * 8,
