@@ -180,6 +180,7 @@ class RouterArgs:
     tcp_keepalive_secs: int = 30
     # Enable WebAssembly support
     enable_wasm: bool = False
+    mini_lb_wait_for_prefill: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -388,6 +389,13 @@ class RouterArgs:
             "engine when the pinned one is overloaded, sends decode to the least "
             "loaded sampled engine, and answers 429 when every sampled engine is "
             "over a load guardrail.",
+        )
+        pd_group.add_argument(
+            f"--{prefix}mini-lb-wait-for-prefill",
+            action="store_true",
+            help="With MiniLB session_affinity, wait for a fresh prefill load "
+            "sample when the uncached-token limit blocks routing. Set "
+            "--queue-size or --queue-timeout-secs to zero for immediate 429.",
         )
         pd_group.add_argument(
             f"--{prefix}test-external-dp-routing",

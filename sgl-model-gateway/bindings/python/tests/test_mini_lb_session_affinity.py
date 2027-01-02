@@ -209,6 +209,116 @@ def _lb(prefill_urls, decode_urls):
     return mini_lb.MiniLoadBalancer(args)
 
 
+def _queued_router(*prefills, options=("--mini-lb-wait-for-prefill",)):
+    args = ["--mini-lb", "--mini-lb-policy", "session_affinity", "--pd-disaggregation"]
+    for url in prefills:
+        args.extend(["--prefill", url, "8998"])
+    router = mini_lb.MiniLoadBalancer(
+        parse_router_args([*args, "--decode", D1, *options])
+    )
+    for url in prefills:
+        _set_load(router.affinity_policy, url, num_waiting_uncached_tokens=2_000_001)
+    return router
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("multi", [False, True])
+def test_wait_for_one_fresh_prefill_sample(multi):
+    async def run():
+        reply = {"loads": []}
+
+        async def handler(request):
+            return web.json_response(reply)
+
+        app = web.Application()
+        app.router.add_get("/v1/loads", handler)
+        async with TestServer(app) as server, aiohttp.ClientSession() as client:
+            peer = str(server.make_url("")).rstrip("/")
+            router = _queued_router(*([P1, peer] if multi else [peer]))
+
+            async def refresh():
+                await router._load_poller._poll(session=client, url=peer)
+                await asyncio.sleep(0)
+
+            first = asyncio.create_task(router.select_pair_for_request(routing_key="a"))
+            second = asyncio.create_task(
+                router.select_pair_for_request(routing_key="b")
+            )
+            await asyncio.sleep(0)
+            await refresh()
+            assert not first.done() and not second.done()
+            reply["loads"] = [dict.fromkeys(router.affinity_policy.metric_names, 0)]
+            await refresh()
+            assert await asyncio.wait_for(first, 1) == (peer, 8998, D1)
+            assert not second.done()
+            _set_load(router.affinity_policy, D1, num_waiting_reqs=25)
+            await refresh()
+            with pytest.raises(EngineOverloaded, match="num_waiting_reqs"):
+                await asyncio.wait_for(second, 1)
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+def test_prefill_capacity_released_on_cancel(monkeypatch):
+    router = _queued_router(
+        P1, P2, options=("--mini-lb-wait-for-prefill", "--queue-size", "1")
+    )
+    monkeypatch.setattr(mini_lb, "lb", router)
+
+    async def run():
+        for _ in range(2):
+            pending = asyncio.create_task(router.select_pair_for_request())
+            await asyncio.sleep(0)
+            assert not pending.done()
+            response = await mini_lb._forward_to_backend(
+                {"text": "hello"}, "generate", "full"
+            )
+            assert response.status_code == 429
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(run())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "options",
+    [
+        (),
+        ("--mini-lb-wait-for-prefill", "--queue-size", "0"),
+        ("--mini-lb-wait-for-prefill", "--queue-timeout-secs", "0"),
+    ],
+)
+def test_prefill_queue_disabled_fast_rejection(options):
+    router = _queued_router(P1, options=options)
+    with pytest.raises(EngineOverloaded, match="num_waiting_uncached_tokens"):
+        asyncio.run(asyncio.wait_for(router.select_pair_for_request(), 1))
+
+
+@pytest.mark.unit
+def test_expired_prefill_wait_releases_capacity():
+    router = _queued_router(P1)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        poller = router._load_poller
+        assert not await poller.wait_for_update(
+            [P1], limit=1, deadline=loop.time() + 0.01
+        )
+        pending = asyncio.create_task(
+            poller.wait_for_update([P1], limit=1, deadline=loop.time() + 1)
+        )
+        await asyncio.sleep(0)
+        assert not pending.done()
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+
+    asyncio.run(run())
+
+
 @pytest.mark.unit
 def test_overloaded_request_gets_429(monkeypatch):
     load_balancer = _lb([P1], [D1])
