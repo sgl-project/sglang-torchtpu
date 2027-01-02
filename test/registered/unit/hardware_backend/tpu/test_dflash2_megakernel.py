@@ -55,6 +55,7 @@ from sglang_tpu.megakernels.dflash2_megakernel.packing import (
     peer_order_host,
     quantize_fp8_channelwise,
     quantize_nvfp4_block,
+    resolve_target_lm_dtype,
 )
 from sglang_tpu.models.muse_spark import MuseSparkForConditionalGeneration
 
@@ -462,6 +463,26 @@ def test_pack_lm_head_weights_fp8_bf16_and_reuse(
         assert lm_bf16 is None
 
 
+@pytest.mark.parametrize(
+    "has_fp8, requested, expected",
+    [
+        (False, "auto", "bf16"),
+        (True, "auto", "fp8"),
+        (False, "fp8", "fp8"),
+        (True, "bf16", "bf16"),
+    ],
+)
+def test_resolve_target_lm_dtype_follows_target_head(
+    has_fp8: bool, requested: str, expected: str
+) -> None:
+    """Verify scores with the target's own head unless a precision is forced."""
+    lm_head = SimpleNamespace(weight=nn.Parameter(torch.zeros(8, 4)))
+    if has_fp8:
+        lm_head.fp8_w8k = torch.zeros(4, 8).to(torch.float8_e4m3fn)
+        lm_head.fp8_scale = torch.ones(1, 8)
+    assert resolve_target_lm_dtype(lm_head, requested) == expected
+
+
 @pytest.mark.parametrize("normalized", [False, True])
 def test_pack_embed_weights_zero_copy_and_mask_row(normalized: bool) -> None:
     torch.manual_seed(6)
@@ -619,6 +640,46 @@ def _muse_shaped_models():
         ),
     )
     return draft_model, target_model
+
+
+@pytest.mark.parametrize("prepacked_fp8", [False, True])
+def test_pack_dflash2_weights_auto_target_lm_dtype(
+    _muse_shaped_models, prepacked_fp8: bool
+) -> None:
+    """A BF16 target verifies in BF16; a prepacked FP8 target reuses its FP8 head."""
+    draft_model, target_model = _muse_shaped_models
+    lm_head = target_model.lm_head
+    if prepacked_fp8:
+        w = lm_head.weight.detach()
+        lm_head.fp8_w8k = w.t().float().to(torch.float8_e4m3fn)
+        lm_head.fp8_scale = torch.ones(1, w.shape[0], dtype=torch.float32)
+    weights, meta = pack_dflash2_weights(
+        draft_model,
+        target_model,
+        mask_token_id=7,
+        target_lm_dtype="auto",
+        tp_rank=0,
+        tp_size=8,
+        all_reduce_fn=lambda x: x,
+    )
+    assert meta["target_lm_dtype"] == ("fp8" if prepacked_fp8 else "bf16")
+    assert ("lm_bf16" in weights) is not prepacked_fp8
+    if prepacked_fp8:
+        n = lm_head.fp8_w8k.shape[1]
+        assert torch.equal(
+            weights["lm_fp8"][0, :, : min(n, LM_TILE_COLS)],
+            lm_head.fp8_w8k[:, : min(n, LM_TILE_COLS)],
+        )
+
+
+def test_dspark_draft_worker_rejects_dflash2_megakernel() -> None:
+    from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
+        TpuDsparkDraftWorker,
+    )
+
+    with patch.object(tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL, "get", return_value=True):
+        with pytest.raises(NotImplementedError, match="DFlash2 drafts only"):
+            TpuDsparkDraftWorker(MagicMock())
 
 
 @pytest.mark.parametrize("weight_dtype", ["fp8", "nvfp4"])

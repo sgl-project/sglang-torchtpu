@@ -37,6 +37,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     draft_uses_compressed_kv_attention,
     resolve_runtime_config,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.models.dspark import SeededDsparkDraft, markov_walk
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
@@ -56,6 +57,13 @@ from sglang_tpu.experimental.speculative.spec_ops import (
 
 class TpuDsparkDraftWorker(TpuBlockDraftWorker):
     def __init__(self, target_runner: ModelRunner) -> None:
+        if tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get():
+            # The shared block policy, target verify and draft layer rewrite read this
+            # env as "the DFlash2 megakernel runs", but DSpark never builds it.
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL serves DFlash2 drafts only; unset it "
+                "for DSpark."
+            )
         super().__init__(target_runner)
         draft_model = self.model_runner.model
         if not isinstance(draft_model, (DSparkDraftModel, DeepseekV4ForCausalLMDSpark)):

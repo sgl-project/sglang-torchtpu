@@ -285,6 +285,19 @@ def pack_grouped_conv_weights(
     return wkp_kn, base0, base1
 
 
+def resolve_target_lm_dtype(lm_head: nn.Module, requested: str) -> str:
+    """Resolve the target verify head precision; ``"auto"`` keeps the target's own.
+
+    Verify must score with the head the target serves, or close greedy decisions can
+    flip: a target with ``TpuFp8LmHeadMethod`` buffers verifies in FP8, a BF16 target
+    in BF16. ``"fp8"`` / ``"bf16"`` override.
+    """
+    if requested != "auto":
+        return requested
+    has_fp8 = hasattr(lm_head, "fp8_w8k") and hasattr(lm_head, "fp8_scale")
+    return "fp8" if has_fp8 else "bf16"
+
+
 def pack_lm_head_weights(
     lm_head: nn.Module,
     *,
@@ -610,7 +623,7 @@ def pack_dflash2_weights(
     *,
     mask_token_id: int,
     weight_dtype: str = "fp8",
-    target_lm_dtype: str = "fp8",
+    target_lm_dtype: str = "auto",
     draft_lm_dtype: str = "fp8",
     tp_rank: int = 0,
     tp_size: int = 8,
@@ -624,7 +637,8 @@ def pack_dflash2_weights(
       target_model: Loaded ``MuseSparkForConditionalGeneration`` target model.
       mask_token_id: Resolved DFlash mask token ID.
       weight_dtype: Draft projection quantization: ``"fp8"`` or ``"nvfp4"``.
-      target_lm_dtype: Target LM head precision: ``"fp8"`` or ``"bf16"``.
+      target_lm_dtype: Target LM head precision: ``"fp8"``, ``"bf16"``, or ``"auto"``
+        (the target head's own; see ``resolve_target_lm_dtype``).
       draft_lm_dtype: Stage-4 draft LM head precision: ``"fp8"`` or ``"nvfp4"``.
       tp_rank: Local TP rank.
       tp_size: TP world size (must be 8 for serving).
@@ -641,7 +655,7 @@ def pack_dflash2_weights(
 
     if weight_dtype not in ("fp8", "nvfp4"):
         raise ValueError(f"Unsupported weight_dtype={weight_dtype!r}")
-    if target_lm_dtype not in ("fp8", "bf16"):
+    if target_lm_dtype not in ("fp8", "bf16", "auto"):
         raise ValueError(f"Unsupported target_lm_dtype={target_lm_dtype!r}")
     if draft_lm_dtype not in ("fp8", "nvfp4"):
         raise ValueError(f"Unsupported draft_lm_dtype={draft_lm_dtype!r}")
@@ -693,6 +707,7 @@ def pack_dflash2_weights(
         )
 
     lm_head = unwrap_lora_layer(target_model.lm_head)
+    target_lm_dtype = resolve_target_lm_dtype(lm_head, target_lm_dtype)
     lm_fp8, lm_fp8_s, lm_bf16, vocab_start, num_org_vocab, vocab_pad = (
         pack_lm_head_weights(lm_head, target_lm_dtype=target_lm_dtype)
     )

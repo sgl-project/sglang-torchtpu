@@ -1471,7 +1471,7 @@ class DFlash2Megakernel(nn.Module):
             "draft_lm_dtype=%s max_reqs=%d window=%d "
             "(%.2f GiB packed weights + %.2f GiB state per rank)",
             weight_dtype,
-            target_lm_dtype,
+            mk.target_lm_dtype,
             draft_lm_dtype,
             max_reqs,
             mk.window,

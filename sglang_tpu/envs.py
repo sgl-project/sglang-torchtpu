@@ -514,8 +514,9 @@ class TpuEnvs:
     # E4M3FN) or "nvfp4" (E2M1FN, qblock=256).
     SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE = EnvStr("fp8")
     # Weight dtype for the fused target verify lm_head inside the DFlash2 megakernel:
-    # "fp8" (default, reuses TpuFp8LmHeadMethod buffers when present) or "bf16".
-    SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE = EnvStr("fp8")
+    # "auto" (default) follows the target head: "fp8" when it already serves fp8
+    # (TpuFp8LmHeadMethod buffers), else "bf16". "fp8" / "bf16" force a precision.
+    SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE = EnvStr("auto")
     # Weight dtype for the fused Stage-4 draft lm_head inside the DFlash2 megakernel:
     # "fp8" (default, reuses Stage-1 lm_fp8) or "nvfp4" (E2M1FN, qblock=256; halves
     # Stage-4 LM head HBM traffic while keeping Stage-1 target verify strictly lossless).
