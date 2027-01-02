@@ -75,6 +75,7 @@ _REPO_ROOT = os.path.abspath(
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
+from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
 from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd  # noqa: E402
 from sglang_tpu.multimodal_gen.minimax_h3 import image_vae as hi  # noqa: E402
 
@@ -1074,6 +1075,235 @@ class TestImageRowAssembly(CustomTestCase):
                 output = hi.assemble_rows(vae, rows, y_overlap, x_overlap)
                 self.assertEqual(output.shape, (1, 3, 1, height, width))
                 self.assertTrue(torch.equal(output, stock), f"{width}x{height} {dtype}")
+
+
+def _install_parallel_encode(vae, *, encode_batch: int = 2):
+    with (
+        tpu_envs.SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE.override(True),
+        tpu_envs.SGLANG_TPU_OPT_H3_IMAGE_VAE_ENCODE_BATCH.override(encode_batch),
+    ):
+        hi.install(vae)
+    return vae
+
+
+class TestImageParallelEncode(CustomTestCase):
+    def setUp(self):
+        torch.set_num_threads(1)
+        torch._dynamo.reset()
+        self.vae = _tiny_image_vae()
+        # Smaller tiles keep CPU 3D-conv encoder tests fast while keeping
+        # multiple overlapping tiles (64x160 -> 1x3 tiles with 16 px overlap).
+        self.vae.tile_size = 64
+        self.vae.tile_overlap_min = 16
+
+    def tearDown(self):
+        torch._dynamo.reset()
+
+    def test_stage_hook_scopes_parallel_tiling_and_respects_exact(self):
+        vae = _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=4)
+        stage = SimpleNamespace(video_vae=vae)
+        seen = []
+
+        def record(s, b, sa):
+            seen.append(
+                (s.video_vae.parallel_tiling, s.video_vae._sgl_tpu_encode_path.active)
+            )
+            return "ok"
+
+        self.assertEqual(
+            hi.parallel_encode_stage(
+                record, stage, SimpleNamespace(quality="lossless"), None
+            ),
+            "ok",
+        )
+        self.assertEqual(seen, [(True, True)])
+        self.assertFalse(vae.parallel_tiling)
+        self.assertFalse(vae._sgl_tpu_encode_path.active)
+
+        # "exact" keeps rank-0-only stock encode.
+        seen.clear()
+        hi.parallel_encode_stage(record, stage, SimpleNamespace(quality="exact"), None)
+        self.assertEqual(seen, [(False, False)])
+
+        # use_parallel_tiling=False keeps parallel_tiling=False (no deadlock)
+        # while still allowing local batching.
+        seen.clear()
+        with patch.object(vae.sglang_config, "use_parallel_tiling", False):
+            hi.parallel_encode_stage(
+                record, stage, SimpleNamespace(quality="lossless"), None
+            )
+        self.assertEqual(seen, [(False, True)])
+
+        # Restores state on exception.
+        def boom(s, b, sa):
+            raise RuntimeError("boom")
+
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            hi.parallel_encode_stage(
+                boom, stage, SimpleNamespace(quality="lossless"), None
+            )
+        self.assertFalse(vae.parallel_tiling)
+        self.assertFalse(vae._sgl_tpu_encode_path.active)
+
+    def test_hooks_register_only_when_enabled(self):
+        from sglang_tpu.multimodal_gen import hooks
+
+        for enabled in (False, True):
+            with (
+                tpu_envs.SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE.override(
+                    enabled
+                ),
+                patch.object(hooks.HookRegistry, "register") as reg,
+            ):
+                hooks.register()
+            targets = [call.args[0] for call in reg.call_args_list]
+            want = hooks.H3_IMAGE_VAE_ENCODE_HOOKS[0][0]
+            self.assertEqual(want in targets, enabled)
+
+    def test_compiled_batched_encode_and_multi_rank_split(self):
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        torch.manual_seed(5)
+        x = torch.randn(1, 3, 1, 64, 160)
+        with torch.no_grad():
+            stock = self.vae.tiled_encode(x)
+
+        # Single-rank compiled (aot_eager) with encode_batch=2 pads 3 tiles to
+        # [2, 2] owning offset-0 chunks and syncs once per compiled key.
+        vae = _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=2)
+        chunk_info = []
+        orig_chunk = hi._run_encode_chunk
+
+        def spy_chunk(v, p, c):
+            chunk_info.append(
+                (
+                    int(c.shape[0]),
+                    c.storage_offset(),
+                    c.untyped_storage().nbytes() == c.nbytes,
+                )
+            )
+            return orig_chunk(v, p, c)
+
+        with (
+            patch.object(
+                current_platform, "get_compile_backend", return_value="aot_eager"
+            ),
+            patch.object(hi, "_run_encode_chunk", side_effect=spy_chunk),
+            patch.object(hi, "_wait_for") as wait_for,
+            hi.enable_parallel_encode(vae),
+        ):
+            got = vae.tiled_encode(x)
+            self.assertEqual(wait_for.call_count, 1)
+            vae.tiled_encode(x)
+            self.assertEqual(wait_for.call_count, 1)
+        self.assertEqual(chunk_info, [(2, 0, True)] * 4)
+        self.assertFalse(vae._sgl_tpu_encode_path.encode_disabled)
+        self.assertEqual(got.shape, stock.shape)
+        self.assertEqual(got.dtype, stock.dtype)
+        self.assertTrue(torch.allclose(got, stock, atol=1e-5, rtol=1e-5))
+
+        # Multi-rank: world=2, 3 gather once; world=8 (> 3 tiles) runs locally.
+        with patch.object(torch, "compile", side_effect=lambda fn, **kw: fn):
+            for world in (2, 3, 8):
+                copies = [
+                    _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=2)
+                    for _ in range(world)
+                ]
+                world_ = _World(world)
+                gathers = []
+                orig_gather = world_.group.all_gather
+
+                def record_gather(
+                    tensor, dim=0, separate_tensors=False, _o=orig_gather
+                ):
+                    gathers.append(tuple(tensor.shape))
+                    return _o(tensor, dim=dim, separate_tensors=separate_tensors)
+
+                world_.group.all_gather = record_gather
+
+                def run_rank(rank):
+                    with hi.enable_parallel_encode(copies[rank]):
+                        return copies[rank].tiled_encode(x)
+
+                with world_.installed():
+                    outputs, errors = world_.run(run_rank)
+                self.assertEqual(errors, [None] * world)
+                self.assertEqual(len(gathers), world if world <= 3 else 0)
+                for out in outputs:
+                    self.assertTrue(torch.allclose(out, stock, atol=1e-5, rtol=1e-5))
+
+        # Outside enable_parallel_encode, no collective runs even when installed.
+        idle = _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=2)
+        world_ = _World(2)
+        world_.group.all_gather = MagicMock(
+            side_effect=AssertionError("unexpected gather")
+        )
+        with world_.installed():
+            outputs, errors = world_.run(lambda _r: idle.tiled_encode(x))
+        self.assertEqual(errors, [None, None])
+        self.assertEqual(world_.group.all_gather.call_count, 0)
+        self.assertFalse(idle._sgl_tpu_encode_path.compile_tried)
+
+    def test_compile_failure_recompile_limit_and_guards(self):
+        from torch._dynamo.exc import FailOnRecompileLimitHit
+
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        torch.manual_seed(6)
+        x = torch.randn(1, 3, 1, 64, 160)
+        with torch.no_grad():
+            stock = self.vae.tiled_encode(x)
+
+        def broken(gm, example_inputs):
+            raise RuntimeError("planted encoder compile failure")
+
+        vae = _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=2)
+        with (
+            patch.object(current_platform, "get_compile_backend", return_value=broken),
+            patch.object(hi.logger, "warning") as warning,
+            hi.enable_parallel_encode(vae),
+        ):
+            got = vae.tiled_encode(x)
+        self.assertTrue(vae._sgl_tpu_encode_path.encode_disabled)
+        self.assertEqual(warning.call_count, 1)
+        self.assertTrue(torch.allclose(got, stock, atol=1e-5, rtol=1e-5))
+
+        # Recompile limit skips only that key without disabling compiled_encode.
+        limited = _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=2)
+        path = limited._sgl_tpu_encode_path
+        path.compile_tried = True
+        path.compiled_encode = MagicMock(
+            side_effect=FailOnRecompileLimitHit("limit hit")
+        )
+        with (
+            patch.object(hi.logger, "warning") as warning,
+            hi.enable_parallel_encode(limited),
+        ):
+            got_lim = limited.tiled_encode(x)
+        self.assertFalse(path.encode_disabled)
+        self.assertIsNotNone(path.compiled_encode)
+        self.assertEqual(path.compiled_encode.call_count, 1)
+        self.assertEqual(len(path.skipped_keys), 1)
+        self.assertEqual(warning.call_count, 1)
+        self.assertTrue(torch.allclose(got_lim, stock, atol=1e-5, rtol=1e-5))
+
+        # Hooks on quant_conv or nested encoder submodules, and loss_info, keep
+        # the stock per-tile path.
+        guarded = _install_parallel_encode(copy.deepcopy(self.vae), encode_batch=2)
+        for mod in (guarded.quant_conv, guarded.encoder.conv_in):
+            handle = mod.register_forward_hook(lambda *a: None)
+            try:
+                with hi.enable_parallel_encode(guarded):
+                    out = guarded.tiled_encode(x)
+                self.assertFalse(guarded._sgl_tpu_encode_path.compile_tried)
+                self.assertTrue(torch.equal(out, stock))
+            finally:
+                handle.remove()
+        guarded.encoder.loss_info = {}
+        with hi.enable_parallel_encode(guarded):
+            out = guarded.tiled_encode(x)
+        self.assertFalse(guarded._sgl_tpu_encode_path.compile_tried)
+        self.assertTrue(torch.equal(out, stock))
 
 
 class TestInstall(CustomTestCase):

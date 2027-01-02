@@ -25,7 +25,20 @@ Runtime patch, tracked debt:
     overlaps) and one concatenation a row. Each output element takes the same
     elementwise ops on the same operands as in the per-tile loop, so the
     image is bit-identical to it.
-  "exact" requests (gate off) and encodes keep the stock path.
+  - With ``SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE`` (off by default;
+    moves rounding), :func:`parallel_encode_stage` (registered via
+    ``tpu_oot_hooks`` around ``MiniMaxH3VisualEncodingStage.forward``)
+    scopes ``parallel_tiling=True`` to requests whose quality tier allows
+    "lossless" (when ``use_parallel_tiling`` is set), so every replica rank
+    enters ``tiled_encode`` instead of only rank 0 (and ``cached_vae_call``
+    receives the replica group). Inside that scope, each rank's local
+    encoder tiles run in uniform padded, ``torch.compile``-d batches of
+    ``SGLANG_TPU_OPT_H3_IMAGE_VAE_ENCODE_BATCH`` (default 8; bypassing
+    per-tile ``cached_vae_encode`` while keeping ``cached_vae_call``), and
+    latent tiles are assembled with :func:`assemble_rows`. Outside the hook
+    scope ``parallel_tiling`` stays unchanged, so ``tiled_encode`` never
+    enters a collective without every rank participating.
+  "exact" requests (gate off) keep the stock path.
 - Upstream PR or issue: none.
 - Remove when: the H3 image VAE splits its decoder tiles over the decode group
   on every device and assembles its tiles in batches.
@@ -33,11 +46,18 @@ Runtime patch, tracked debt:
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import types
+from collections import OrderedDict
+from collections.abc import Callable
 
 import torch
+import torch.nn as nn
+from torch._dynamo.exc import FailOnRecompileLimitHit
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = init_logger(__name__)
 
@@ -46,6 +66,16 @@ def install(vae) -> None:
     """Rebind the tile decode and the tile assembly of a loaded image VAE."""
     vae._run_tile_tasks = types.MethodType(run_tile_tasks, vae)
     vae._assemble_tiles = types.MethodType(assemble_tiles, vae)
+    if bool(tpu_envs.SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE.get()):
+        encode_batch = max(
+            1, int(tpu_envs.SGLANG_TPU_OPT_H3_IMAGE_VAE_ENCODE_BATCH.get() or 1)
+        )
+        vae._sgl_tpu_encode_path = ParallelEncodePath(encode_batch=encode_batch)
+        logger.info(
+            "MiniMax H3 image VAE: parallel batched tiled_encode enabled "
+            "(encode_batch=%d, via tpu_oot_hooks at quality lossless)",
+            encode_batch,
+        )
     logger.info(
         "MiniMax H3 image VAE: decoder tiles split over the decode ranks and "
         "assembled a row at a time (requests at quality lossless)"
@@ -77,6 +107,8 @@ def run_tile_tasks(
     )
 
     stock = type(vae)._run_tile_tasks
+    if _batches_encode(vae, forward_fn):
+        return _run_encode_tiles(vae, tiles, tile_indices, cls_agg, stock)
     rank, world = klvae.get_tile_parallel_state()
     if not _splits_decode(vae, tiles, tile_indices, forward_fn, world):
         return stock(
@@ -89,7 +121,7 @@ def run_tile_tasks(
 
 def assemble_tiles(vae, rows, y_overlap, x_overlap):
     """``_assemble_tiles``: :func:`assemble_rows` under the gate."""
-    if vae.decode_fast_path_gate.enabled:
+    if vae.decode_fast_path_gate.enabled or _encode_active(vae):
         return assemble_rows(vae, rows, y_overlap, x_overlap)
     return type(vae)._assemble_tiles(vae, rows, y_overlap, x_overlap)
 
@@ -151,3 +183,236 @@ def assemble_rows(vae, rows, y_overlap, x_overlap):
         ]
         strips.append(torch.cat(cropped, dim=-1))
     return torch.cat(strips, dim=-2)
+
+
+# ---------------------------------------------------------------------------
+# Optional parallel, batched, compiled tiled_encode
+# ---------------------------------------------------------------------------
+
+_MAX_CACHE_ENTRIES = 16
+
+
+def _lru_get(cache: OrderedDict, key: tuple):
+    value = cache.get(key)
+    if value is not None:
+        cache.move_to_end(key)
+    return value
+
+
+def _lru_put(cache: OrderedDict, key: tuple, value) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > _MAX_CACHE_ENTRIES:
+        cache.popitem(last=False)
+
+
+def _has_forward_hooks(*roots: nn.Module) -> bool:
+    return any(
+        mod._forward_hooks or mod._forward_pre_hooks
+        for root in roots
+        for mod in root.modules()
+    )
+
+
+def _wait_for(tensor: torch.Tensor) -> None:
+    if tensor.device.type == "tpu":
+        torch.accelerator.synchronize()
+
+
+def _run_with_fallback(
+    compiled: Callable | None,
+    eager: Callable,
+    args: tuple,
+    key: tuple,
+    skipped: OrderedDict,
+    verified: OrderedDict,
+    on_disable: Callable[[], None],
+    label: str,
+) -> torch.Tensor:
+    """Run ``compiled(*args)`` with eager fallback on failure.
+
+    Synchronizes once on the first call per key to catch deferred TPU runtime
+    errors without steady-state sync overhead. A shape past Dynamo's recompile
+    limit skips only that key; other failures rerun eagerly outside the handler
+    and disable the compiled call only if the eager rerun succeeds.
+    """
+    if compiled is None or _lru_get(skipped, key) is not None:
+        return eager(*args)
+    error = None
+    try:
+        output = compiled(*args)
+        if _lru_get(verified, key) is None:
+            _wait_for(output)
+            _lru_put(verified, key, True)
+        return output
+    except FailOnRecompileLimitHit:
+        _lru_put(skipped, key, True)
+        logger.warning(
+            "MiniMax H3 image VAE: compiled %s hit Dynamo recompile limit; "
+            "running this shape eagerly",
+            label,
+        )
+        return eager(*args)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    output = eager(*args)
+    _wait_for(output)
+    on_disable()
+    logger.warning(
+        "MiniMax H3 image VAE: compiled %s failed (%s); running eagerly", label, error
+    )
+    return output
+
+
+@dataclasses.dataclass
+class ParallelEncodePath:
+    """Per-VAE state for the optional parallel, batched ``tiled_encode``."""
+
+    encode_batch: int
+    active: bool = False
+    compile_tried: bool = False
+    compiled_encode: Callable | None = None
+    encode_disabled: bool = False
+    skipped_keys: OrderedDict = dataclasses.field(default_factory=OrderedDict)
+    verified_keys: OrderedDict = dataclasses.field(default_factory=OrderedDict)
+
+
+def _encode_active(vae) -> bool:
+    path = getattr(vae, "_sgl_tpu_encode_path", None)
+    return path is not None and path.active and not vae.training
+
+
+def _batches_encode(vae, forward_fn) -> bool:
+    if not (
+        _encode_active(vae)
+        and forward_fn == vae.encode
+        and not hasattr(vae.encoder, "loss_info")
+        and not _has_forward_hooks(vae.encoder, vae.quant_conv)
+    ):
+        return False
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        is_layerwise_offloaded_module,
+    )
+
+    return not is_layerwise_offloaded_module(vae)
+
+
+@contextlib.contextmanager
+def enable_parallel_encode(vae):
+    """Scope ``parallel_tiling=True`` (when allowed) and batched tile encoding
+    to one visual encoding call. Must be entered symmetrically by every replica
+    rank so ``tiled_encode``'s all-gather cannot deadlock."""
+    path: ParallelEncodePath | None = getattr(vae, "_sgl_tpu_encode_path", None)
+    if path is None or vae.training:
+        yield
+        return
+    prev_parallel = vae.parallel_tiling
+    prev_active = path.active
+    if vae.sglang_config.use_parallel_tiling:
+        vae.parallel_tiling = True
+    path.active = True
+    try:
+        yield
+    finally:
+        path.active = prev_active
+        vae.parallel_tiling = prev_parallel
+
+
+def parallel_encode_stage(original, stage, batch, server_args):
+    """``HookRegistry`` AROUND hook on ``MiniMaxH3VisualEncodingStage.forward``."""
+    from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+
+    vae = getattr(stage, "video_vae", None)
+    if (
+        vae is None
+        or getattr(vae, "_sgl_tpu_encode_path", None) is None
+        or not quality_allows(batch.quality, "lossless")
+    ):
+        return original(stage, batch, server_args)
+    with enable_parallel_encode(vae):
+        return original(stage, batch, server_args)
+
+
+parallel_encode_stage.__wrapped_by_sglang_tpu__ = True
+
+
+def _ensure_encode_compiled(vae, path: ParallelEncodePath) -> None:
+    if path.compile_tried:
+        return
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    path.compile_tried = True
+    encoder, quant_conv = vae.encoder, vae.quant_conv
+
+    def _encode_chunk(x: torch.Tensor) -> torch.Tensor:
+        return quant_conv(encoder(x))
+
+    # Static shapes without fullgraph (as in vae_opt.py) so a variant past
+    # Dynamo's recompile limit runs eagerly instead of dropping the compile.
+    try:
+        path.compiled_encode = torch.compile(
+            _encode_chunk,
+            backend=current_platform.get_compile_backend(),
+            dynamic=False,
+        )
+    except Exception as exc:
+        path.compiled_encode = None
+        path.encode_disabled = True
+        logger.warning(
+            "MiniMax H3 image VAE: encoder torch.compile setup failed (%s: %s); "
+            "running eagerly",
+            type(exc).__name__,
+            exc,
+        )
+
+
+def _run_encode_chunk(
+    vae, path: ParallelEncodePath, chunk: torch.Tensor
+) -> torch.Tensor:
+    def _disable() -> None:
+        path.compiled_encode = None
+        path.encode_disabled = True
+
+    key = ("encode", tuple(chunk.shape), chunk.dtype, chunk.device)
+    return _run_with_fallback(
+        path.compiled_encode,
+        lambda x: vae.quant_conv(vae.encoder(x)),
+        (chunk,),
+        key,
+        path.skipped_keys,
+        path.verified_keys,
+        _disable,
+        "encoder",
+    )
+
+
+def _run_encode_tiles(vae, tiles, tile_indices, cls_agg, stock):
+    local = [tiles[index] for index in tile_indices]
+    if not local:
+        return []
+    shape = local[0].shape
+    if any(tile.shape != shape for tile in local):
+        return stock(vae, tiles, tile_indices, vae.encode, cls_agg, tile_batch=1)
+
+    path: ParallelEncodePath = vae._sgl_tpu_encode_path
+    # Respect --performance-mode memory (which resets decoder_tile_batch to 1).
+    chunk_size = 1 if vae.decoder_tile_batch == 1 else path.encode_batch
+    batch_size = int(shape[0])
+    _ensure_encode_compiled(vae, path)
+
+    with torch.no_grad():
+        stacked = torch.cat(local, dim=0)
+        total = int(stacked.shape[0])
+        outputs = []
+        for offset in range(0, total, chunk_size):
+            piece = stacked[offset : offset + chunk_size]
+            valid = int(piece.shape[0])
+            if valid < chunk_size:
+                pad = piece[:1].expand(chunk_size - valid, *piece.shape[1:])
+                piece = torch.cat([piece, pad], dim=0)
+            elif total > chunk_size:
+                # Own storage at offset 0 so multi-chunk slices reuse one compile.
+                piece = piece.clone()
+            outputs.append(_run_encode_chunk(vae, path, piece)[:valid])
+        encoded = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+        return list(encoded.split(batch_size, dim=0))
