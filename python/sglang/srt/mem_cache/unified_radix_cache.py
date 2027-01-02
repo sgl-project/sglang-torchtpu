@@ -743,17 +743,22 @@ class UnifiedRadixCache(BasePrefixCache):
             result = self.linker.match(params.key, params.req, result)
         return result
 
-    def _linker_offload_skip_prefix(self, req: Req, token_ids):
+    def _linker_offload_skip_prefix(
+        self, req: Req, token_ids, token_ids_len: Optional[int] = None
+    ):
         # Skip uploads delegated to another writer (e.g. PD prefill), keeping local tree inserts.
         # Convert the request's raw-token skip boundary to page-aligned radix-key units.
         if self.linker is None:
             return nullcontext()
+        cap_len = len(token_ids) if token_ids_len is None else token_ids_len
+        skip_limit = slice(None, req.linker_offload_skip_prefix_len).indices(cap_len)[1]
         skip_key = RadixKey(
-            token_ids[: req.linker_offload_skip_prefix_len],
+            token_ids,
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
+            limit=skip_limit,
             cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
+        ).page_aligned_view(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
     def supports_fast_match_prefix(self) -> bool:
@@ -1763,7 +1768,8 @@ class UnifiedRadixCache(BasePrefixCache):
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
-        token_ids = req.full_untruncated_fill_ids[:up_to]
+        full_ids = req.full_untruncated_fill_ids
+        token_ids_len = slice(None, up_to).indices(len(full_ids))[1]
 
         if self.disable:
             if is_finished:
@@ -1772,7 +1778,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         kv_indices_orig = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : len(token_ids)
+            req.kv.req_pool_idx, :token_ids_len
         ]
 
         # components prepare insert data + return effective cache_len
@@ -1785,12 +1791,12 @@ class UnifiedRadixCache(BasePrefixCache):
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
         )
-        effective_cache_len = len(token_ids)
+        effective_cache_len = token_ids_len
         for comp in self._components_tuple:
             cl = comp.prepare_for_caching_req(
                 req=req,
                 insert_params=insert_params,
-                token_ids_len=len(token_ids),
+                token_ids_len=token_ids_len,
                 is_finished=is_finished,
             )
             if cl is not None:
@@ -1800,9 +1806,10 @@ class UnifiedRadixCache(BasePrefixCache):
             effective_cache_len = comp.floor_cache_len(effective_cache_len)
 
         radix_key = RadixKey(
-            token_ids[:effective_cache_len],
+            full_ids,
             req.extra_key,
             is_bigram=self.tree_core.is_eagle,
+            limit=max(0, effective_cache_len),
             cache_salt=req.cache_salt,
         )
 
@@ -1827,7 +1834,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         kv_indices = kv_indices_orig[:effective_cache_len]
 
-        radix_key = radix_key.page_aligned(self.page_size)
+        radix_key = radix_key.page_aligned_view(self.page_size)
         page_aligned_len = len(radix_key)
         values = kv_indices[:page_aligned_len].to(dtype=torch.int64, copy=True)
 
@@ -1843,7 +1850,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if reuse_existing_mamba:
             insert_params.allow_missing_mamba = True
         try:
-            with self._linker_offload_skip_prefix(req, token_ids):
+            with self._linker_offload_skip_prefix(req, full_ids, token_ids_len):
                 result = self.insert(insert_params)
         finally:
             if reuse_existing_mamba:
@@ -1869,24 +1876,33 @@ class UnifiedRadixCache(BasePrefixCache):
         # Split the leaf at the prompt boundary so eviction can drop the output
         # KV without the prompt. prev_prefix_len keeps the overlapping indices
         # from being freed as duplicates.
-        prompt_key = RadixKey(
-            req.origin_input_ids,
-            req.extra_key,
-            is_bigram=self.tree_core.is_eagle,
-            cache_salt=req.cache_salt,
-        ).page_aligned(self.page_size)
+        prompt_raw_len = len(req.origin_input_ids)
+        prompt_logical_len = (
+            max(0, prompt_raw_len - 1) if self.tree_core.is_eagle else prompt_raw_len
+        )
+        prompt_key_len = (
+            (prompt_logical_len // self.page_size) * self.page_size
+            if self.page_size > 1
+            else prompt_logical_len
+        )
         if (
             len(self._components_tuple) == 1
             and self._components_tuple[0].component_type == BASE_COMPONENT_TYPE
-            and 0 < len(prompt_key) < len(radix_key)
+            and 0 < prompt_key_len < len(radix_key)
         ):
+            prompt_key = RadixKey(
+                req.origin_input_ids,
+                req.extra_key,
+                is_bigram=self.tree_core.is_eagle,
+                cache_salt=req.cache_salt,
+            ).page_aligned_view(self.page_size)
             self.insert(
                 replace(
                     insert_params,
                     key=prompt_key,
-                    value=values[: len(prompt_key)],
-                    prev_prefix_len=len(prompt_key),
-                    inserted_len=len(prompt_key),
+                    value=values[:prompt_key_len],
+                    prev_prefix_len=prompt_key_len,
+                    inserted_len=prompt_key_len,
                     priority=min(
                         insert_params.priority + 1, torch.iinfo(torch.int64).max
                     ),
@@ -1896,17 +1912,23 @@ class UnifiedRadixCache(BasePrefixCache):
         # With PD decode radix caching, SWA matching can stop short of the inserted path.
         # Repoint from that path to protect all tree-owned KV.
         new_last_node = result.last_device_node
-        new_indices = self.path_device_indices(new_last_node)
+        new_indices_len, new_indices_suffix = (
+            self.tree_core.collect_full_device_indices_suffix(
+                new_last_node,
+                self.root_node_handle(),
+                req.kv.cache_protected_len,
+            )
+        )
         new_prefix_len = result.prefix_len
-        assert req.kv.cache_protected_len <= len(new_indices) + self.page_size - 1, (
-            f"{req.kv.cache_protected_len=}, {len(new_indices)=}, {page_aligned_len=}"
+        assert req.kv.cache_protected_len <= new_indices_len + self.page_size - 1, (
+            f"{req.kv.cache_protected_len=}, {new_indices_len=}, {page_aligned_len=}"
         )
         assert (
-            new_prefix_len <= len(new_indices) and len(new_indices) == page_aligned_len
-        ), f"{new_prefix_len=}, {len(new_indices)=}, {page_aligned_len=}"
+            new_prefix_len <= new_indices_len and new_indices_len == page_aligned_len
+        ), f"{new_prefix_len=}, {new_indices_len=}, {page_aligned_len=}"
         self.req_to_token_pool.write(
-            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, len(new_indices))),
-            new_indices[req.kv.cache_protected_len :],
+            (req.kv.req_pool_idx, slice(req.kv.cache_protected_len, new_indices_len)),
+            new_indices_suffix,
         )
 
         self.unlock(req.lock)
@@ -1927,7 +1949,7 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
         # Update req fields
-        req.kv.protect_prefix(len(new_indices))
+        req.kv.protect_prefix(new_indices_len)
         req.last_node = new_last_node
 
         # cleanup
@@ -1946,7 +1968,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 self.session_refs.register_session_ref(
                     req,
                     leaf=self.finished_session_leaf(
-                        result.last_device_node, len(prompt_key)
+                        result.last_device_node, prompt_key_len
                     ),
                 )
 
@@ -1955,7 +1977,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if (
             not is_finished
             and result.swa_branch_inserted
-            and effective_cache_len < len(token_ids)
+            and effective_cache_len < token_ids_len
             and up_to >= len(req.origin_input_ids)
         ):
             self.checkpoint_into_tree(req, up_to=up_to, **kwargs)

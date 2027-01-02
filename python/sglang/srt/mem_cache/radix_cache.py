@@ -21,6 +21,7 @@ limitations under the License.
 The radix tree data structure for managing the KV cache.
 """
 
+import ctypes
 import heapq
 import logging
 import sys
@@ -30,6 +31,14 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Iterator, List, Optional, Tuple, Union
 
 import torch
+
+_INT_ARRAY_TYPECODES = frozenset(("b", "B", "h", "H", "i", "I", "l", "L", "q", "Q"))
+try:
+    _LIBC_MEMCMP = ctypes.CDLL(None).memcmp
+    _LIBC_MEMCMP.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    _LIBC_MEMCMP.restype = ctypes.c_int
+except Exception:
+    _LIBC_MEMCMP = None
 
 logger = logging.getLogger(__name__)
 
@@ -148,8 +157,32 @@ class RadixKey:
     def page_aligned(self, page_size: int) -> RadixKey:
         if page_size == 1:
             return self
-        aligned_len = len(self) // page_size * page_size
+        cur_len = len(self)
+        aligned_len = (cur_len // page_size) * page_size
+        if aligned_len == cur_len:
+            return self
         return self[:aligned_len]
+
+    def page_aligned_view(self, page_size: int) -> RadixKey:
+        """Return a zero-copy ``limit``-capped view aligned down to ``page_size``."""
+        if page_size == 1:
+            return self
+        cur_len = len(self)
+        aligned_len = (cur_len // page_size) * page_size
+        if aligned_len == cur_len:
+            return self
+        raw_limit = (
+            0
+            if aligned_len == 0
+            else (aligned_len + 1 if self.is_bigram else aligned_len)
+        )
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            is_bigram=self.is_bigram,
+            limit=raw_limit,
+            cache_salt=self.cache_salt,
+        )
 
     def maybe_to_bigram_view(
         self,
@@ -191,25 +224,55 @@ class RadixKey:
         assert type(t0) is type(t1), (type(t0), type(t1))
         n = min(self._raw_len(), other._raw_len() - offset)
 
-        # Exponential search for the first diverging token: gallop in doubling
-        # windows (one C-level slice compare each), then binary-search the window
-        # holding the divergence -- no per-token Python loop on long shared prefixes.
+        # Fast path for integer array.array buffers: single zero-copy C memcmp
+        # verifies full-edge matches (the common case on every ancestor node)
+        # without slicing or numpy dispatch overhead, falling back to zero-copy
+        # binary search only on the diverging node.
         matched_tokens = n
-        lo = 0
-        step = 1
-        while lo < n:
-            hi = lo + step if lo + step < n else n
-            if t0[lo:hi] != t1[offset + lo : offset + hi]:
+        if (
+            n > 0
+            and _LIBC_MEMCMP is not None
+            and isinstance(t0, array)
+            and isinstance(t1, array)
+            and t0.typecode == t1.typecode
+            and t0.typecode in _INT_ARRAY_TYPECODES
+        ):
+            itemsize = t0.itemsize
+            p0, _ = t0.buffer_info()
+            p1, _ = t1.buffer_info()
+            base1 = p1 + offset * itemsize
+            if _LIBC_MEMCMP(p0, base1, n * itemsize) != 0:
+                lo, hi = 0, n
                 while hi - lo > 1:
                     mid = (lo + hi) // 2
-                    if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                    if (
+                        _LIBC_MEMCMP(
+                            p0 + lo * itemsize,
+                            base1 + lo * itemsize,
+                            (mid - lo) * itemsize,
+                        )
+                        == 0
+                    ):
                         lo = mid
                     else:
                         hi = mid
                 matched_tokens = lo
-                break
-            lo = hi
-            step *= 2
+        else:
+            lo = 0
+            step = 1
+            while lo < n:
+                hi = lo + step if lo + step < n else n
+                if t0[lo:hi] != t1[offset + lo : offset + hi]:
+                    while hi - lo > 1:
+                        mid = (lo + hi) // 2
+                        if t0[lo:mid] == t1[offset + lo : offset + mid]:
+                            lo = mid
+                        else:
+                            hi = mid
+                    matched_tokens = lo
+                    break
+                lo = hi
+                step *= 2
 
         if self.is_bigram:
             matched = max(0, min(matched_tokens - 1, len(self), len(other) - offset))

@@ -612,6 +612,14 @@ class UnifiedTreeCoreInterface(ABC):
         """Concatenate FULL device values from from_node up to (exclusive) until_node."""
         ...
 
+    def collect_full_device_indices_suffix(
+        self, from_node_id: NodeId, until_node_id: NodeId, start_offset: int
+    ) -> tuple[int, torch.Tensor]:
+        """Return ``(total_len, indices[start_offset:])`` along the path from
+        ``from_node`` up to (exclusive) ``until_node``, in root order."""
+        full = self.collect_full_device_indices(from_node_id, until_node_id)
+        return len(full), full[start_offset:]
+
     @abstractmethod
     def begin_insert(self, params: InsertParams) -> InsertStepResult:
         """Start the (single-flight) insert, running to its first barrier or completion."""
