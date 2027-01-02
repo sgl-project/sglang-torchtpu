@@ -1556,11 +1556,19 @@ def sparse_attention_owned_rows_dcp(
     passes = rows.shape[1] // width
     if passes > 1:
         counts = jnp.sum(rows >= 0, axis=-1)
+        num_chunks = num_tokens // chunk
+        chunk_need = (
+            jnp.max(counts.reshape(num_chunks, chunk), axis=1) + width - 1
+        ) // width
+        # Only chunks holding a token with more than `width` rows run passes;
+        # visit just those (their indices first, in order).
+        overflow = chunk_need > 1
+        overflow_chunks = jnp.argsort(~overflow, stable=True).astype(jnp.int32)
 
-        def chunk_body(c, carry):
+        def chunk_body(i, carry):
+            c = overflow_chunks[i]
             start = c * chunk
-            most = jnp.max(lax.dynamic_slice_in_dim(counts, start, chunk))
-            need = (most + width - 1) // width
+            need = chunk_need[c]
             seq = lax.dynamic_slice_in_dim(seq_ids, start, chunk)
             end = jnp.clip(token_end - start, 0, chunk)
 
@@ -1597,8 +1605,10 @@ def sparse_attention_owned_rows_dcp(
             return out, lse_acc
 
         out, lse = lax.cond(
-            jnp.max(counts) > width,
-            lambda carry: lax.fori_loop(0, num_tokens // chunk, chunk_body, carry),
+            jnp.any(overflow),
+            lambda carry: lax.fori_loop(
+                0, jnp.sum(overflow, dtype=jnp.int32), chunk_body, carry
+            ),
             lambda carry: carry,
             (out, lse),
         )
