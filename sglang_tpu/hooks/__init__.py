@@ -691,6 +691,11 @@ def register() -> None:
     register_tpu_transfer_backend()
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
+    if envs.SGLANG_TPU_FAST_RADIX_MATCH.get():
+        # Imported after the TPU check: it pulls in the radix tree internals.
+        from sglang_tpu.hooks.fast_radix_match import hook_specs as fast_radix_hooks
+
+        HOOKS.extend(fast_radix_hooks())
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 

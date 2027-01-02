@@ -112,6 +112,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        "SGLANG_TPU_FAST_RADIX_MATCH",
         # Host-side HiCache async ready-count polling cadence.
         "SGLANG_HICACHE_QUIET_SYNC_EVERY",
         # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):

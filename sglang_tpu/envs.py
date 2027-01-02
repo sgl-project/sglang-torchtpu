@@ -978,6 +978,10 @@ class TpuEnvs:
     # slot are static per compiled batch, so a cap sized for the largest batch leaves
     # smaller ones untouched. -1 = no cap; 0 = every slot rebuilds. Same bits either way.
     SGLANG_TPU_GLM_LOOP_PREFIX_STASH_MIB = EnvInt(-1)
+    # Lossless host-side radix prefix-match accelerator: zero-copy read-only
+    # prompt views, SIMD/memoryview RadixKey.match_at, and path-verified
+    # O(depth) match_prefix caching with full component validator + LRU replay.
+    SGLANG_TPU_FAST_RADIX_MATCH = EnvBool(True)
 
     # With the two-level all-reduce on: TP all-reduces of more rows than it takes,
     # up to this many, run the flat two-shot Pallas all-reduce
