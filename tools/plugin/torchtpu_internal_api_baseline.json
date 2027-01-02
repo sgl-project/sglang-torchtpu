@@ -162,6 +162,7 @@
   "torch_tpu._internal.pallas.pallas": [
     "sglang_tpu/attention/pallas/mla_sparse/kv_cache_utils.py",
     "sglang_tpu/attention_pallas_rpa_pcp.py",
+    "sglang_tpu/megakernels/dflash2_megakernel/ops.py",
     "sglang_tpu/megakernels/glm_flash_megakernel/ops.py",
     "sglang_tpu/megakernels/k3_megakernel/ops.py",
     "sglang_tpu/megakernels/muse_megakernel/ops.py",

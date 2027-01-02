@@ -7,7 +7,7 @@ import dataclasses
 import math
 from abc import abstractmethod
 from collections.abc import Callable
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import msgspec
 import torch
@@ -40,6 +40,9 @@ from sglang_tpu.experimental.speculative.draft_kv_retention import (
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+
+if TYPE_CHECKING:
+    from sglang_tpu.megakernels.dflash2_megakernel import DFlash2Megakernel
 
 # (step_logits [pbs, V], step_idx) -> sampled [pbs] tokens.
 DraftSampler = Callable[[torch.Tensor, int], torch.Tensor]
@@ -100,6 +103,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
     kv_ring_floors: DraftKvRingFloors | None = None
+    # Set by alloc_memory_pool when SGLANG_TPU_DFLASH2_MEGAKERNEL is enabled.
+    dflash2_megakernel: DFlash2Megakernel | None = None
     # Whether the worker seeds per-request draft state after extend and commit.
     seeds_draft_state = False
 
@@ -277,6 +282,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         return window
 
     def precompile_draft(self) -> None:
+        if self.dflash2_megakernel is not None:
+            return
         self._compile_policy().precompile_draft(
             self.model_runner.attn_backend,
             kv_writer=self._write_draft_kv_eager,
