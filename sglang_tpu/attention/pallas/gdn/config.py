@@ -288,6 +288,9 @@ class GDNConfig:
     # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
+    # VMEM a decode / verify call reserves beyond its tile's estimate, for
+    # Mosaic's internal scratch; the rest stays free for XLA's prefetches.
+    DECODE_VMEM_HEADROOM_BYTES: ClassVar[int] = 8 * 1024 * 1024
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
     @classmethod

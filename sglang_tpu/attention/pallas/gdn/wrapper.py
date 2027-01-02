@@ -15,8 +15,9 @@
 # Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
 # Source: src/vllm_torchtpu/kernels/gdn/v3/wrapper.py
 # SGLang changes: packed SMEM metadata and packed KDA weights operands, the
-# decode/verify compact path (no f32 copy, no row padding), and the batch
-# padding to lcm(packing, INVERT_BLOCK).
+# decode/verify compact path (no f32 copy, no row padding), the batch
+# padding to lcm(packing, INVERT_BLOCK), and the KDA decode call's VMEM limit
+# sized to its tile with its HBM operands pinned (v7).
 # Synced with vllm-project/vllm-torchtpu#1927 (split state in/out windows)
 # and #1999 (VMEM-sized decode and prefill tiles for GDN and KDA).
 
@@ -40,6 +41,7 @@ from sglang_tpu.attention.pallas.gdn import (
     vmem_ldst,
 )
 from sglang_tpu.kda_layout import kda_packed_weights_shape
+from sglang_tpu.pallas_export import get_tpu_generation
 
 
 def inner_kernel(
@@ -666,6 +668,36 @@ def fused_conv1d_gdn(
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
         )
+    # The kernel holds its whole vmem_limit for the duration of the call, so
+    # the default fraction leaves XLA no VMEM to prefetch the operands of the
+    # ops around it (at decode, the output projection's weight). A dense KDA
+    # decode / verify tile needs its estimate plus Mosaic's internal scratch
+    # (measured on tpu7x; the GDN estimate is not, so GDN keeps the default).
+    decode_call_vmem_limit_bytes = decode_vmem_limit_bytes
+    pin_hbm = get_tpu_generation() >= 7
+    if not pooled and is_kda and pin_hbm:
+        decode_call_vmem_limit_bytes = min(
+            decode_vmem_limit_bytes,
+            tiling.get_vmem_estimate_bytes(
+                tile_b=decode_tile_size,
+                chunk_sz=window_size,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                act_out_bytes=jnp.dtype(act_out_dtype).itemsize,
+                rec_state_bytes=jnp.dtype(recurrent_state.dtype).itemsize,
+                num_lanes=num_lanes,
+                conv_state_dim_size=conv_state.shape[-1],
+                is_decode=True,
+                window_size=window_size,
+                attention_mode=attention_mode,
+                state_out_buffers=decode_state_out_buffers,
+                num_sublanes=num_sublanes,
+            )
+            + config.GDNConfig.DECODE_VMEM_HEADROOM_BYTES,
+        )
 
     batch_padding_size = padded_batch_size - batch_size
     num_v_padding_size = aligned_num_v_heads - n_v
@@ -810,12 +842,35 @@ def fused_conv1d_gdn(
 
         if in_act is None and zero_initialize_out:
             in_act = jnp.zeros_like(out_shape)
+        # The kernel DMAs its activations and states from / to HBM. With VMEM
+        # left free (see decode_call_vmem_limit_bytes), XLA may place small
+        # ones in VMEM, where the pipeline's copies become vector load/store
+        # loops on the core; pin them, as sconv_wrapper does.
+        pin = (
+            decode_call_vmem_limit_bytes < decode_vmem_limit_bytes
+            and mode != config.GDNMode.PER_SEQ
+        )
+        act_inputs = (qkv, b, a)
+        if pin:
+            act_inputs = tuple(
+                pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in act_inputs
+            )
+            in_conv_state, in_recurrent_state = (
+                pltpu.with_memory_space_constraint(x, pltpu.HBM)
+                for x in (in_conv_state, in_recurrent_state)
+            )
         if in_act is not None:
+            if pin:
+                in_act = pltpu.with_memory_space_constraint(in_act, pltpu.HBM)
             out_shape = in_act
             in_out_spec = hbm_spec
             input_output_aliases[num_metadata + 3 + num_state_inputs] = 0
 
-        vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
+        vmem_limit_bytes = (
+            config.GDNConfig.get_vmem_limit_bytes(window_size)
+            if mode == config.GDNMode.PER_SEQ
+            else decode_call_vmem_limit_bytes
+        )
 
         return pl.pallas_call(
             functools.partial(outer_kernel, cfg=cfg, metadata_layout=metadata_layout),
@@ -841,9 +896,7 @@ def fused_conv1d_gdn(
             metadata=cfg.get_metadata(),
         )(
             metadata_obj,
-            qkv,
-            b,
-            a,
+            *act_inputs,
             in_conv_state,
             in_recurrent_state,
             in_act,
