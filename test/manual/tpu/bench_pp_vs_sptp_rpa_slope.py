@@ -444,6 +444,7 @@ def main():
     # results[(q_len, variant)] = list of (kv_len, per_2kv_ms, full_layer_ms)
     results: dict[tuple[int, str], list[tuple[int, float, float]]] = {}
 
+    failed = False
     for q_len in q_lens_sweep:
         rng = np.random.default_rng(1000 + q_len)
         q2 = _pack_q(q_len, 2, rng)
@@ -498,8 +499,8 @@ def main():
                         total_q_tokens=q_len,
                         num_seqs=1,
                         num_page_indices=num_page_indices,
-                        dtype_q=jnp.bfloat16,
-                        dtype_kv=jnp.float8_e4m3fn,
+                        dtype_q=q2.dtype,
+                        dtype_kv=kv_pool_sptp.dtype,
                         page_size=PAGE_SIZE,
                         sm_scale=SM_SCALE,
                         sliding_window=None,
@@ -558,6 +559,7 @@ def main():
             for variant in variants:
                 fn, cfgs = fn_cache[variant]
                 if fn is None:
+                    failed = True
                     msg = str(cfgs).splitlines()[0][:70]
                     print(
                         f"{kv_len:8d} | {variant:25s} | FAILED: {msg}",
@@ -677,6 +679,7 @@ def main():
                         flush=True,
                     )
                 except Exception as exc:
+                    failed = True
                     msg = str(exc).splitlines()[0][:70]
                     print(
                         f"{kv_len:8d} | {variant:25s} | FAILED: {msg}",
@@ -718,6 +721,9 @@ def main():
                 f"{s16:19.3f} | {ic2:17.3f} | {ratio_s}"
             )
         print("-" * 119)
+
+    if failed:
+        raise SystemExit("Incomplete RPA sweep. See FAILED rows above.")
 
 
 if __name__ == "__main__":
