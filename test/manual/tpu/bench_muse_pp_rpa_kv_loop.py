@@ -3,7 +3,8 @@
 
 Compare the serving default with a rolled KV-head loop. Keep fused streams and
 exponential offload disabled. Use --bkv 1024 to isolate the loop. Small cases
-also check both paths against the existing FP32 reference.
+also check both paths against the existing FP32 reference. For a failed small
+case use --audit-writes --cases ragged_multi_req to inspect the page writes.
 """
 
 import argparse
@@ -131,15 +132,99 @@ def compare(case, refs, control, candidate):
     passed = kv_exact and max_abs < 0.05 and min_cos > 0.9995
     if f32_cos is not None:
         passed &= min(f32_cos) > 0.995
-    return dict(
-        case=case.name,
-        kv_exact=kv_exact,
-        output_exact=exact,
-        max_abs=max_abs,
-        min_cos=min_cos,
-        f32_cos=f32_cos,
-        passed=passed,
+    return {
+        "case": case.name,
+        "kv_exact": kv_exact,
+        "output_exact": exact,
+        "max_abs": max_abs,
+        "min_cos": min_cos,
+        "f32_cos": f32_cos,
+        "passed": passed,
+    }
+
+
+def write_errors(case, pages, before, new_kv, actual, reference):
+    """Check bytes by logical region, independent of the kernel write schedule.
+
+    The fixture gives every sequence its own permuted page IDs. Keep padding
+    separate from live tokens, including page zero and stray unmapped pages.
+    """
+    page_size = before.shape[-1]
+    table = pages.reshape(len(case.ctxs), -1)
+    if (
+        np.unique(table).size != table.size
+        or table.min() < 1
+        or table.max() >= len(before)
+    ):
+        raise ValueError("expected disjoint one-based page IDs")
+    if before.shape != actual.shape or before.shape != reference.shape:
+        raise ValueError("incompatible pools")
+    if new_kv.shape[:-1] != before.shape[1:-1] or new_kv.shape[-1] < sum(case.q_lens):
+        raise ValueError("incomplete KV operand")
+
+    regions = np.zeros((len(before), page_size), dtype=np.int8)
+    expected = before.copy()
+    offset = 0
+    for ids, ctx, count in zip(table, case.ctxs, case.q_lens, strict=True):
+        for pos in range(ctx + count):
+            page = ids[pos // page_size]
+            lane = pos % page_size
+            if pos < ctx:
+                regions[page, lane] = 1
+            else:
+                regions[page, lane] = 2
+                expected[page, ..., lane] = new_kv[..., offset + pos - ctx]
+        offset += count
+
+    def errors(other):
+        diff = (actual != other).reshape(len(before), -1, page_size)
+        by_lane = np.count_nonzero(diff, axis=1)
+        return {
+            name: int(by_lane[regions == index].sum())
+            for index, name in enumerate(("unused", "prefix", "append"))
+        }
+
+    return {"vs_expected": errors(expected), "vs_default": errors(reference)}
+
+
+def audit_writes(case, bkv):
+    """Cross the KV block size and loop flag on small fixtures without timing."""
+    qs, kv, pool, lengths, pages, cu_q, dist, _ = verify._build_pool_and_inputs(
+        case, num_kv_groups=verify.N_KV_GROUPS
     )
+    before = np.asarray(pool).view(np.uint8)
+    operands = np.concatenate([np.asarray(group).view(np.uint8) for group in kv])
+    reference = None
+    passed = True
+    for size in dict.fromkeys((rpa.DEFAULT_GLOBAL_BKV, bkv)):
+        for rolled in (False, True):
+            result, out = layer(
+                pool.copy(), qs, kv, lengths, pages, cu_q, dist, bkv=size, rolled=rolled
+            )
+            jax.block_until_ready((result, out))
+            actual = np.asarray(result).view(np.uint8)
+            if reference is None:
+                reference = actual
+            counts = write_errors(
+                case, np.asarray(pages), before, operands, actual, reference
+            )
+            ok = not any(counts["vs_default"].values()) and not any(
+                counts["vs_expected"][key] for key in ("prefix", "append")
+            )
+            print(
+                json.dumps(
+                    {
+                        "audit": case.name,
+                        "bkv": size,
+                        "rolled": rolled,
+                        "mismatched_bytes": counts,
+                        "passed": ok,
+                    }
+                ),
+                flush=True,
+            )
+            passed &= ok
+    return passed
 
 
 def run(case, bkv, rounds, iters):
@@ -177,11 +262,23 @@ def main():
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--iters", type=int, default=6)
+    parser.add_argument(
+        "--audit-writes",
+        action="store_true",
+        help="Check small-case KV writes against the input bytes for both loop settings. Skip timings.",
+    )
     args = parser.parse_args()
     if args.rounds < 2 or args.rounds % 2 or args.iters < 1:
         parser.error("Use a positive even round count and at least one iteration")
     if jax.default_backend() != "tpu":
         parser.error("Run on TPU")
+    if args.audit_writes:
+        if any(not CASES[name].check_f32_ref for name in args.cases):
+            parser.error("--audit-writes requires explicit small cases")
+        passed = True
+        for name in args.cases:
+            passed &= audit_writes(CASES[name], args.bkv)
+        return 0 if passed else 1
     print(
         f"baseline={rpa.DEFAULT_GLOBAL_BKV} rolled={args.bkv} "
         f"groups={verify.N_KV_GROUPS} rounds={args.rounds} iters={args.iters}",
