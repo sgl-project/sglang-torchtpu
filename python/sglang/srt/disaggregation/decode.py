@@ -98,6 +98,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_index_k_page_tokens
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
+from sglang.srt.managers.schedule_policy import decode_admission_key
 from sglang.srt.managers.scheduler_components.health_probe import (
     ProbeAction,
     finished_probe_count,
@@ -1812,6 +1813,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
             queue.sort(key=lambda r: r.req.priority * priority_sign)
             self.queue.reorder(queue)
+        else:
+            admission_key = decode_admission_key()
+            if admission_key is not None:
+                queue.sort(key=lambda r: admission_key(r.req))
+                self.queue.reorder(queue)
 
         # First, remove all failed requests from the queue
         for i, decode_req in enumerate(queue):
@@ -4637,7 +4643,7 @@ class SchedulerDisaggregationDecodeMixin:
         if finished_probes is None:
             return None
 
-        if self.enable_priority_scheduling:
+        if self.enable_priority_scheduling or decode_admission_key() is not None:
             self.waiting_queue.reorder(
                 self.policy.calc_priority(self.waiting_queue, running_batch)
             )

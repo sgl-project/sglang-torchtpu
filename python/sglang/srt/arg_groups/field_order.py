@@ -571,6 +571,7 @@ POSITIONAL_FIELD_ORDER = (
     "hybrid_cache_checkpoints_level",
     "disaggregation_max_top_logprobs_num",
     "shortest_prefill_aging_factor",
+    "lpf_yield_tokens_per_arrival",
     "enable_token_space_processor",
     "indexer_kv_cache_dtype",
     "enable_flashmla_prefill_token_packing",
