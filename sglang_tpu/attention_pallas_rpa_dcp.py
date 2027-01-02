@@ -425,19 +425,30 @@ def cp_lse_ag_out_rs(
     global_lse = torch.where(torch.isfinite(m), m_safe + torch.log(total), m)
 
     weight = torch.exp(lse - global_lse).unsqueeze(-1)
+    if value_proj is not None:
+        assert scatter_heads, "value_proj needs scatter_heads"
+        # The weight is one scalar per (token, head), so it commutes with the
+        # head's projection: project the raw partial (no wait on the LSE
+        # gather) and scale the V-lane result. Head-major [H, T, V]: the
+        # reduce-scatter splits the leading dim.
+        # With a bf16 rs_dtype the projection is rounded to bf16 here and the
+        # scaled result again before the reduce-scatter.
+        projected = torch.bmm(
+            out.to(rs_dtype).transpose(0, 1), value_proj.to(rs_dtype)
+        ).to(torch.float32)
+        weight_hm = weight.transpose(0, 1)
+        projected = torch.where(
+            weight_hm > 0, projected * weight_hm, torch.zeros_like(projected)
+        )
+        out_own = group.reduce_scatter_along_dim(projected.to(rs_dtype), dim=0)
+        return out_own.transpose(0, 1).contiguous(), own_heads(
+            global_lse, world_size, dcp_rank
+        )
     out_f32 = out.to(torch.float32)
     weighted = torch.where(weight > 0, out_f32 * weight, torch.zeros_like(out_f32))
     if rs_dtype is not None:
         weighted = weighted.to(rs_dtype)
     if not scatter_heads:
-        assert value_proj is None, "value_proj needs scatter_heads"
         return group.all_reduce(weighted), global_lse
-    if value_proj is not None:
-        # Head-major [H, T, V]: the reduce-scatter splits the leading dim.
-        projected = torch.bmm(weighted.transpose(0, 1), value_proj.to(weighted.dtype))
-        out_own = group.reduce_scatter_along_dim(projected, dim=0)
-        return out_own.transpose(0, 1).contiguous(), own_heads(
-            global_lse, world_size, dcp_rank
-        )
     out_own = group.reduce_scatter_along_dim(weighted, dim=1).contiguous()
     return out_own, own_heads(global_lse, world_size, dcp_rank)
