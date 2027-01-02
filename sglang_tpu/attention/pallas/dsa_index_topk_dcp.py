@@ -632,3 +632,90 @@ def kpool_cut_rows(
     pools = kpool_cut_pools(picked, scores, cuts)
     _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, picked.shape[0])
     return expand_picked(pools, pos, valid, topk=topk, kpool=kpool, out_width=out_width)
+
+
+def kpool_cut_rows_local(
+    picked: jax.Array,  # i32[T, n_pick]; this rank's global pool ids, -1 padded
+    scores: jax.Array,  # i32[T, n_pick]; their f32 score bits (-inf where -1)
+    cuts: jax.Array,  # i32[>= T, 2]; each row's cut for this rank
+    kv_lens: jax.Array,  # i32[max_num_seqs]; global
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]
+    dcp_rank: jax.Array,  # i32[1]
+    *,
+    topk: int,
+    kpool: int,
+    page_size: int,
+    dcp_size: int,
+    out_width: int,
+) -> jax.Array:
+    """``kpool_cut_rows`` as the DCP attention op localizes it: this rank's
+    rows in local stripe positions, left-packed, -1 after, ``i32[T,
+    out_width]`` (what ``dcp_topk_compact_tc`` makes of ``kpool_cut_rows``).
+
+    A pool's ``kpool`` tokens share one page, so the pools are localized and
+    compacted at pool granularity (a quarter of the token width for kpool 4)
+    and expanded after, instead of expanding every row to ``topk`` token
+    columns and compacting those; the open-pool tail follows if this rank
+    owns its page.
+    """
+    from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
+        dcp_topk_compact_tc,
+        dcp_topk_compact_tc_supported,
+    )
+
+    num_tokens, n_pick = picked.shape
+    if out_width < topk + kpool - 1:
+        raise ValueError(f"out_width {out_width} cannot hold {topk} rows and a tail")
+    # The compaction works on whole 8-row tiles: pad rows with -1 pools.
+    tile_rows = -(-num_tokens // 8) * 8
+    if not dcp_topk_compact_tc_supported(
+        (tile_rows, n_pick), page_size=page_size // kpool, dcp_size=dcp_size
+    ):
+        raise ValueError(
+            f"{n_pick} pool slots (page_size {page_size}, kpool {kpool}, dcp "
+            f"{dcp_size}) are not a dcp_topk_compact_tc shape"
+        )
+    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, num_tokens)
+    pool_len = (pos + 1) // kpool
+    slot = jnp.arange(n_pick, dtype=jnp.int32)[None, :]
+    # expand_picked reads only the first min(pool_len, n_pick) slots.
+    in_hist = valid[:, None] & (slot < jnp.minimum(pool_len, n_pick)[:, None])
+    pools = jnp.where(in_hist, kpool_cut_pools(picked, scores, cuts), -1)
+    local_pools, _ = dcp_topk_compact_tc(
+        jnp.pad(pools, ((0, tile_rows - num_tokens), (0, 0)), constant_values=-1),
+        dcp_rank,
+        page_size=page_size // kpool,
+        dcp_size=dcp_size,
+    )
+    local_pools = local_pools[:num_tokens]
+    n_hist = jnp.sum(local_pools >= 0, axis=1) * kpool  # [T]
+
+    page_shift = page_size.bit_length() - 1
+    dcp_shift = dcp_size.bit_length() - 1
+    tail_start = pool_len * kpool  # the open pool: positions [tail_start, pos]
+    tail_count = (pos + 1) % kpool
+    tail_owned = valid & (((tail_start >> page_shift) & (dcp_size - 1)) == dcp_rank[0])
+    tail_count = jnp.where(tail_owned, tail_count, 0)
+    tail_local = ((tail_start >> (page_shift + dcp_shift)) << page_shift) | (
+        tail_start & (page_size - 1)
+    )
+
+    hist = local_pools[:, :, None] * kpool + jnp.arange(kpool, dtype=jnp.int32)
+    hist = jnp.pad(
+        hist.reshape(num_tokens, n_pick * kpool),
+        ((0, 0), (0, out_width - n_pick * kpool)),
+        constant_values=-1,
+    )
+    col = jnp.arange(out_width, dtype=jnp.int32)[None, :]
+    tail_off = col - n_hist[:, None]
+    out = jnp.where(
+        col < n_hist[:, None],
+        hist,
+        jnp.where(
+            (tail_off >= 0) & (tail_off < tail_count[:, None]),
+            tail_local[:, None] + tail_off,
+            -1,
+        ),
+    )
+    return out.astype(jnp.int32)

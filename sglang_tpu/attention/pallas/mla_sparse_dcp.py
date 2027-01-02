@@ -282,10 +282,13 @@ def sparse_mla_attention_dcp(
     zero_rope: bool = False,
     kpool: int = 1,
     owned_width: int = 0,
+    rows_local: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Store the step's owned tokens, then attend this rank's share of the top-k.
 
     Each rank contains same new latents but only writes the positions it owns.
+    With ``rows_local``, ``topk_indices`` are already this rank's rows in local
+    positions, left-packed (``kpool_cut_rows_local``).
 
     Returns ``(output, lse, cache_nope, cache_rope)``: the partial output
     ``[max_num_tokens, heads, 512]``, its natural-log LSE ``f32[max_num_tokens,
@@ -331,7 +334,13 @@ def sparse_mla_attention_dcp(
         and num_tokens % chunk == 0
     )
     out_width = -(-width // owned_width) * owned_width if use_trimmed else width
-    if dcp_topk_compact_tc_supported(
+    if rows_local:
+        if out_width != width:
+            raise ValueError(
+                f"local rows are {width} wide, the owned-rows pass takes {out_width}"
+            )
+        local, owns = topk_indices, topk_indices[:, 0] >= 0
+    elif dcp_topk_compact_tc_supported(
         (num_tokens, width),
         page_size=page_size,
         dcp_size=dcp_size,

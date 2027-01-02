@@ -25,6 +25,7 @@ def build_sparse_mla_dcp_op(
     gather_chunk_tokens: Optional[int] = None,
     kpool: int = 1,
     owned_width: int = 0,
+    rows_local: bool = False,
 ):
     """Register `sparse_mla_attention_dcp` as a torch custom op, once per key."""
     key = (
@@ -33,6 +34,7 @@ def build_sparse_mla_dcp_op(
         gather_chunk_tokens,
         kpool,
         owned_width,
+        rows_local,
     )
     if key in _OPS:
         return _OPS[key]
@@ -53,6 +55,8 @@ def build_sparse_mla_dcp_op(
         op_name += f"_k{kpool}"
     if owned_width:
         op_name += f"_owned{owned_width}"
+    if rows_local:
+        op_name += "_local_rows"
 
     def _wrapped(
         ql_nope: jax.Array,
@@ -91,6 +95,7 @@ def build_sparse_mla_dcp_op(
             zero_rope=zero_rope,
             kpool=kpool,
             owned_width=owned_width,
+            rows_local=rows_local,
             **chunk_kwargs,
         )
 

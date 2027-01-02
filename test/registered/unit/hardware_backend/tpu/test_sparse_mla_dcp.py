@@ -748,8 +748,9 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 return out.reshape(world, split_rows * 2)
 
             def cut_rows_op(
-                picked, scores, cuts, kv_lens, cu, dist, tk, kp, out_w
+                picked, scores, cuts, kv_lens, cu, dist, dcp_rank, tk, kp, out_w
             ) -> torch.Tensor:
+                assert int(dcp_rank.reshape(-1)[0]) == rank
                 seen["cuts"] = cuts.reshape(-1, 2).clone()
                 assert tk == topk and kp == kpool and out_w == width
                 return torch.full((picked.shape[0], out_w), rank, dtype=torch.int32)
@@ -772,6 +773,7 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 _topk=topk,
                 _kpool=kpool,
                 _kpool_width=width,
+                _kpool_local_rows_width=width,
                 raw_ring_pages_cnt=0,
                 token_to_kv_pool=SimpleNamespace(
                     get_index_key_cache=lambda i: None,

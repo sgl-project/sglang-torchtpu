@@ -55,6 +55,7 @@ from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
     dsa_indexer_step_dcp,
     kpool_cut_pools,
     kpool_cut_rows,
+    kpool_cut_rows_local,
     kpool_indexer_step_dcp,
     kpool_slice_cuts,
     merge_dcp_topk,
@@ -65,6 +66,9 @@ from sglang_tpu.attention.pallas.dsa_kpool_topk import (
     kpool_expand_rows,
     kpool_indexer_step,
     pooled_record_bytes,
+)
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
+    dcp_topk_compact_tc,
 )
 from sglang_tpu.attention.pallas.mla_sparse_dcp import sparse_mla_attention_dcp
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
@@ -793,6 +797,35 @@ class TestKpoolShardedIndex(CustomTestCase):
                 valid = own_rows[t][own_rows[t] >= 0]
                 owned = valid[(valid // _PAGE) % _DCP == r]
                 pf_union[i].update(owned.tolist())
+            # Localized at pool granularity, the rows are what the attention
+            # op's compaction makes of kpool_cut_rows, bit for bit.
+            local_width = -(-out_width // 128) * 128
+            rank_arr = jnp.asarray([r], jnp.int32)
+            local_rows = kpool_cut_rows_local(
+                pf_idx[r],
+                pf_scores[r],
+                rank_cuts,
+                lens_pf,
+                cu_pf,
+                dist_pf,
+                rank_arr,
+                topk=_TOPK,
+                kpool=kpool,
+                page_size=_PAGE,
+                dcp_size=_DCP,
+                out_width=local_width,
+            )
+            want_local, _ = dcp_topk_compact_tc(
+                jnp.asarray(own_rows),
+                rank_arr,
+                page_size=_PAGE,
+                dcp_size=_DCP,
+                group=kpool,
+                out_width=local_width,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(local_rows), np.asarray(want_local)
+            )
         want_pf = _row_sets(ref_pf_rows, check_toks)
         for i, t in enumerate(check_toks):
             self.assertEqual(pf_union[i], want_pf[i], f"prefill row {t}")

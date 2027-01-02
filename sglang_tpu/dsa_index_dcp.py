@@ -35,6 +35,8 @@ __all__ = [
     "build_dsa_cut_indices_dcp_op",
     "build_dsa_index_topk_dcp_op",
     "build_dsa_kpool_cut_rows_dcp_op",
+    "build_dsa_kpool_cut_rows_local_dcp_op",
+    "kpool_cut_rows_local_supported",
     "build_dsa_kpool_slice_cuts_dcp_op",
     "build_dsa_kpool_topk_dcp_op",
     "build_dsa_topk_merge_dcp_op",
@@ -653,6 +655,111 @@ def build_dsa_kpool_cut_rows_dcp_op():
     ):
         width = max(out_width, topk + kpool - 1)
         return picked.new_empty((picked.shape[0], width))
+
+    custom_op.register_fake(_fake_impl)
+    _OPS[key] = custom_op
+    return custom_op
+
+
+def kpool_cut_rows_local_supported(
+    *, page_size: int, dcp_size: int, kpool: int
+) -> bool:
+    """Whether ``kpool_cut_rows_local`` serves this layout: it localizes by
+    power-of-two shifts and compacts page_size / kpool pools per page."""
+    return all(n > 0 and n & (n - 1) == 0 for n in (page_size, dcp_size, kpool)) and (
+        page_size % kpool == 0
+    )
+
+
+def build_dsa_kpool_cut_rows_local_dcp_op(*, page_size: int, dcp_size: int):
+    """Register ``kpool_cut_rows_local`` as a torch custom op, once per key:
+    ``kpool_cut_rows`` already localized and left-packed for this rank, as the
+    DCP attention op would make them (its ``rows_local`` input)."""
+    key = ("kpool_cut_rows_local", page_size, dcp_size)
+    if key in _OPS:
+        return _OPS[key]
+
+    import jax
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.dsa_index_topk_dcp import kpool_cut_rows_local
+
+    op_name = f"sglang_tpu_pallas::dsa_kpool_cut_rows_local_dcp{dcp_size}_p{page_size}"
+
+    def _wrapped(
+        picked: jax.Array,
+        scores: jax.Array,
+        cuts: jax.Array,
+        kv_lens: jax.Array,
+        cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        dcp_rank: jax.Array,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ) -> jax.Array:
+        return kpool_cut_rows_local(
+            picked,
+            scores,
+            cuts.reshape(-1, 2),
+            kv_lens,
+            cu_q_lens,
+            distribution,
+            dcp_rank.reshape(1),
+            topk=topk,
+            kpool=kpool,
+            page_size=page_size,
+            dcp_size=dcp_size,
+            out_width=out_width,
+        )
+
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped,
+        name=f"jax_{op_name}",
+        static_argnums=argnums(_wrapped, "topk", "kpool", "out_width"),
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
+    def custom_op(
+        picked: torch.Tensor,
+        scores: torch.Tensor,
+        cuts: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        dcp_rank: torch.Tensor,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            return jax_kernel(
+                picked,
+                scores,
+                cuts,
+                kv_lens,
+                cu_q_lens,
+                distribution,
+                dcp_rank,
+                topk,
+                kpool,
+                out_width,
+            )
+
+    def _fake_impl(
+        picked: torch.Tensor,
+        scores: torch.Tensor,
+        cuts: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        dcp_rank: torch.Tensor,
+        topk: int,
+        kpool: int,
+        out_width: int,
+    ):
+        return picked.new_empty((picked.shape[0], out_width))
 
     custom_op.register_fake(_fake_impl)
     _OPS[key] = custom_op

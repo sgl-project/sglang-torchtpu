@@ -49,12 +49,13 @@ from sglang_tpu.dsa_index_dcp import (
     DcpIndexRows,
     build_dsa_cut_indices_dcp_op,
     build_dsa_index_topk_dcp_op,
-    build_dsa_kpool_cut_rows_dcp_op,
+    build_dsa_kpool_cut_rows_local_dcp_op,
     build_dsa_kpool_slice_cuts_dcp_op,
     build_dsa_kpool_topk_dcp_op,
     build_dsa_topk_merge_dcp_op,
     build_dsa_topk_threshold_merge_dcp_op,
     dcp_verify_rows,
+    kpool_cut_rows_local_supported,
 )
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
@@ -490,6 +491,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._prefill_op = None
         share = -(-self._topk // self._dcp)
         owned_width = -(-2 * share // 128) * 128
+        self._dcp_owned_width = owned_width
         self._dcp_op = build_sparse_mla_dcp_op(
             dcp_size=self._dcp,
             zero_rope=self._zero_rope,
@@ -563,7 +565,31 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         get_oneshot_all_to_all_op(self._dcp)  # build before torch.compile traces
         self._kpool_cuts_op = build_dsa_kpool_slice_cuts_dcp_op(self._dcp)
         if self._kpool > 1:
-            self._kpool_cut_rows_op = build_dsa_kpool_cut_rows_dcp_op()
+            if not kpool_cut_rows_local_supported(
+                page_size=self.page_size, dcp_size=self._dcp, kpool=self._kpool
+            ):
+                logger.info(
+                    "DCP row-slice exchange off: it localizes rows by power-of-two "
+                    "shifts (page_size %d, dcp %d, kpool %d).",
+                    self.page_size,
+                    self._dcp,
+                    self._kpool,
+                )
+                return False
+            # The row-slice rows reach the attention op localized and
+            # left-packed (_forward_mla_dcp picks the rows_local op for them).
+            self._kpool_cut_rows_op = build_dsa_kpool_cut_rows_local_dcp_op(
+                page_size=self.page_size, dcp_size=self._dcp
+            )
+            owned = self._dcp_owned_width
+            self._kpool_local_rows_width = -(-self._kpool_width // owned) * owned
+            self._dcp_op_rows_local = build_sparse_mla_dcp_op(
+                dcp_size=self._dcp,
+                zero_rope=self._zero_rope,
+                kpool=self._kpool,
+                owned_width=owned,
+                rows_local=True,
+            )
         else:
             self._dcp_cut_indices_op = build_dsa_cut_indices_dcp_op()
         return True
@@ -1508,9 +1534,19 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             md.dcp_kv_lens_global,
             md.cu_q_lens,
             md.distribution,
+            self._dcp_rank_input(),
             self._topk,
             kpool,
-            self._kpool_width,
+            self._kpool_local_rows_width,
+        )
+
+    def _dcp_rows_local(self, forward_batch: ForwardBatch, num_tokens: int) -> bool:
+        """Whether this forward's top-k rows came from the pooled row-slice
+        exchange, already localized for this rank (kpool_cut_rows_local)."""
+        return (
+            self._kpool > 1
+            and getattr(self, "_dcp_sharded_index", False)
+            and self._dcp_kpool_split_rows(forward_batch, num_tokens) > 0
         )
 
     def _forward_mla_dcp(
@@ -1568,7 +1604,15 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
             q_nope_all = q_all[..., :nope].contiguous()
             q_pe_all = q_all[..., nope:].contiguous()
-        out, lse = self._dcp_op(
+        # getattr: tests drive this method on stand-in backends.
+        rows_local_op = getattr(self, "_dcp_op_rows_local", None)
+        dcp_op = (
+            rows_local_op
+            if rows_local_op is not None
+            and self._dcp_rows_local(forward_batch, q.shape[0])
+            else self._dcp_op
+        )
+        out, lse = dcp_op(
             q_nope_all,
             q_pe_all,
             *args[2:],
