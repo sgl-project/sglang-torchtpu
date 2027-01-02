@@ -1495,6 +1495,16 @@ class TpuEnvs:
     # prompt views, SIMD/memoryview RadixKey.match_at, and path-verified
     # O(depth) match_prefix caching with full component validator + LRU replay.
     SGLANG_TPU_FAST_RADIX_MATCH = EnvBool(True)
+    # Fused single-pass (FULL, SWA) verified path replay inside fast_radix_match
+    # (host-only, default False).
+    SGLANG_TPU_FAST_RADIX_MATCH_V3 = EnvBool(False)
+
+    # Host-only extend KV allocation fast path (hooks/fast_alloc_extend.py):
+    # when ScheduleBatch metadata and ReqToTokenPool are both CPU-resident,
+    # eliminates unused prefix_lens/extend_lens PJRT .to("tpu") uploads inside
+    # alloc_for_extend and skips redundant req_to_token prefix self-copies for
+    # continuing chunked_req rows. Off by default.
+    SGLANG_TPU_FAST_ALLOC_EXTEND = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

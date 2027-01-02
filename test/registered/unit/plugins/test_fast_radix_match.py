@@ -394,16 +394,82 @@ def test_hook_specs_targets_resolvable():
 
 
 def test_env_default_on_and_compile_cache_unkeyed():
-    """SGLANG_TPU_FAST_RADIX_MATCH defaults True, toggles cleanly, and is unkeyed."""
+    """SGLANG_TPU_FAST_RADIX_MATCH defaults True, V3 defaults False, both unkeyed."""
     from sglang_tpu.compile_cache import _ENV_FIELDS_NOT_KEYED
     from sglang_tpu.envs import envs
 
     assert envs.SGLANG_TPU_FAST_RADIX_MATCH.default is True
+    assert envs.SGLANG_TPU_FAST_RADIX_MATCH_V3.default is False
     assert "SGLANG_TPU_FAST_RADIX_MATCH" in _ENV_FIELDS_NOT_KEYED
+    assert "SGLANG_TPU_FAST_RADIX_MATCH_V3" in _ENV_FIELDS_NOT_KEYED
     with envs.SGLANG_TPU_FAST_RADIX_MATCH.override(False):
         assert envs.SGLANG_TPU_FAST_RADIX_MATCH.get() is False
     with envs.SGLANG_TPU_FAST_RADIX_MATCH.override(True):
         assert envs.SGLANG_TPU_FAST_RADIX_MATCH.get() is True
+    with envs.SGLANG_TPU_FAST_RADIX_MATCH_V3.override(True):
+        assert envs.SGLANG_TPU_FAST_RADIX_MATCH_V3.get() is True
+
+
+@pytest.mark.parametrize("page_size", [1, 16])
+@pytest.mark.parametrize("gates_prefix_match", [True, False])
+def test_fast_radix_match_v3_full_swa_exact_parity(
+    page_size: int, gates_prefix_match: bool
+):
+    """Fused (FULL, SWA) V3 replay matches uncached UnifiedTreeCore exactly."""
+    from sglang_tpu.envs import envs
+
+    with envs.SGLANG_TPU_FAST_RADIX_MATCH_V3.override(True):
+        swa_win = page_size * 2
+        ref = _make_full_tree(
+            page_size=page_size,
+            enable_hicache=True,
+            with_swa=True,
+            swa_window_size=swa_win,
+        )
+        fast = _make_full_tree(
+            page_size=page_size,
+            enable_hicache=True,
+            with_swa=True,
+            swa_window_size=swa_win,
+        )
+        ref.components[1].gates_prefix_match = gates_prefix_match
+        fast.components[1].gates_prefix_match = gates_prefix_match
+
+        prompt_a = _make_array(list(range(1, page_size * 5 + 3)))
+        _insert_tokens(ref, prompt_a, start_slot=10, backup_nodes=True)
+        _insert_tokens(fast, prompt_a, start_slot=10, backup_nodes=True)
+        q_prompt = _make_array(list(prompt_a))
+
+        def _run_both(arr: array):
+            k1 = RadixKey(arr)
+            k2 = RadixKey(arr)
+            r_ref = ref.match_prefix(MatchPrefixParams(key=k1))
+            r_fast = fast_unified_tree_match_prefix(
+                UnifiedTreeCore.match_prefix, fast, MatchPrefixParams(key=k2)
+            )
+            assert _match_sig(ref, r_ref) == _match_sig(fast, r_fast)
+            return r_ref, r_fast
+
+        # Populate V3 fast_path, then replay via _verify_and_replay_full_swa.
+        _run_both(q_prompt)
+        _run_both(q_prompt)
+
+        # Evict leaf to host only, replay twice (cache hit through V3).
+        r_ref_ev, r_fast_ev = _run_both(q_prompt)
+        leaf_ref = ref.node_by_id(r_ref_ev.last_visited_node_id)
+        leaf_fast = fast.node_by_id(r_fast_ev.last_visited_node_id)
+        leaf_ref.component_data[ComponentType.FULL].value = None
+        leaf_fast.component_data[ComponentType.FULL].value = None
+        leaf_ref.component_data[ComponentType.SWA].value = None
+        leaf_fast.component_data[ComponentType.SWA].value = None
+        _run_both(q_prompt)
+        _run_both(q_prompt)
+
+        # Evict SWA host+device on leaf to exercise tombstone + gates_prefix_match.
+        leaf_ref.component_data[ComponentType.SWA].host_value = None
+        leaf_fast.component_data[ComponentType.SWA].host_value = None
+        _run_both(q_prompt)
+        _run_both(q_prompt)
 
 
 if __name__ == "__main__":

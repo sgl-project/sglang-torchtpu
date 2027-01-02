@@ -44,11 +44,23 @@ from typing import Any
 
 import numpy as np
 
-from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams, zero_match_result
+from sglang.srt.mem_cache.base_prefix_cache import (
+    MatchPrefixParams,
+    MatchResult,
+    zero_match_result,
+)
 from sglang.srt.mem_cache.common import _req_radix_key
 from sglang.srt.mem_cache.radix_cache import RadixKey
-from sglang.srt.mem_cache.unified_cache.unified_tree_core import BASE_COMPONENT_TYPE
+from sglang.srt.mem_cache.unified_cache.components import (
+    BASE_COMPONENT_TYPE,
+    ComponentType,
+    LRURefreshPhase,
+    get_and_increase_time_counter,
+)
+from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 from sglang.srt.plugins.hook_registry import HookType
+from sglang_tpu.envs import envs as tpu_envs
 
 # Bounded per-UnifiedTreeCore LRU capacity. Holding strong references to at most
 # 256 prompt arrays (typically <= 200k int64 tokens each = <= 1.6 MiB) caps peak
@@ -56,11 +68,17 @@ from sglang.srt.plugins.hook_registry import HookType
 # checks cannot suffer CPython id() reuse.
 _FAST_MATCH_CACHE_MAX_ENTRIES = 256
 
+# Integer sentinel for SWAComponent's initial ``state["len"] = float("inf")``
+# (an unbroken SWA prefix from root is always >= sliding_window_size until an
+# SWA tombstone resets the counter to 0).
+_SWA_UNBROKEN_WINDOW_LEN = 1 << 60
+
 
 class _CachedMatchPath:
     """Verified root-to-leaf node path cached for a single read-only match key."""
 
     __slots__ = (
+        "fast_path",
         "full_kv_hit_length",
         "next_child_key",
         "path",
@@ -75,12 +93,14 @@ class _CachedMatchPath:
         path: tuple[tuple[Any, RadixKey], ...],
         full_kv_hit_length: int,
         next_child_key: Any,
+        fast_path: tuple[tuple[Any, Any, RadixKey, int, Any, Any], ...] | None = None,
     ) -> None:
         self.token_ids_ref = token_ids_ref
         self.raw_buf_len = raw_buf_len
         self.path = path
         self.full_kv_hit_length = full_kv_hit_length
         self.next_child_key = next_child_key
+        self.fast_path = fast_path
 
 
 def zero_copy_match_kv_cache(
@@ -344,6 +364,176 @@ def _replay_verified_path(
     )
 
 
+def _can_inline_full_swa(tree_core: Any) -> bool:
+    """Return True when ``tree_core`` is a standard HiCache ``(FULL, SWA)``
+    2-component tree eligible for fused single-pass path verification + replay.
+    """
+    if not tree_core.enable_hicache:
+        return False
+    comps = tree_core.components
+    return (
+        len(comps) == 2
+        and type(comps[0]) is FullComponent
+        and comps[0].component_type == ComponentType.FULL
+        and type(comps[1]) is SWAComponent
+        and comps[1].component_type == ComponentType.SWA
+    )
+
+
+def _verify_and_replay_full_swa(
+    tree_core: Any,
+    entry: _CachedMatchPath,
+    token_ids: array,
+) -> MatchResult | None:
+    """Fused O(depth) path verification and exact ``(FULL, SWA)`` HiCache
+    match replay with zero list allocations, zero validator closures, and zero
+    ``torch.Tensor.__len__`` C++ dispatches.
+
+    Args:
+        tree_core: ``UnifiedTreeCore`` satisfying ``_can_inline_full_swa``.
+        entry: Cached root-to-leaf path whose ``fast_path`` holds
+            ``(node, node_id, orig_key, node_len, full_cd, swa_cd)`` tuples.
+        token_ids: Query token buffer verified by object identity and length.
+
+    Returns:
+        Exact ``MatchResult`` (with ``last_access_time`` and SWA LRU updated
+        identically to ``UnifiedTreeCore._match_post_processor``) if every node
+        on the cached path is still live and unsplit; otherwise ``None`` with
+        zero mutations to tree state.
+    """
+    if entry.token_ids_ref is not token_ids or entry.raw_buf_len != len(token_ids):
+        return None
+    fast_path = entry.fast_path
+    if fast_path is None:
+        return None
+
+    root = tree_core.root_node
+    arena_get = tree_core._node_arena.get
+    swa_comp = tree_core.components[1]
+    full_ct = ComponentType.FULL
+    swa_ct = ComponentType.SWA
+    sliding_window_size = swa_comp.sliding_window_size
+    gates_prefix_match = swa_comp.gates_prefix_match
+
+    expected_parent = root
+    swa_len = _SWA_UNBROKEN_WINDOW_LEN
+    swa_dev_len = _SWA_UNBROKEN_WINDOW_LEN
+    dev_tokens = 0
+    full_dev_contiguous = True
+    best_match_node = root
+    best_match_idx = -1
+    best_match_device_node = root
+    device_prefix_len = 0
+
+    for idx, (node, node_id, orig_key, nlen, full_cd, swa_cd) in enumerate(fast_path):
+        if (
+            arena_get(node_id) is not node
+            or node.parent is not expected_parent
+            or node.key is not orig_key
+        ):
+            return None
+        full_val = full_cd.value
+        full_host = full_cd.host_value
+        if full_val is None and full_host is None:
+            return None
+        expected_parent = node
+
+        if full_val is not None and full_dev_contiguous:
+            dev_tokens += nlen
+        else:
+            full_dev_contiguous = False
+
+        swa_val = swa_cd.value
+        if swa_val is not None:
+            swa_len += nlen
+            swa_dev_len += nlen
+            if swa_len >= sliding_window_size:
+                best_match_node = node
+                best_match_idx = idx
+            if full_dev_contiguous and swa_dev_len >= sliding_window_size:
+                best_match_device_node = node
+                device_prefix_len = dev_tokens
+        else:
+            swa_dev_len = 0
+            if swa_cd.host_value is not None:
+                swa_len += nlen
+                if swa_len >= sliding_window_size:
+                    best_match_node = node
+                    best_match_idx = idx
+            else:
+                swa_len = 0
+                if not gates_prefix_match:
+                    # Verification already proved full_val or full_host is live
+                    # (node.backuped or not node.evicted).
+                    best_match_node = node
+                    best_match_idx = idx
+            if not gates_prefix_match and full_dev_contiguous:
+                best_match_device_node = node
+                device_prefix_len = dev_tokens
+
+    if entry.next_child_key is not None:
+        next_child = expected_parent.children.get(entry.next_child_key)
+        if next_child is not None:
+            nc_full_cd = next_child.component_data[full_ct]
+            if nc_full_cd.value is not None or nc_full_cd.host_value is not None:
+                return None
+
+    # Path is fully verified — now perform the exact post-match LRU & timestamp
+    # updates and finalize Full + SWA host-hit lengths.
+    swa_comp.refresh_lru(LRURefreshPhase.MATCH_END, best_match_node, root)
+
+    cur_time = get_and_increase_time_counter()
+    node_update = best_match_node
+    while node_update is not None:
+        node_update.last_access_time = cur_time
+        cur_time -= 0.00001
+        node_update = node_update.parent
+
+    host_hit_length = 0
+    i = best_match_idx
+    while i >= 0:
+        n, _, _, nlen, full_cd, _ = fast_path[i]
+        if n is best_match_device_node:
+            break
+        if full_cd.host_value is not None:
+            host_hit_length += nlen
+        i -= 1
+
+    n_swa = 0
+    swa_host_hit = 0
+    i = best_match_idx
+    while i >= 0 and n_swa < sliding_window_size:
+        _, _, _, nlen, _, swa_cd = fast_path[i]
+        if swa_cd.value is not None:
+            n_swa += nlen
+        elif swa_cd.host_value is not None:
+            swa_host_hit += nlen
+            n_swa += nlen
+        else:
+            break
+        i -= 1
+
+    swa_boundary_len = device_prefix_len + host_hit_length
+    page_size = tree_core.page_size
+    aligned_seqlen = (entry.full_kv_hit_length // page_size) * page_size
+    branching_seqlen = aligned_seqlen if aligned_seqlen > swa_boundary_len else None
+
+    return MatchResult(
+        device_prefix_len=device_prefix_len,
+        last_device_node=best_match_device_node.id,
+        last_host_node=best_match_node.id,
+        best_match_node=best_match_node.id,
+        host_hit_length=host_hit_length,
+        swa_branching_seqlen=branching_seqlen,
+        full_kv_hit_length=entry.full_kv_hit_length,
+        cache_actions=[],
+        last_visited_node_id=(
+            expected_parent.id if expected_parent is not root else None
+        ),
+        window_host_hit_lengths={swa_ct: swa_host_hit},
+    )
+
+
 def fast_unified_tree_match_prefix(
     original_fn: Callable[..., Any],
     self: Any,
@@ -376,6 +566,9 @@ def fast_unified_tree_match_prefix(
     ):
         return self._match_prefix_helper(aligned_key, params)
 
+    inline_full_swa = bool(
+        tpu_envs.SGLANG_TPU_FAST_RADIX_MATCH_V3.get()
+    ) and _can_inline_full_swa(self)
     cache = _get_tree_match_cache(self)
     cache_key = (
         id(token_ids),
@@ -386,10 +579,16 @@ def fast_unified_tree_match_prefix(
     )
     entry = cache.get(cache_key)
     if entry is not None:
-        leaf_node = _verify_cached_path(self, entry, token_ids)
-        if leaf_node is not None:
-            cache.move_to_end(cache_key)
-            return _replay_verified_path(self, entry, leaf_node, params)
+        if inline_full_swa and entry.fast_path is not None:
+            replayed = _verify_and_replay_full_swa(self, entry, token_ids)
+            if replayed is not None:
+                cache.move_to_end(cache_key)
+                return replayed
+        else:
+            leaf_node = _verify_cached_path(self, entry, token_ids)
+            if leaf_node is not None:
+                cache.move_to_end(cache_key)
+                return _replay_verified_path(self, entry, leaf_node, params)
         cache.pop(cache_key, None)
 
     result = self._match_prefix_helper(aligned_key, params)
@@ -399,6 +598,9 @@ def fast_unified_tree_match_prefix(
     root = self.root_node
     last_id = result.last_visited_node_id
     path_rev: list[tuple[Any, RadixKey]] = []
+    fast_path_rev: list[tuple[Any, Any, RadixKey, int, Any, Any]] | None = (
+        [] if inline_full_swa else None
+    )
     path_len = 0
     valid_to_cache = True
     if last_id is not None:
@@ -406,19 +608,29 @@ def fast_unified_tree_match_prefix(
         if cur is None:
             valid_to_cache = False
         else:
+            full_ct = ComponentType.FULL
+            swa_ct = ComponentType.SWA
             while cur is not None and cur is not root:
                 node_key = cur.key
                 if node_key is None:
                     valid_to_cache = False
                     break
+                nlen = len(node_key)
                 path_rev.append((cur, node_key))
-                path_len += len(node_key)
+                if fast_path_rev is not None:
+                    cds = cur.component_data
+                    fast_path_rev.append(
+                        (cur, cur.id, node_key, nlen, cds[full_ct], cds[swa_ct])
+                    )
+                path_len += nlen
                 cur = cur.parent
             if cur is not root:
                 valid_to_cache = False
 
     if valid_to_cache and path_len == result.full_kv_hit_length:
         path_rev.reverse()
+        if fast_path_rev is not None:
+            fast_path_rev.reverse()
         next_child_key = (
             aligned_key.child_key_at(path_len, self.page_size)
             if path_len < aligned_len
@@ -430,6 +642,7 @@ def fast_unified_tree_match_prefix(
             path=tuple(path_rev),
             full_kv_hit_length=path_len,
             next_child_key=next_child_key,
+            fast_path=tuple(fast_path_rev) if fast_path_rev is not None else None,
         )
         if len(cache) > _FAST_MATCH_CACHE_MAX_ENTRIES:
             cache.popitem(last=False)

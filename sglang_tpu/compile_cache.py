@@ -123,6 +123,9 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
         "SGLANG_TPU_FAST_RADIX_MATCH",
+        "SGLANG_TPU_FAST_RADIX_MATCH_V3",
+        # Host-side extend KV allocation fast path (CPU metadata/pool only).
+        "SGLANG_TPU_FAST_ALLOC_EXTEND",
         # Host-side HiCache async ready-count polling, lookahead, deferral, and
         # host-RAM compression transfer knobs (none affect compiled TPU graphs).
         "SGLANG_HICACHE_QUIET_SYNC_EVERY",
