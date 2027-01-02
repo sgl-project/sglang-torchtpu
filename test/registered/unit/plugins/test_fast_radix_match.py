@@ -199,8 +199,13 @@ def test_fast_radix_key_match_at_long_numpy_parity(
 @pytest.mark.parametrize("enable_hicache", [False, True])
 @pytest.mark.parametrize("is_eagle", [False, True])
 @pytest.mark.parametrize("with_swa", [False, True])
+@pytest.mark.parametrize("cow_mamba", [False, True])
 def test_fast_match_prefix_equivalence_across_mutations(
-    page_size: int, enable_hicache: bool, is_eagle: bool, with_swa: bool
+    page_size: int,
+    enable_hicache: bool,
+    is_eagle: bool,
+    with_swa: bool,
+    cow_mamba: bool,
 ):
     """Compare unhooked vs hooked UnifiedTreeCore across full hits, partial
     splits, device eviction with host backup, host eviction (dead node),
@@ -225,12 +230,18 @@ def test_fast_match_prefix_equivalence_across_mutations(
         arr: array, *, limit: int | None = None, extra_key: str | None = None
     ):
         r_ref = ref.match_prefix(
-            MatchPrefixParams(key=RadixKey(arr, extra_key=extra_key, limit=limit))
+            MatchPrefixParams(
+                key=RadixKey(arr, extra_key=extra_key, limit=limit),
+                cow_mamba=cow_mamba,
+            )
         )
         r_fast = fast_unified_tree_match_prefix(
             UnifiedTreeCore.match_prefix,
             fast,
-            MatchPrefixParams(key=RadixKey(arr, extra_key=extra_key, limit=limit)),
+            MatchPrefixParams(
+                key=RadixKey(arr, extra_key=extra_key, limit=limit),
+                cow_mamba=cow_mamba,
+            ),
         )
         assert _match_sig(fast, r_fast) == _match_sig(ref, r_ref)
         best_fast = fast.node_by_id(r_fast.best_match_node)

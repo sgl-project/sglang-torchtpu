@@ -365,9 +365,11 @@ def fast_unified_tree_match_prefix(
         return self._empty_match_result
 
     token_ids = aligned_key.token_ids
+    # cow_mamba / defer_cow_slot act after the walk (the cache layer's finalizers
+    # copy the state); the walk and its validators never read them, so a
+    # copy-on-write match of the same prompt replays the same verified path.
     if (
-        params.cow_mamba
-        or params.ignore_swa_kv_miss
+        params.ignore_swa_kv_miss
         or not isinstance(token_ids, array)
         or not hasattr(self, "_node_arena")
     ):
