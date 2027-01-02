@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import gc
 import pkgutil
+import subprocess
+import sys
 from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -28,10 +31,12 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.tree_slots import slot_of, tree_slots_of
+from sglang_tpu.hooks import fast_radix_match as frm
 from sglang_tpu.hooks.fast_radix_match import (
     fast_radix_key_match_at,
     fast_unified_tree_match_prefix,
     hook_specs,
+    release_match_cache_on_reset,
     zero_copy_match_kv_cache,
     zero_copy_touch_waiting_prefix,
 )
@@ -381,7 +386,7 @@ def test_zero_copy_match_kv_cache_and_touch_waiting_prefix():
 def test_hook_specs_targets_resolvable():
     """Every registered HookRegistry target in fast_radix_match resolves cleanly."""
     specs = hook_specs()
-    assert len(specs) == 5
+    assert len(specs) == 6
     for target, hook_fn, hook_type in specs:
         assert callable(hook_fn)
         assert hook_type is not None
@@ -404,6 +409,82 @@ def test_env_default_on_and_compile_cache_unkeyed():
         assert envs.SGLANG_TPU_FAST_RADIX_MATCH.get() is False
     with envs.SGLANG_TPU_FAST_RADIX_MATCH.override(True):
         assert envs.SGLANG_TPU_FAST_RADIX_MATCH.get() is True
+
+
+def _fast_match(tree: UnifiedTreeCore, arr: array):
+    return fast_unified_tree_match_prefix(
+        UnifiedTreeCore.match_prefix, tree, MatchPrefixParams(key=RadixKey(arr))
+    )
+
+
+def test_match_cache_does_not_keep_prompts_alive():
+    """Entries hold the prompt weakly; a freed prompt's entry never matches again."""
+    tree = _make_full_tree(page_size=4, enable_hicache=False)
+    prompt = _make_array(list(range(1, 64)))
+    _insert_tokens(tree, prompt)
+    _fast_match(tree, prompt)
+    (entry,) = tree._tpu_fast_match_cache.values()
+    assert entry.token_ids_ref() is prompt
+    del prompt
+    gc.collect()
+    assert entry.token_ids_ref() is None
+
+
+def test_match_cache_path_byte_bound(monkeypatch):
+    """Path bytes stay under the bound; dead entries go first, then the LRU head."""
+    page = 4
+    tree = _make_full_tree(page_size=page, enable_hicache=False)
+    prompts = [
+        _make_array([p * 1000 + i for i in range(1, 4 * page + 1)]) for p in range(6)
+    ]
+    slot = 1
+    for arr in prompts:
+        slot = _insert_tokens(tree, arr, start_slot=slot)
+    per_entry = 4 * page * prompts[0].itemsize
+    monkeypatch.setattr(frm, "_FAST_MATCH_CACHE_MAX_PATH_BYTES", 3 * per_entry)
+    for arr in prompts[:3]:
+        _fast_match(tree, arr)
+    cache = tree._tpu_fast_match_cache
+    assert len(cache) == 3 and cache.path_bytes == 3 * per_entry
+    # Over budget with all prompts alive: the LRU head (prompt 0) is evicted.
+    _fast_match(tree, prompts[3])
+    assert cache.path_bytes == 3 * per_entry
+    assert {e.token_ids_ref() is prompts[0] for e in cache.values()} == {False}
+    # A dead entry (prompt 1) is dropped before the live LRU head (prompt 2).
+    dead = prompts[1]
+    prompts[1] = None
+    del dead
+    gc.collect()
+    _fast_match(tree, prompts[4])
+    live = [e.token_ids_ref() for e in cache.values()]
+    assert any(r is prompts[2] for r in live) and None not in live
+    assert cache.path_bytes <= 3 * per_entry
+
+
+def test_reset_releases_match_cache():
+    """reset() drops the cached root and paths right away, not on the next match."""
+    tree = _make_full_tree(page_size=4, enable_hicache=False)
+    prompt = _make_array(list(range(1, 64)))
+    _insert_tokens(tree, prompt)
+    _fast_match(tree, prompt)
+    old_root = tree.root_node
+    assert tree._tpu_fast_match_root is old_root
+    release_match_cache_on_reset(UnifiedTreeCore.reset, tree)
+    assert "_tpu_fast_match_cache" not in tree.__dict__
+    assert "_tpu_fast_match_root" not in tree.__dict__
+    assert tree.root_node is not old_root
+
+
+def test_plugin_import_defers_radix_internals():
+    """Importing sglang_tpu.hooks (as every host does) must not load the accelerator."""
+    code = (
+        "import sys, sglang_tpu.hooks; "
+        "print('sglang_tpu.hooks.fast_radix_match' in sys.modules)"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert out.stdout.strip().splitlines()[-1] == "False"
 
 
 if __name__ == "__main__":

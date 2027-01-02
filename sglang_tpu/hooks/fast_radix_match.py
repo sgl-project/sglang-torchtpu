@@ -41,6 +41,7 @@ from array import array
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
+from weakref import ref as weakref_ref
 
 import numpy as np
 
@@ -50,11 +51,14 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import BASE_COMPONENT_TYPE
 from sglang.srt.plugins.hook_registry import HookType
 
-# Bounded per-UnifiedTreeCore LRU capacity. Holding strong references to at most
-# 256 prompt arrays (typically <= 200k int64 tokens each = <= 1.6 MiB) caps peak
-# cache retention well under ~200 MiB while guaranteeing key.token_ids identity
-# checks cannot suffer CPython id() reuse.
+# Bounded per-UnifiedTreeCore LRU. Entries hold only a weak reference to the query
+# token array (a dead reference never matches, so CPython id() reuse cannot alias a
+# new prompt), and entries whose prompt is gone are dropped before LRU eviction.
+# The node paths are bounded by count and by their token bytes (counted per entry,
+# so shared prefixes over-count), which caps what the cache can keep alive after
+# the tree evicts those nodes.
 _FAST_MATCH_CACHE_MAX_ENTRIES = 256
+_FAST_MATCH_CACHE_MAX_PATH_BYTES = 64 << 20
 
 
 class _CachedMatchPath:
@@ -64,23 +68,54 @@ class _CachedMatchPath:
         "full_kv_hit_length",
         "next_child_key",
         "path",
+        "path_bytes",
         "raw_buf_len",
         "token_ids_ref",
     )
 
     def __init__(
         self,
-        token_ids_ref: array,
+        token_ids: array,
         raw_buf_len: int,
         path: tuple[tuple[Any, RadixKey], ...],
         full_kv_hit_length: int,
         next_child_key: Any,
     ) -> None:
-        self.token_ids_ref = token_ids_ref
+        self.token_ids_ref = weakref_ref(token_ids)
         self.raw_buf_len = raw_buf_len
         self.path = path
+        self.path_bytes = full_kv_hit_length * token_ids.itemsize
         self.full_kv_hit_length = full_kv_hit_length
         self.next_child_key = next_child_key
+
+
+class _TreeMatchCache(OrderedDict):
+    """Per-tree LRU of verified paths with a running path-byte total."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.path_bytes = 0
+
+    def drop(self, key: tuple[Any, ...]) -> None:
+        entry = self.pop(key, None)
+        if entry is not None:
+            self.path_bytes -= entry.path_bytes
+
+    def add(self, key: tuple[Any, ...], entry: _CachedMatchPath) -> None:
+        self.drop(key)
+        self[key] = entry
+        self.path_bytes += entry.path_bytes
+        if (
+            len(self) > _FAST_MATCH_CACHE_MAX_ENTRIES
+            or self.path_bytes > _FAST_MATCH_CACHE_MAX_PATH_BYTES
+        ):
+            for k in [k for k, e in self.items() if e.token_ids_ref() is None]:
+                self.drop(k)
+        while len(self) > 1 and (
+            len(self) > _FAST_MATCH_CACHE_MAX_ENTRIES
+            or self.path_bytes > _FAST_MATCH_CACHE_MAX_PATH_BYTES
+        ):
+            self.drop(next(iter(self)))
 
 
 def zero_copy_match_kv_cache(
@@ -241,18 +276,32 @@ def _page_aligned_readonly_view(key: RadixKey, page_size: int) -> RadixKey:
     )
 
 
-def _get_tree_match_cache(
-    tree_core: Any,
-) -> OrderedDict[tuple[Any, ...], _CachedMatchPath]:
+def _get_tree_match_cache(tree_core: Any) -> _TreeMatchCache:
     """Return the per-``UnifiedTreeCore`` LRU cache, clearing it on tree reset."""
     root = tree_core.root_node
     cache = getattr(tree_core, "_tpu_fast_match_cache", None)
     cached_root = getattr(tree_core, "_tpu_fast_match_root", None)
     if cache is None or cached_root is not root:
-        cache = OrderedDict()
+        cache = _TreeMatchCache()
         tree_core._tpu_fast_match_cache = cache
         tree_core._tpu_fast_match_root = root
     return cache
+
+
+def _release_tree_match_cache(tree_core: Any) -> None:
+    tree_core.__dict__.pop("_tpu_fast_match_cache", None)
+    tree_core.__dict__.pop("_tpu_fast_match_root", None)
+
+
+def release_match_cache_on_reset(
+    original_fn: Callable[..., Any], self: Any, *args: Any, **kwargs: Any
+) -> Any:
+    """Drop the cached root and paths as soon as the tree resets."""
+    _release_tree_match_cache(self)
+    try:
+        return original_fn(self, *args, **kwargs)
+    finally:
+        _release_tree_match_cache(self)
 
 
 def _verify_cached_path(
@@ -267,7 +316,7 @@ def _verify_cached_path(
     attached to its expected parent, and no live child matches
     ``entry.next_child_key``; otherwise returns ``None``.
     """
-    if entry.token_ids_ref is not token_ids or entry.raw_buf_len != len(token_ids):
+    if entry.token_ids_ref() is not token_ids or entry.raw_buf_len != len(token_ids):
         return None
     arena = tree_core._node_arena
     expected_parent = tree_core.root_node
@@ -390,7 +439,7 @@ def fast_unified_tree_match_prefix(
         if leaf_node is not None:
             cache.move_to_end(cache_key)
             return _replay_verified_path(self, entry, leaf_node, params)
-        cache.pop(cache_key, None)
+        cache.drop(cache_key)
 
     result = self._match_prefix_helper(aligned_key, params)
 
@@ -424,15 +473,16 @@ def fast_unified_tree_match_prefix(
             if path_len < aligned_len
             else None
         )
-        cache[cache_key] = _CachedMatchPath(
-            token_ids_ref=token_ids,
-            raw_buf_len=len(token_ids),
-            path=tuple(path_rev),
-            full_kv_hit_length=path_len,
-            next_child_key=next_child_key,
+        cache.add(
+            cache_key,
+            _CachedMatchPath(
+                token_ids=token_ids,
+                raw_buf_len=len(token_ids),
+                path=tuple(path_rev),
+                full_kv_hit_length=path_len,
+                next_child_key=next_child_key,
+            ),
         )
-        if len(cache) > _FAST_MATCH_CACHE_MAX_ENTRIES:
-            cache.popitem(last=False)
 
     return result
 
@@ -463,6 +513,11 @@ def hook_specs() -> list[tuple[str, object, HookType]]:
         (
             "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore.match_prefix",
             fast_unified_tree_match_prefix,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.mem_cache.unified_cache.unified_tree_core.UnifiedTreeCore.reset",
+            release_match_cache_on_reset,
             HookType.AROUND,
         ),
     ]
