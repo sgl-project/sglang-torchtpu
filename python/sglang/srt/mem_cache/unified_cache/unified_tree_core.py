@@ -517,18 +517,19 @@ def _placeholder_device(params) -> torch.device:
     """Where the tree's zero-length placeholder index tensors live.
 
     They are concatenated with real index tensors sliced from the req_to_token
-    table, so they follow that table's device (host-resident on TPU). A test
-    double built from the pool class carries no ``req_to_token`` instance
-    attribute; fall back to the allocator's device as before.
+    table, so they follow that table's device (host-resident on TPU). Test
+    doubles may carry no pool, or a pool class without a ``req_to_token``
+    instance attribute; fall back to the allocator's device as before.
     """
-    pool = params.req_to_token_pool
+    pool = getattr(params, "req_to_token_pool", None)
     if pool is not None:
         try:
             return pool.req_to_token.device
         except AttributeError:
             pass
-    if params.token_to_kv_pool_allocator:
-        return params.token_to_kv_pool_allocator.device
+    allocator = getattr(params, "token_to_kv_pool_allocator", None)
+    if allocator:
+        return allocator.device
     return torch.device("cpu")
 
 

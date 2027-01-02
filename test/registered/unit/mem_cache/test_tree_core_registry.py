@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv.plan import TREE_TOKEN, TREE_WINDOW, TreeSlot
@@ -644,6 +646,36 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
         params = _cache_init_params()
         params.token_to_kv_pool_allocator = SimpleNamespace(device="xpu:0")
         self.assertEqual(select_tree_core_backend(params), "python")
+
+    def test_device_gate_follows_the_req_to_token_table(self):
+        """The tree's index tensors are sliced from req_to_token, so its device
+        decides, not the KV pool's: on TPU the table is host-resident."""
+        params = _cache_init_params()
+        params.token_to_kv_pool_allocator = SimpleNamespace(device="xpu:0")
+        for table_device, expected in (("cpu", "rust"), ("meta", "python")):
+            with self.subTest(table_device=table_device):
+                params.req_to_token_pool = SimpleNamespace(
+                    req_to_token=torch.empty(0, device=table_device)
+                )
+                self.assertEqual(select_tree_core_backend(params), expected)
+
+    def test_device_gate_tolerates_params_without_the_pools(self):
+        """Partial params (a SimpleNamespace in callers' tests) fall back to
+        the allocator's device, then to the CPU."""
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            _placeholder_device,
+        )
+
+        allocator = SimpleNamespace(device="xpu:0")
+        self.assertEqual(
+            torch.device(
+                _placeholder_device(
+                    SimpleNamespace(token_to_kv_pool_allocator=allocator)
+                )
+            ),
+            torch.device("xpu:0"),
+        )
+        self.assertEqual(_placeholder_device(SimpleNamespace()), torch.device("cpu"))
 
     def test_explicit_rust_uses_the_same_compatibility_fallback(self):
         params = _cache_init_params(enable_session_radix_cache=True)
