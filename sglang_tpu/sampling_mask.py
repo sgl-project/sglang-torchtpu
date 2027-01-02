@@ -64,7 +64,10 @@ def quaternary_search_jax(
 
     if key_dtype is None:
         key_dtype = jnp.int32
-    max_bits = jnp.iinfo(key_dtype).bits if signed else jnp.iinfo(key_dtype).bits - 1
+    if not jnp.issubdtype(key_dtype, jnp.signedinteger):
+        raise ValueError(f"key_dtype must be a signed integer dtype, got {key_dtype}")
+    dtype_bits = min(jnp.iinfo(key_dtype).bits, 32)
+    max_bits = dtype_bits if signed else dtype_bits - 1
     if num_bits <= 0 or num_bits % 2 != 0 or num_bits > max_bits:
         raise ValueError(
             f"num_bits must be an even integer in [2, {max_bits}], got {num_bits}"
@@ -85,14 +88,14 @@ def quaternary_search_jax(
     num_remaining = num_bits // 2 - 1
 
     def _step(round_idx, bits):
-        shift = jnp.int32(num_bits - 4) - jnp.int32(2) * round_idx
+        shift = jnp.int32(num_bits - 4) - jnp.int32(2) * jnp.int32(round_idx)
         q1 = (bits | jnp.left_shift(jnp.int32(1), shift)).astype(key_dtype)
         q2 = (bits | jnp.left_shift(jnp.int32(2), shift)).astype(key_dtype)
         q3 = (bits | jnp.left_shift(jnp.int32(3), shift)).astype(key_dtype)
         return bits | jnp.left_shift(count_passing(q1, q2, q3), shift)
 
     if num_remaining > 0:
-        prefix = lax.fori_loop(0, num_remaining, _step, prefix)
+        prefix = lax.fori_loop(jnp.int32(0), jnp.int32(num_remaining), _step, prefix)
     return prefix.astype(key_dtype)
 
 
@@ -138,7 +141,11 @@ def _get_tpu_filter_probs_op() -> Callable:
             if need_top_k:
                 enough = jnp.sum(kept, axis=-1, dtype=jnp.int32) >= k
             if need_top_p:
-                enough_mass = jnp.sum(jnp.where(kept, probs, 0.0), axis=-1) >= top_ps
+                # Require non-empty support so top_p == 0.0 retains the max
+                # token(s) rather than passing an empty set at threshold ~2.0.
+                enough_mass = (
+                    jnp.sum(jnp.where(kept, probs, 0.0), axis=-1) >= top_ps
+                ) & jnp.any(kept, axis=-1)
                 enough = enough_mass if enough is None else enough | enough_mass
             return enough
 

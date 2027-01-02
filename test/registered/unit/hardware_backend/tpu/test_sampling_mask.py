@@ -217,6 +217,38 @@ class TestFilterProbsOpMatchesSortReference(CustomTestCase):
                 )
                 np.testing.assert_array_equal(np.asarray(actual), np.asarray(t))
 
+        # Single-round (num_bits=2) and all-failing predicate (returns floor).
+        floor_actual = quaternary_search_jax(
+            lambda q1, q2, q3: jnp.zeros(2, dtype=jnp.int32),
+            2,
+            num_bits=2,
+            signed=True,
+            key_dtype=jnp.int16,
+        )
+        np.testing.assert_array_equal(np.asarray(floor_actual), np.array([-2, -2]))
+
+        with self.assertRaises(ValueError):
+            quaternary_search_jax(lambda *_: None, 1, num_bits=3)
+        with self.assertRaises(ValueError):
+            quaternary_search_jax(
+                lambda *_: None, 1, num_bits=16, signed=True, key_dtype=jnp.uint16
+            )
+
+    def test_top_p_zero_keeps_max_token(self):
+        """top_p == 0.0 must retain the maximum probability token(s), not zero out."""
+        probs = np.array([[0.1, 0.6, 0.3], [0.4, 0.4, 0.2]], dtype=np.float32)
+        actual = _filter_on_tpu(
+            probs,
+            np.array([3, 3], dtype=np.int32),
+            np.zeros(2, dtype=np.float32),
+            np.zeros(2, dtype=np.float32),
+            0,
+            1,
+            0,
+        )
+        expected = np.array([[0.0, 0.6, 0.0], [0.4, 0.4, 0.0]], dtype=np.float32)
+        np.testing.assert_array_equal(actual, expected)
+
 
 @unittest.skipUnless(torch.accelerator.is_available(), "requires TPU")
 class TestGatheredBlockFilterEquivalence(CustomTestCase):
