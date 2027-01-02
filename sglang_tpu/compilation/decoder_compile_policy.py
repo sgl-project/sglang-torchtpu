@@ -538,8 +538,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     """Compile, pad, unpad, and precompile one decoder boundary."""
 
     # Drop model tensors a specialization never reads from its direct_compile
-    # inputs (e.g. host-resident tables read only outside the graph).
-    direct_compile_prune_unused_inputs = False
+    # inputs (matches Dynamo, avoids marshaling unused weights/host tables).
+    direct_compile_prune_unused_inputs = True
 
     model_runner: ModelRunner
     platform = "tpu"

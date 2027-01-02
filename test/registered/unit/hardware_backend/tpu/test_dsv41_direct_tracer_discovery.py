@@ -118,12 +118,12 @@ class TestPrepareDirectCompile(CustomTestCase):
         self.assertIn("child.table", policy.model_extra_tensor_attrs)
         self.assertTrue(policy.direct_compile_prune_unused_inputs)
 
-    def test_base_policy_does_not_prune(self):
+    def test_base_policy_prunes_unused_inputs_by_default(self):
         from sglang_tpu.compilation.decoder_compile_policy import (
             DecoderTpuCompilePolicy,
         )
 
-        self.assertFalse(DecoderTpuCompilePolicy.direct_compile_prune_unused_inputs)
+        self.assertTrue(DecoderTpuCompilePolicy.direct_compile_prune_unused_inputs)
 
 
 class TestDeepseekV4Policy(CustomTestCase):

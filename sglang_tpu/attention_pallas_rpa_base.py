@@ -1501,20 +1501,54 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 "Hybrid-SWA model is configured but full_to_swa_index_mapping "
                 "has not been registered yet — did the allocator finish init?"
             )
-            # The mapping uses token slots, so look up each page's first token.
-            full_token_starts = page_indices.to(torch.int64) * self._page_stride
-            swa_pages = full_to_swa[full_token_starts] // self._page_stride
-            swa_page_indices = self._value_metadata(
-                name="swa_page_indices",
-                value=swa_pages.to(torch.int32),
-                device=device,
-            )
-            if self._swa_group_pages is not None:
-                swa_group_page_indices = self._value_metadata(
-                    name="swa_group_page_indices",
-                    value=self._swa_group_pages[:, swa_pages],
+            use_swa_fast_cache = self._host_metadata_cache is not None
+            map_ver: int | None = None
+            swa_cache_hit = False
+            if use_swa_fast_cache:
+                try:
+                    map_ver = full_to_swa._version
+                except RuntimeError:
+                    map_ver = None
+                cached_swa = getattr(self, "_swa_page_indices_fast_cache", None)
+                if (
+                    cached_swa is not None
+                    and map_ver is not None
+                    and cached_swa[0] is page_indices_dev
+                    and cached_swa[1] is full_to_swa
+                    and cached_swa[2] == map_ver
+                    and cached_swa[3] is self._swa_group_pages
+                    and cached_swa[4] == device
+                ):
+                    swa_page_indices, swa_group_page_indices = (
+                        cached_swa[5],
+                        cached_swa[6],
+                    )
+                    swa_cache_hit = True
+            if not swa_cache_hit:
+                # The mapping uses token slots, so look up each page's first token.
+                full_token_starts = page_indices.to(torch.int64) * self._page_stride
+                swa_pages = full_to_swa[full_token_starts] // self._page_stride
+                swa_page_indices = self._value_metadata(
+                    name="swa_page_indices",
+                    value=swa_pages.to(torch.int32),
                     device=device,
                 )
+                if self._swa_group_pages is not None:
+                    swa_group_page_indices = self._value_metadata(
+                        name="swa_group_page_indices",
+                        value=self._swa_group_pages[:, swa_pages],
+                        device=device,
+                    )
+                if use_swa_fast_cache and map_ver is not None:
+                    self._swa_page_indices_fast_cache = (
+                        page_indices_dev,
+                        full_to_swa,
+                        map_ver,
+                        self._swa_group_pages,
+                        device,
+                        swa_page_indices,
+                        swa_group_page_indices,
+                    )
 
         # Page tables change with KV growth, so they are value-checked.
         return PallasForwardMetadata(

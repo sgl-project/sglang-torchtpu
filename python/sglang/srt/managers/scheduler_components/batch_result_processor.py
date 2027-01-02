@@ -1184,6 +1184,8 @@ class SchedulerBatchResultProcessor:
         if batch.spec_algorithm.is_none() and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
+        deferred_releases: List[Tuple[Req, bool]] = []
+
         for i, req in enumerate(batch.reqs):
             req: Req
 
@@ -1226,7 +1228,13 @@ class SchedulerBatchResultProcessor:
                 continue
 
             self._handle_finish_state_updated_req(
-                req, batch, result, i, logits_output, new_accept_len
+                req,
+                batch,
+                result,
+                i,
+                logits_output,
+                new_accept_len,
+                deferred_releases=deferred_releases,
             )
 
             if req.return_logprob:
@@ -1272,6 +1280,10 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        if deferred_releases:
+            for req, checkpoint in deferred_releases:
+                self._prepare_kv_cache_release(req)
+                self.request_retirer.release(req, checkpoint=checkpoint)
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1550,6 +1562,7 @@ class SchedulerBatchResultProcessor:
         i: int,
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
+        deferred_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
@@ -1619,6 +1632,13 @@ class SchedulerBatchResultProcessor:
                 # The release waits for every Device->Host copy of the request to land.
                 self.decode_offload_manager.offload_kv_cache(req)
                 self.decode_offload_manager.finalize_release_on_finish(req)
+            elif deferred_releases is not None:
+                checkpoint = (
+                    req.mamba_lazy_checkpoint
+                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                    else True
+                )
+                deferred_releases.append((req, checkpoint))
             else:
                 self._prepare_kv_cache_release(req)
                 checkpoint = (

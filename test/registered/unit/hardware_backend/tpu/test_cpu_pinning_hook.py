@@ -51,7 +51,9 @@ class TestCpuPinningHook(CustomTestCase):
                 cpu_pinning.threading, "get_native_id", return_value=MAIN_TID
             ),
             mock.patch.object(
-                cpu_pinning, "_core_of", side_effect=lambda c: {c, c + 112}
+                cpu_pinning,
+                "_core_of",
+                side_effect=lambda c: {c % 112, (c % 112) + 112},
             ),
             mock.patch.object(
                 cpu_pinning,
@@ -77,11 +79,12 @@ class TestCpuPinningHook(CustomTestCase):
 
     def test_main_and_result_copy_each_get_dedicated_core_on_3plus_cores(self):
         placed = self._run()
-        # Core {14, 126}: main thread pinned to 14;
+        # Pick highest physical cores first so rank 0 stays off boot IRQ CPU 0/1:
+        # Core {16, 128}: main thread pinned to 16;
         # Core {15, 127}: reserved for result-copy thread (CPU 15);
-        # Core {16, 128}: background/RDMA/gRPC threads.
-        self.assertEqual(placed[0], {14})
-        self.assertEqual(placed[101], {16, 128})
+        # Core {14, 126}: background/RDMA/gRPC threads.
+        self.assertEqual(placed[0], {16})
+        self.assertEqual(placed[101], {14, 126})
         self.assertEqual(placed[102], {15})
         self.assertNotIn(MAIN_TID, placed)
 
@@ -90,17 +93,17 @@ class TestCpuPinningHook(CustomTestCase):
 
     def test_two_core_rank_falls_back_to_shared_other_core(self):
         placed = self._run(allowed={14, 15, 126, 127})
-        self.assertEqual(placed[0], {14})
-        self.assertEqual(placed[101], {15, 127})
+        self.assertEqual(placed[0], {15})
+        self.assertEqual(placed[101], {14, 126})
         self.assertEqual(
             self._run(allowed={14, 15, 126, 127}, result_copy_thread=True),
-            {0: {15, 127}},
+            {0: {14, 126}},
         )
 
     def test_thread_started_after_pinning_leaves_the_main_core(self):
         """A thread created by the pinned main thread inherits its single CPU;
         keep_off_main_core moves it to the background threads' CPUs."""
-        self.assertEqual(self._run(later_thread=True), {0: {16, 128}})
+        self.assertEqual(self._run(later_thread=True), {0: {14, 126}})
 
     def test_later_thread_untouched_without_pinning(self):
         self.assertEqual(self._run(enabled=False, later_thread=True), {})

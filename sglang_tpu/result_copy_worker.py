@@ -173,6 +173,24 @@ class TPUAsyncCopyWorker:
             draft_tail = None if tail is None else tail.to("cpu", non_blocking=True)
             if return_logprob:
                 _logprob_rows_to_host(result.logits_output)
+            # Avoid TorchTPU view-copy materialization (as_strided) when next_token_ids
+            # is a full-numel contiguous reshape view (e.g. accept_tokens [1, 4].reshape(-1)).
+            next_token_ids = getattr(result, "next_token_ids", None)
+            if (
+                isinstance(next_token_ids, torch.Tensor)
+                and next_token_ids.device.type == "tpu"
+                and next_token_ids._base is not None
+            ):
+                base = next_token_ids._base
+                if (
+                    base.is_contiguous()
+                    and next_token_ids.is_contiguous()
+                    and next_token_ids.storage_offset() == base.storage_offset()
+                    and next_token_ids.numel() == base.numel()
+                ):
+                    result.next_token_ids = base.to("cpu", non_blocking=True).reshape(
+                        next_token_ids.shape
+                    )
             # A spec worker may report one tensor as both lengths; copy it once.
             shared_lens = (
                 result.accept_lens is not None

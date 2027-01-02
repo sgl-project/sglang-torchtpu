@@ -58,13 +58,247 @@ def set_prometheus_multiproc_dir():
     logger.debug(f"PROMETHEUS_MULTIPROC_DIR: {os.environ['PROMETHEUS_MULTIPROC_DIR']}")
 
 
+def _make_async_subprocess_metrics_app(multiproc_dir: str):
+    """Serve Prometheus /metrics via a tiny isolated helper subprocess.
+
+    ``MultiProcessCollector`` reads only from ``PROMETHEUS_MULTIPROC_DIR`` on disk,
+    so running it in a dedicated subprocess (which never imports torch/sglang) keeps
+    its ~45ms CPU + GIL scrape completely off Uvicorn's asyncio event loop and main
+    Python GIL.
+    """
+    import asyncio
+    import atexit
+    import struct
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    worker_script = (
+        "import json, os, struct, sys\n"
+        "from urllib.parse import parse_qs\n"
+        "os.environ['PROMETHEUS_MULTIPROC_DIR'] = sys.argv[1]\n"
+        "try:\n"
+        "    if hasattr(os, 'sched_getaffinity'):\n"
+        "        allowed = sorted(os.sched_getaffinity(0))\n"
+        "        def _rep(c):\n"
+        "            try:\n"
+        "                t = open(f'/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list').read().strip()\n"
+        "                return min(int(part.split('-')[0]) for part in t.split(','))\n"
+        "            except OSError:\n"
+        "                return c\n"
+        "        reps = sorted({_rep(c) for c in allowed})\n"
+        "        if len(reps) >= 32:\n"
+        "            block = max(len(reps) // 8, 1)\n"
+        "            safe = [c for idx, c in enumerate(reps) if 2 <= (idx % block) < (block - 2)]\n"
+        "            if len(safe) >= 4:\n"
+        "                mid = len(safe) // 2\n"
+        "                os.sched_setaffinity(0, set(safe[mid : mid + 4]))\n"
+        "            else:\n"
+        "                mid = len(reps) // 2\n"
+        "                os.sched_setaffinity(0, set(reps[mid : mid + 2]))\n"
+        "except Exception:\n"
+        "    pass\n"
+        "from prometheus_client import CollectorRegistry, CONTENT_TYPE_LATEST, generate_latest, multiprocess\n"
+        "from prometheus_client import exposition\n"
+        "registry = CollectorRegistry()\n"
+        "multiprocess.MultiProcessCollector(registry)\n"
+        "stdin = sys.stdin.buffer\n"
+        "stdout = sys.stdout.buffer\n"
+        "def read_exact(n):\n"
+        "    buf = bytearray()\n"
+        "    while len(buf) < n:\n"
+        "        chunk = stdin.read(n - len(buf))\n"
+        "        if not chunk:\n"
+        "            return None\n"
+        "        buf.extend(chunk)\n"
+        "    return bytes(buf)\n"
+        "while True:\n"
+        "    hdr = read_exact(4)\n"
+        "    if hdr is None:\n"
+        "        break\n"
+        "    (req_len,) = struct.unpack('!I', hdr)\n"
+        "    raw = read_exact(req_len)\n"
+        "    if raw is None:\n"
+        "        break\n"
+        "    req = json.loads(raw.decode('utf-8'))\n"
+        "    try:\n"
+        "        if hasattr(exposition, '_bake_output'):\n"
+        "            status, headers, output = exposition._bake_output(\n"
+        "                registry,\n"
+        "                req.get('accept', ''),\n"
+        "                req.get('accept_encoding', ''),\n"
+        "                parse_qs(req.get('query', '')),\n"
+        "                False,\n"
+        "            )\n"
+        "            code = int(str(status).split()[0])\n"
+        "            hdr_list = [[str(k), str(v)] for k, v in headers]\n"
+        "        else:\n"
+        "            output = generate_latest(registry)\n"
+        "            code = 200\n"
+        "            hdr_list = [['Content-Type', CONTENT_TYPE_LATEST]]\n"
+        "        meta = json.dumps({'ok': True, 'status': code, 'headers': hdr_list}).encode('utf-8')\n"
+        "    except Exception as exc:\n"
+        "        output = b''\n"
+        "        meta = json.dumps({'ok': False, 'error': repr(exc)}).encode('utf-8')\n"
+        "    stdout.write(struct.pack('!II', len(meta), len(output)))\n"
+        "    stdout.write(meta)\n"
+        "    stdout.write(output)\n"
+        "    stdout.flush()\n"
+    )
+
+    class _SubprocessScraper:
+        def __init__(self, mdir: str):
+            self._mdir = mdir
+            self._lock = threading.Lock()
+            self._proc: subprocess.Popen | None = None
+            atexit.register(self.close)
+
+        def _ensure_proc(self) -> subprocess.Popen:
+            if self._proc is None or self._proc.poll() is not None:
+                env = os.environ.copy()
+                env["PROMETHEUS_MULTIPROC_DIR"] = self._mdir
+                self._proc = subprocess.Popen(
+                    [sys.executable, "-c", worker_script, self._mdir],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    close_fds=True,
+                    env=env,
+                )
+            return self._proc
+
+        @staticmethod
+        def _read_exact(stream, n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = stream.read(n - len(buf))
+                if not chunk:
+                    raise EOFError("prometheus scrape helper exited unexpectedly")
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def _request_once(
+            self, accept: str, accept_encoding: str, query: str
+        ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+            proc = self._ensure_proc()
+            assert proc.stdin is not None and proc.stdout is not None
+            payload = json.dumps(
+                {
+                    "accept": accept,
+                    "accept_encoding": accept_encoding,
+                    "query": query,
+                }
+            ).encode("utf-8")
+            proc.stdin.write(struct.pack("!I", len(payload)))
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            meta_len, body_len = struct.unpack("!II", self._read_exact(proc.stdout, 8))
+            meta = json.loads(self._read_exact(proc.stdout, meta_len).decode("utf-8"))
+            body = self._read_exact(proc.stdout, body_len) if body_len else b""
+            if not meta.get("ok"):
+                raise RuntimeError(meta.get("error", "prometheus scrape error"))
+            headers = [
+                (k.lower().encode("latin-1"), v.encode("latin-1"))
+                for k, v in meta["headers"]
+            ]
+            return int(meta["status"]), headers, body
+
+        def scrape(
+            self, accept: str, accept_encoding: str, query: str
+        ) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+            with self._lock:
+                try:
+                    return self._request_once(accept, accept_encoding, query)
+                except Exception:
+                    self.close_unlocked()
+                    return self._request_once(accept, accept_encoding, query)
+
+        def close_unlocked(self) -> None:
+            proc = self._proc
+            self._proc = None
+            if proc is not None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+
+        def close(self) -> None:
+            with self._lock:
+                self.close_unlocked()
+
+    scraper = _SubprocessScraper(multiproc_dir)
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prom-scrape")
+    atexit.register(executor.shutdown, False)
+
+    async def asgi_app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    scraper.close()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if scope["type"] != "http":
+            return
+        accept = ""
+        accept_encoding = ""
+        for k, v in scope.get("headers", ()):
+            kl = k.lower()
+            if kl == b"accept":
+                accept = v.decode("latin-1")
+            elif kl == b"accept-encoding":
+                accept_encoding = v.decode("latin-1")
+        query = scope.get("query_string", b"").decode("latin-1")
+        loop = asyncio.get_running_loop()
+        status, headers, body = await loop.run_in_executor(
+            executor, scraper.scrape, accept, accept_encoding, query
+        )
+        if not any(k == b"content-length" for k, _ in headers):
+            headers.append((b"content-length", str(len(body)).encode("ascii")))
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": headers,
+            }
+        )
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b"" if scope.get("method") == "HEAD" else body,
+                "more_body": False,
+            }
+        )
+
+    return asgi_app
+
+
 def add_prometheus_middleware(app):
     # We need to import prometheus_client after setting the env variable `PROMETHEUS_MULTIPROC_DIR`
     from prometheus_client import CollectorRegistry, make_asgi_app, multiprocess
 
-    registry = CollectorRegistry()
-    multiprocess.MultiProcessCollector(registry)
-    metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
+    if "PROMETHEUS_MULTIPROC_DIR" in os.environ:
+        logger.info(
+            "Prometheus /metrics configured with isolated async subprocess scraper."
+        )
+        metrics_app = _make_async_subprocess_metrics_app(
+            os.environ["PROMETHEUS_MULTIPROC_DIR"]
+        )
+    else:
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+        metrics_app = make_asgi_app(registry=registry)
+    metrics_route = Mount("/metrics", metrics_app)
 
     # Workaround for 307 Redirect for /metrics
     metrics_route.path_regex = re.compile("^/metrics(?P<path>.*)$")

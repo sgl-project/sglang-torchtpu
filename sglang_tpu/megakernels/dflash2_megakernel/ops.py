@@ -691,6 +691,74 @@ def _make_direct_specialization_key(state_pool: _DFlash2StatePool):
     return _key
 
 
+def _make_fast_direct_specialization_key(
+    state_pool: _DFlash2StatePool, *, is_seed: bool
+):
+    """O(1) specialization key for DFlash2 direct_compile hot paths.
+
+    Static weight tensors and state-pool shapes are fixed at DFlash2Megakernel
+    construction, so avoiding a 70+ tensor tree_flatten + str(device) walk on
+    every decode step removes ~0.4-0.6ms of host dispatch overhead.
+    """
+    fallback = _make_direct_specialization_key(state_pool)
+    expected_arity = 18 if is_seed else 20
+
+    def _fast_key(*args, **kwargs):
+        if kwargs or len(args) != expected_arity:
+            return fallback(*args, **kwargs)
+        # args[0..11]: dynamic/small tensors, args[12]: static weight list,
+        # args[13..]: scalar compile-time config ints/bools.
+        if is_seed:
+            return (
+                "seed",
+                args[13],
+                args[14],
+                args[15],
+                args[16],
+                args[17],
+                tuple(args[2].shape),
+                args[2].dtype,
+                tuple(args[3].shape),
+                args[3].dtype,
+                tuple(args[4].shape),
+                args[4].dtype,
+                tuple(args[5].shape),
+                tuple(args[6].shape),
+                args[6].dtype,
+                tuple(args[7].shape),
+                args[7].dtype,
+                tuple(args[8].shape),
+                args[8].dtype,
+            )
+        return (
+            "step",
+            args[13],
+            args[14],
+            args[15],
+            args[16],
+            args[17],
+            args[18],
+            args[19],
+            tuple(args[10].shape),
+            args[10].dtype,
+            tuple(args[11].shape),
+            args[11].dtype,
+            tuple(args[2].shape),
+            args[2].dtype,
+            tuple(args[3].shape),
+            args[3].dtype,
+            tuple(args[4].shape),
+            args[4].dtype,
+            tuple(args[5].shape),
+            tuple(args[6].shape),
+            args[6].dtype,
+            tuple(args[7].shape),
+            args[7].dtype,
+        )
+
+    return _fast_key
+
+
 class _DFlash2StatePool:
     """Expose ``DFlash2Megakernel`` state buffers as a ``direct_compile`` ``KVPool``.
 
@@ -852,6 +920,8 @@ class DFlash2Megakernel(nn.Module):
         self._state_pool = _DFlash2StatePool(self)
         self._direct_step_op: Any | None = None
         self._direct_seed_op: Any | None = None
+        self._row_floors_cache: tuple[int, torch.Tensor, torch.Tensor] | None = None
+        self._cached_canonical_weights: list[torch.Tensor] | None = None
 
     def _use_direct_compile(self) -> bool:
         """Return True when ``direct_compile`` is active for TPU compiled ops."""
@@ -926,7 +996,9 @@ class DFlash2Megakernel(nn.Module):
 
             self._direct_step_op = direct_compile(
                 torch.no_grad()(_direct_step_body),
-                specialization_key=_make_direct_specialization_key(self._state_pool),
+                specialization_key=_make_fast_direct_specialization_key(
+                    self._state_pool, is_seed=False
+                ),
                 kv_pool=self._state_pool,
             )
         return self._direct_step_op
@@ -988,7 +1060,9 @@ class DFlash2Megakernel(nn.Module):
 
             self._direct_seed_op = direct_compile(
                 torch.no_grad()(_direct_seed_body),
-                specialization_key=_make_direct_specialization_key(self._state_pool),
+                specialization_key=_make_fast_direct_specialization_key(
+                    self._state_pool, is_seed=True
+                ),
                 kv_pool=self._state_pool,
             )
         return self._direct_seed_op
@@ -1338,9 +1412,18 @@ class DFlash2Megakernel(nn.Module):
         row_floors_cpu = self.floors.of(rows_cpu)
         if not bool(row_floors_cpu.any()):
             return self._zeros_i32(padded_bs)
-        return padded_h2d(
-            row_floors_cpu.to(torch.int32), padded_bs, self.rank_meta.device
-        )
+        row_floors_i32 = row_floors_cpu.to(torch.int32)
+        cached = self._row_floors_cache
+        if (
+            cached is not None
+            and cached[0] == padded_bs
+            and cached[1].shape == row_floors_i32.shape
+            and torch.equal(cached[1], row_floors_i32)
+        ):
+            return cached[2]
+        dev = padded_h2d(row_floors_i32, padded_bs, self.rank_meta.device)
+        self._row_floors_cache = (padded_bs, row_floors_i32.clone(), dev)
+        return dev
 
     def build_verify_tokens(
         self,
@@ -1400,36 +1483,34 @@ class DFlash2Megakernel(nn.Module):
         )
 
         if self._use_direct_compile():
-            from torch.utils._pytree import tree_map
-
             from sglang.srt.compilation.compiled_op import _canonical_tensor
 
-            step_args = tree_map(
-                _canonical_tensor,
-                (
-                    self.rank_meta,
-                    rng_step,
-                    req_pool_indices,
-                    seq_lens,
-                    row_floors,
-                    live_mask,
-                    top_ks_in,
-                    temps_in,
-                    self._zeros_i64(bs),
-                    sim_t,
-                    target_hidden,
-                    aux_hidden,
-                    self._weight_list(),
-                    cfg.req_meta_rows,
-                    cfg.kernel_rows,
-                    bs,
-                    q,
-                    sampled,
-                    cfg.block_verification,
-                    cfg.simulate_mode,
-                ),
+            weights_canon = self._cached_canonical_weights
+            if weights_canon is None:
+                weights_canon = [_canonical_tensor(w) for w in self._weight_list()]
+                self._cached_canonical_weights = weights_canon
+            unpacked = self._get_direct_step_op()(
+                self.rank_meta,
+                _canonical_tensor(rng_step),
+                _canonical_tensor(req_pool_indices),
+                _canonical_tensor(seq_lens),
+                _canonical_tensor(row_floors),
+                _canonical_tensor(live_mask),
+                _canonical_tensor(top_ks_in),
+                _canonical_tensor(temps_in),
+                self._zeros_i64(bs),
+                sim_t,
+                _canonical_tensor(target_hidden),
+                _canonical_tensor(aux_hidden),
+                weights_canon,
+                cfg.req_meta_rows,
+                cfg.kernel_rows,
+                bs,
+                q,
+                sampled,
+                cfg.block_verification,
+                cfg.simulate_mode,
             )
-            unpacked = self._get_direct_step_op()(*step_args)
         else:
             unpacked = _fused_dflash2_step_op(
                 self.rank_meta,
@@ -1506,34 +1587,32 @@ class DFlash2Megakernel(nn.Module):
         temps_in = temperatures if sampled else self._ones_f32(bs)
 
         if self._use_direct_compile():
-            from torch.utils._pytree import tree_map
-
             from sglang.srt.compilation.compiled_op import _canonical_tensor
 
-            seed_args = tree_map(
-                _canonical_tensor,
-                (
-                    self.rank_meta,
-                    rng_step,
-                    req_pool_indices,
-                    seq_lens,
-                    row_floors,
-                    live_mask,
-                    top_ks_in,
-                    temps_in,
-                    bonus_tokens,
-                    self.zero_i32_1,
-                    self.dummy_thid,
-                    self.dummy_aux,
-                    self._weight_list(),
-                    cfg.req_meta_rows,
-                    bs,
-                    q,
-                    sampled,
-                    cfg.block_verification,
-                ),
+            weights_canon = self._cached_canonical_weights
+            if weights_canon is None:
+                weights_canon = [_canonical_tensor(w) for w in self._weight_list()]
+                self._cached_canonical_weights = weights_canon
+            out = self._get_direct_seed_op()(
+                self.rank_meta,
+                _canonical_tensor(rng_step),
+                _canonical_tensor(req_pool_indices),
+                _canonical_tensor(seq_lens),
+                _canonical_tensor(row_floors),
+                _canonical_tensor(live_mask),
+                _canonical_tensor(top_ks_in),
+                _canonical_tensor(temps_in),
+                _canonical_tensor(bonus_tokens),
+                self.zero_i32_1,
+                self.dummy_thid,
+                self.dummy_aux,
+                weights_canon,
+                cfg.req_meta_rows,
+                bs,
+                q,
+                sampled,
+                cfg.block_verification,
             )
-            out = self._get_direct_seed_op()(*seed_args)
         else:
             out = _fused_dflash2_seed_op(
                 self.rank_meta,

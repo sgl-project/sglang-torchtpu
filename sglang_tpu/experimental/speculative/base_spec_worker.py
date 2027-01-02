@@ -1890,7 +1890,14 @@ class TpuSpecWorker(BaseSpecWorker):
     ) -> GenerationBatchResult:
         # The scheduler relays and accounts per live request, so cut the bucket rows here.
         next_token_ids, accept_lens = self._live_result_rows(accept, bs)
-        new_seq_lens = next_state.seq_lens[:bs]
+
+        def _trim_bs(t: torch.Tensor) -> torch.Tensor:
+            return t if t.shape[0] == bs else t[:bs]
+
+        new_seq_lens = _trim_bs(next_state.seq_lens)
+        bonus_tokens = _trim_bs(next_state.bonus_tokens)
+        req_pool_indices = _trim_bs(next_state.req_pool_indices)
+        draft_carry = map_carry(next_state.draft_carry, _trim_bs)
         logits_output.trim_next_token_outputs(bs * self.num_verify_rows)
         return GenerationBatchResult(
             logits_output=logits_output,
@@ -1899,10 +1906,10 @@ class TpuSpecWorker(BaseSpecWorker):
             block_accept_lens=accept_lens,
             next_draft_input=self.state_to_spec_info(
                 SpecState(
-                    bonus_tokens=next_state.bonus_tokens[:bs],
+                    bonus_tokens=bonus_tokens,
                     seq_lens=new_seq_lens,
-                    req_pool_indices=next_state.req_pool_indices[:bs],
-                    draft_carry=map_carry(next_state.draft_carry, lambda t: t[:bs]),
+                    req_pool_indices=req_pool_indices,
+                    draft_carry=draft_carry,
                 )
             ),
             can_run_cuda_graph=False,

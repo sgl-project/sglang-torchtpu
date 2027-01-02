@@ -95,11 +95,14 @@ def pin_scheduler_main_thread(scheduler, *args, **kwargs) -> None:
     allowed = os.sched_getaffinity(0)
     if len(allowed) >= (os.cpu_count() or 0):
         return None
-    main_cpu = min(allowed)
+    # Pick the highest physical cores in the rank's affinity set so rank 0
+    # avoids CPU 0/1 (boot IRQ / kernel housekeeping cores).
+    core_reps = sorted({min(_core_of(c) & allowed) for c in allowed})
+    main_cpu = core_reps[-1]
     after_main = allowed - _core_of(main_cpu)
     if not after_main:
         return None
-    copy_cpu = min(after_main)
+    copy_cpu = core_reps[-2] if len(core_reps) >= 2 else min(after_main)
     other = after_main - _core_of(copy_cpu)
     if other:
         copy_cpus, rest = {copy_cpu}, other
