@@ -801,6 +801,14 @@ class TpuEnvs:
     SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(None)
 
     # Sampling
+    # Opt-in TP-sharded quaternary search sampling (hooks/fast_sampling.py) for
+    # TP > 1 serving: skips full-vocab logits all-gather for top-p, min-p, wide
+    # top-k, and mixed batches.
+    SGLANG_TPU_ENABLE_SHARDED_QUATERNARY_SAMPLING = EnvBool(False)
+    # Opt-in FlashNucleus fused Pallas LM-head + certified sampling
+    # (hooks/fast_sampling.py) for unsharded LM heads (TP=1 / DP+EP) where HBM
+    # logit writes dominate.
+    SGLANG_TPU_ENABLE_FLASH_NUCLEUS = EnvBool(False)
     # Keep the repetition-penalty state padded to the power-of-two logits row
     # bucket and run the scaling penalty and greedy argmax on the padded logits
     # (sampling/padded_logits.py). Same per-row ops, so the same tokens. Opt-in:

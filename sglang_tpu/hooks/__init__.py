@@ -56,6 +56,7 @@ from sglang_tpu.hooks.encoder import (
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
 from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
+from sglang_tpu.hooks.fast_sampling import hook_specs as fast_sampling_hooks
 from sglang_tpu.hooks.fp4_kv_exact import hook_specs as fp4_kv_exact_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
@@ -626,6 +627,8 @@ HOOKS.extend(swa_miss_metrics_hooks())
 HOOKS.extend(hook_specs())
 
 HOOKS.extend(padded_logits_sampling_hooks())
+
+HOOKS.extend(fast_sampling_hooks())
 
 HOOKS.extend(logprob_grid_hooks())
 
