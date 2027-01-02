@@ -7,8 +7,13 @@ ports on a trusted network.
 
 ## Prepare each worker
 
-Use an image with the Muse PP8, TPU Raiden and SGLang router packages. Start
-each process in a clean Bash environment from this directory.
+Use the Muse PP8 and TPU Raiden worker image on the three TPU hosts. Start
+each process in a clean Bash environment from this directory. The client
+host needs the MiniLB from this revision of the gateway. Check that
+`python3 -m sglang_router.launch_router --help` lists both
+`--mini-lb-policy` and `session_affinity`. The PyPI `sglang-router==0.3.2`
+wheel in the stock TPU image lacks this option. The in-tree gateway uses
+the same version string, so check the command line as well as the version.
 
 - Set `MODEL_PATH` to the local `meta-models/Muse-Spark-Open-816B-A42B-NVFP4`
   snapshot and `DRAFT_PATH` to the corresponding [windowed draft](../windowed_draft.py)
@@ -40,6 +45,25 @@ ports. Use distinct decode origins and omit trailing slashes.
 
 ```bash
 bash run.sh serve router
+```
+
+For a containerized router, build `docker/gateway.Dockerfile` from the same
+repository revision. Its entry point runs the router directly. The following
+command mirrors the base [router arguments](router.sh) on a Linux client
+host. Set `ROUTER_IMAGE` to the built image digest and export the three URLs.
+
+```bash
+docker run --rm --network host \
+  -e SGLANG_MINI_LB_DECODE_SESSION_AFFINITY=1 \
+  -e SGLANG_MINI_LB_DECODE_LOAD_METRIC=decode_resident_kv \
+  -e SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER=1.25 \
+  -e SGLANG_MINI_LB_DECODE_REHOME_COOLDOWN_SECS=60 \
+  -e SGLANG_MINI_LB_LOAD_POLL_INTERVAL_SECS=0.5 \
+  -e SGLANG_TIMEOUT_KEEP_ALIVE=900 \
+  "$ROUTER_IMAGE" --pd-disaggregation --mini-lb \
+  --mini-lb-policy session_affinity --request-timeout-secs 1800 \
+  --prefill "$PREFILL_URL" 8998 --decode "$DECODE_A_URL" \
+  --decode "$DECODE_B_URL" --host 127.0.0.1 --port 30000
 ```
 
 Send requests to `http://127.0.0.1:30000/v1/chat/completions`. Pass a stable

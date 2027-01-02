@@ -2,7 +2,9 @@
 
 import json
 import os
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,9 +28,10 @@ class RecipeTests(unittest.TestCase):
         for name in ("sglang", "python3"):
             command = Path(temp.name, name)
             command.write_text(
-                "#!/usr/bin/python3\n"
+                "#!/bin/sh\n"
+                f"exec {shlex.quote(sys.executable)} -c '"
                 "import json, os, sys\n"
-                "print(json.dumps([sys.argv[1:], dict(os.environ)]))\n"
+                'print(json.dumps([sys.argv[1:], dict(os.environ)]))\' "$@"\n'
             )
             command.chmod(0o700)
 
@@ -77,6 +80,27 @@ class RecipeTests(unittest.TestCase):
                         and not k.startswith("SGLANG_SIMULATE_")
                     },
                 )
+
+    def test_gateway_container_example(self):
+        args, env = self.command("serve", "router")
+        readme = (ROOT / "README.md").read_text()
+        block = readme.split("```bash\ndocker run ", 1)[1].split("```", 1)[0]
+        cmd = shlex.split(block.replace("\\\n", ""))
+        self.assertEqual(cmd[:3], ["--rm", "--network", "host"])
+        index = cmd.index("$ROUTER_IMAGE")
+        self.assertEqual(cmd[3:index:2], ["-e"] * ((index - 3) // 2))
+        self.assertEqual(
+            dict(v.split("=", 1) for v in cmd[4:index:2]),
+            {
+                k: v
+                for k, v in env.items()
+                if k.startswith("SGLANG_") and k not in self.env
+            },
+        )
+        self.assertEqual(
+            [self.env[v[1:]] if v.startswith("$") else v for v in cmd[index + 1 :]],
+            args[2:],
+        )
 
     def test_router(self):
         args, env = self.command("serve", "router")
