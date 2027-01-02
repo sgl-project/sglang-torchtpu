@@ -118,6 +118,14 @@ def residual(c: PFConfig, stream, sm, name: str, delta):
     ) * _bf(_rms(delta, c.post_eps))
 
 
+def _live_counts(ids, me, n_live, ts: int, n_experts: int):
+    """[E] int32: picks per expert among this rank's live rows (rows me * ts + i < n_live);
+    ids [ts, K]."""
+    live = (me * ts + jnp.arange(ts, dtype=jnp.int32)) < n_live
+    w = jnp.broadcast_to(live[:, None], ids.shape).astype(jnp.int32)
+    return jnp.zeros((n_experts,), jnp.int32).at[ids.reshape(-1)].add(w.reshape(-1))
+
+
 def build_forward(c: PFConfig, axis: str = "model"):
     """prefill/sptp's (meta, pos, kv_lens, cu_q, dist, pf, psw, emb, *weights, *experts, *kv) ->
     (hidden, aux, *kv), computed in the sequence-parallel layout with an EP MoE."""
@@ -444,7 +452,10 @@ def build_forward(c: PFConfig, axis: str = "model"):
         wunpool,
         *rest,
     ):
-        experts, kv = rest[: n_expert_refs(c)], list(rest[n_expert_refs(c) :])
+        ne = n_expert_refs(c)
+        experts, kv = rest[:ne], list(rest[ne : ne + c.n_kv_buffers])
+        pf_log = rest[ne + c.n_kv_buffers] if c.ep_stats else None
+        pf_counts = []
         # the TP rank from meta: axis_index lowers to partition-id, which this export rejects
         me = meta[1]
         rope_rows = jnp.take(rope, pos, axis=0)
@@ -461,6 +472,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
             )  # fmt: skip
             # lane-dense [k, Ts] / [1, Ts] kernel outputs -> per own row
             ids, tw, xs = ids.T, tw.T, xs.reshape(Ts, 1)
+            if c.ep_stats:
+                pf_counts.append(_live_counts(ids, me, meta[0], Ts, c.n_experts))
             u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
             # bf16: the unpool output feeds the post-FFN norm
             f = dense(u8, u_s, wunpool[l], sm, "wunpool", H).astype(_BF16)
@@ -476,6 +489,10 @@ def build_forward(c: PFConfig, axis: str = "model"):
             if aux
             else ag(jnp.zeros((Ts, LANE), _BF16), axis)
         )
+        if c.ep_stats:
+            # one all-reduce per chunk: every rank keeps the same totals
+            add = jax.lax.psum(jnp.stack(pf_counts), axis)
+            return (ag(hidden, axis), aux_out, *kv, pf_log + add)
         return (ag(hidden, axis), aux_out, *kv)
 
     return forward
