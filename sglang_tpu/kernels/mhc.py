@@ -369,7 +369,10 @@ def mhc_site(
         scratch.append(pltpu.SemaphoreType.DMA((n_copies,)))
 
     params = {"dimension_semantics": ("parallel",)}
-    if bt > 16:
+    # Only token blocks need the raised limit. A single block fits the default
+    # one, which leaves XLA room to stage its operands in VMEM ahead of the call
+    # instead of the kernel copying them in from HBM.
+    if bt < tokens:
         params["vmem_limit_bytes"] = _PREFILL_VMEM_LIMIT_BYTES
     outs = pl.pallas_call(
         functools.partial(
