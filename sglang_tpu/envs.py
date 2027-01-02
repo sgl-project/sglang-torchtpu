@@ -729,11 +729,34 @@ class TpuEnvs:
     # prefill-decode-interval windows) whenever lockstep queue/ack/batch state
     # changes, so waiting or arriving requests overlap H2D with decode steps.
     SGLANG_TPU_HICACHE_LOOKAHEAD_ON_DEFER_TICK = EnvBool(False)
+    # Align HiCache lookahead candidate ranking and per-request new-token
+    # budget charging with single-host Iso admission: rank projected post-drain
+    # winners ahead of rejected aged requests, mirror chunked co-pack filtering,
+    # and cap per-request new-token budget charges at one prefill chunk so a
+    # single multi-chunk resident prompt does not trip token_budget before an
+    # L2-hit co-pack partner is prefetched.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_ISO_EXACT = EnvBool(True)
+    # Phase-1 chunked_req co-pack lookahead before Phase-2 scan (host-only, default False).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_COPACK_FIRST = EnvBool(False)
+    # Late-debt lookahead trigger window (ms) under Strategy Z fixed-duty
+    # pacing: when > 0.0 and Strategy Z is active, defer both post-build and
+    # defer-tick lookahead until remaining Strategy Z decode debt is at or
+    # below this threshold (avoiding stale early picks and removing synchronous
+    # post-build radix scans from the pre-prefill critical path). 0.0 = off.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_LATE_DEBT_MS = EnvFloat(300.0)
     # Deterministically defer admitting a waiting prefill request whose host
     # KV load-back is still in flight (or start its async load-back and defer),
     # letting single-host decode steps continue while H2D lands in TP lockstep.
     # Off by default for safe A/B rollout.
     SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK = EnvBool(False)
+    # Zero-reordering whole-batch park-and-decode for single-host Iso pacing:
+    # when SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK=1 and any Iso-selected
+    # request in the upcoming prefill batch (including co-packers alongside an
+    # active chunked_req) requires a Host-L2 load or overlaps an in-flight H2D
+    # ack, start merged async load_back(req=None) and park the entire prefill
+    # pass (keeping chunked_req and waiting_queue order untouched) so TPU
+    # decode steps continue overlapping H2D until ready.
+    SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH = EnvBool(True)
     # Hard scheduler-iteration cap on how many steps a waiting request may be
     # deferred for an unready HiCache load-back before falling back to normal
     # synchronous admission (guarded by BatchGateCounter watermark wait).
@@ -1326,6 +1349,12 @@ class TpuEnvs:
     # candidates. False (default) preserves v4 co-packing behavior unchanged.
     SGLANG_TPU_SINGLEHOST_ISO_COPACK_FILTER = EnvBool(False)
 
+    # Scope ``PrefillChunkSharer.continuing_chunk_limit`` on continuing
+    # ``chunked_req`` passes to Iso-approved co-pack candidates (probes +
+    # chosen) without enabling co-pack splitting/reordering. Off by default
+    # after Exos A/B (arm3) showed scoping regressed throughput; opt-in only.
+    SGLANG_TPU_SINGLEHOST_SCOPE_CHUNK_SHARER = EnvBool(False)
+
     # Stage 2 Strategy Z deterministic prefill duty ratio u in (0, 0.85]
     # (e.g. 0.20 arms decode debt = T_hat_pre * (1 - u) / u using purely
     # deterministic analytical T_hat_pre and T_hat_dec). 0.0 (default) keeps
@@ -1351,6 +1380,19 @@ class TpuEnvs:
     # heavy tail_p90 steps.
     SGLANG_TPU_SINGLEHOST_STRATZ_FAST_DUTY_U = EnvFloat(0.0)
     SGLANG_TPU_SINGLEHOST_STRATZ_FAST_CEIL_MS = EnvFloat(0.0)
+
+    # Fraction in [0.0, 1.0] of deterministic predicted decode time executed
+    # while whole-batch parked (SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH=1) to
+    # credit into the next Strategy Z decode debt upon prefill arm (capped to
+    # leave at least STRATZ_REFILL_MIN_MS of decode debt so p90 stays guarded).
+    # 0.0 (default) disables park debt credit.
+    SGLANG_TPU_SINGLEHOST_STRATZ_PARK_CREDIT_FRAC = EnvFloat(0.0)
+
+    # Passive TP0-only prefill CPU stage timing profiler (logs periodic
+    # exclusive ms breakdowns of hicache_events, calc_priority, chunk_sharer,
+    # load_back, ready_to_load, prepare_for_extend, post_build_lookahead, and
+    # defer_tick_lookahead with zero effect on scheduling).
+    SGLANG_TPU_SINGLEHOST_PREFILL_TIMING_LOG = EnvBool(False)
 
     # Gate HiCache H2D issue during active decode steps (defer L3 storage
     # prefetch retries in _process_hicache_events, suppress speculative

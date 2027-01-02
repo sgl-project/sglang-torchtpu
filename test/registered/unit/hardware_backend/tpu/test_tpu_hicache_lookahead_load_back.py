@@ -2227,6 +2227,573 @@ class TestHiCacheReadinessDeferGate:
             )
             assert mock_info.call_count == 1
 
+    def test_iso_exact_caps_resident_multichunk_token_budget(self):
+        ev1 = _TrackedEvent("iso_exact_l2", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, events_to_emit=[ev1], full_available=65536, full_evictable=0
+        )
+        # req_res is HBM-resident (dev=256) with 30,000 new tokens (> token_budget=16384).
+        # req_l2 sits behind it with host_hit=4096.
+        req_res = _make_req("r_res", [1] * 30256)
+        req_l2 = _make_req("r_l2", [2] * 5000)
+        tree.host_nodes[tuple(req_res.origin_input_ids)] = (10, 256)
+        tree.device_nodes.add(10)
+        tree.host_nodes[tuple(req_l2.origin_input_ids)] = (20, 4096)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req_res, req_l2],
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+        running = SimpleNamespace(
+            reqs=[_make_req(f"d{i}", [i + 10] * 1000) for i in range(6)]
+        )
+
+        # With ISO_EXACT=False, req_res charges 30,000 >= 16,384 and aborts before req_l2.
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS, "get", return_value=15.8
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS, "get", return_value=2
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ISO_EXACT,
+                "get",
+                return_value=False,
+            ),
+        ):
+            started_legacy = (
+                hicache_lookahead_load_back._maybe_start_lookahead_load_back(
+                    scheduler,
+                    tree,
+                    ctrl,
+                    ctrl.layer_done_counter,
+                    running_batch=running,
+                )
+            )
+            assert started_legacy is False
+            assert (
+                hicache_lookahead_load_back._get_lookahead_stats(tree).la_skip_budget
+                == 1
+            )
+
+        # With ISO_EXACT=True (default) under Iso single-host pacing, req_res is
+        # capped to chunk_size (8192 < 16384), so req_l2 is prefetched cleanly!
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS, "get", return_value=15.8
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS, "get", return_value=2
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ISO_EXACT,
+                "get",
+                return_value=True,
+            ),
+        ):
+            started_exact = (
+                hicache_lookahead_load_back._maybe_start_lookahead_load_back(
+                    scheduler,
+                    tree,
+                    ctrl,
+                    ctrl.layer_done_counter,
+                    running_batch=running,
+                )
+            )
+            assert started_exact is True
+            assert [c[0] for c in tree.load_back_calls] == [20]
+
+    def test_whole_batch_park_and_decode_fastpath_and_safety_guards(self):
+        ev1 = _TrackedEvent("wb_park_merged", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, events_to_emit=[ev1], full_available=65536, full_evictable=0
+        )
+        chunked = _make_req("chunk_active", [7] * 500)
+        req_l2_a = _make_req("r_l2_a", [8] * 500)
+        req_l2_b = _make_req("r_l2_b", [9] * 500)
+        tree.host_nodes[tuple(req_l2_a.origin_input_ids)] = (101, 2048)
+        tree.host_nodes[tuple(req_l2_b.origin_input_ids)] = (102, 2048)
+        running = SimpleNamespace(reqs=[object()] * 6, batch_is_full=False)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req_l2_a, req_l2_b],
+            chunked_req=chunked,
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+        tree._tpu_defer_step_epoch = 20
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH, "get", return_value=True
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS, "get", return_value=5
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS, "get", return_value=4
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=2,
+            ),
+        ):
+            # 1. First pass launches ONE merged async load for [r_l2_a, r_l2_b]
+            # and parks the whole pass while keeping chunked_req & queue order intact.
+            parked = hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                scheduler,
+                [req_l2_a, req_l2_b],
+                running_batch=running,
+                running_bs=6,
+                chunked_req=chunked,
+            )
+            assert parked is True
+            assert scheduler.chunked_req is chunked
+            assert [r.rid for r in scheduler.waiting_queue] == ["r_l2_a", "r_l2_b"]
+            assert [c[0] for c in tree.load_back_calls] == [101, 102]
+            assert len(ctrl.ack_load_queue) == 1
+
+            # 2. Next decode step hits O(1) fast-path without any match_prefix calls.
+            tree._tpu_defer_step_epoch = 21
+            assert (
+                hicache_lookahead_load_back.check_whole_batch_park_fastpath(
+                    scheduler, running, running_bs=6
+                )
+                is True
+            )
+
+            # 3. Health-check arrival immediately exits fast-path.
+            probe = _make_req("HEALTH_CHECK_99", [1, 2, 3])
+            scheduler.waiting_queue.append(probe)
+            assert (
+                hicache_lookahead_load_back.check_whole_batch_park_fastpath(
+                    scheduler, running, running_bs=6
+                )
+                is False
+            )
+            assert scheduler._tpu_whole_batch_park_state is None
+            scheduler.waiting_queue.pop()
+
+            # 4. Once ack completes (load_back already added 101 & 102 to device_nodes),
+            # maybe_park returns False -> full (chunked + r_l2_a + r_l2_b) admits!
+            ctrl.ack_load_queue.clear()
+            assert (
+                hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                    scheduler,
+                    [req_l2_a, req_l2_b],
+                    running_batch=running,
+                    running_bs=6,
+                    chunked_req=chunked,
+                )
+                is False
+            )
+
+            # 5. Deadlock guard: 0 inflight acks and 0 headroom -> NEVER parks.
+            tree_tight = _FakeTreeCache(ctrl, full_available=0, full_evictable=0)
+            req_need = _make_req("r_tight", [11] * 500)
+            tree_tight.host_nodes[tuple(req_need.origin_input_ids)] = (200, 4096)
+            sched_tight = SimpleNamespace(
+                enable_hierarchical_cache=True,
+                tree_cache=tree_tight,
+                waiting_queue=[req_need],
+                chunked_req=None,
+                chunked_prefill_size=8192,
+                max_running_requests=22,
+                disaggregation_mode=DisaggregationMode.NULL,
+                disagg_prefill_transfer_queue=[],
+            )
+            assert (
+                hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                    sched_tight,
+                    [req_need],
+                    running_batch=running,
+                    running_bs=6,
+                    chunked_req=None,
+                )
+                is False
+            )
+            assert (
+                hicache_lookahead_load_back._get_lookahead_stats(
+                    tree_tight
+                ).defer_no_ack_start_miss
+                == 1
+            )
+
+        # 6. Turning DEFER_UNREADY_LOAD_BACK=False cleanly disables whole-batch park.
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=False,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH, "get", return_value=True
+            ),
+        ):
+            assert hicache_lookahead_load_back.whole_batch_park_enabled() is False
+            assert (
+                hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                    scheduler,
+                    [req_l2_a],
+                    running_batch=running,
+                    running_bs=6,
+                    chunked_req=None,
+                )
+                is False
+            )
+
+    def test_whole_batch_park_rematches_after_eviction_and_flushes_on_error(self):
+        # P0-1 regression: when loading candidate A evicts candidate B's unpinned
+        # host leaf, candidate B must be re-matched and cleanly skipped without
+        # KeyError, AND A's queued load must still be flushed into an ack.
+        ev1 = _TrackedEvent("wb_evict_a", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, events_to_emit=[ev1], full_available=65536, full_evictable=0
+        )
+        req_a = _make_req("r_a", [1] * 64)
+        req_b = _make_req("r_b", [2] * 64)
+        tree.host_nodes[tuple(req_a.origin_input_ids)] = (301, 512)
+        tree.host_nodes[tuple(req_b.origin_input_ids)] = (302, 512)
+
+        orig_load_back = tree.load_back
+
+        def _evicting_load_back(node_id, mem_quota=None, req=None):
+            if node_id == 301:
+                # Loading A evicts B's unpinned host leaf from the radix tree.
+                tree.host_nodes.pop(tuple(req_b.origin_input_ids), None)
+            elif node_id == 302:
+                raise KeyError(f"evicted host node {node_id} passed to load_back")
+            return orig_load_back(node_id, mem_quota=mem_quota, req=req)
+
+        tree.load_back = _evicting_load_back
+        running = SimpleNamespace(reqs=[object()] * 6, batch_is_full=False)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req_a, req_b],
+            chunked_req=None,
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH, "get", return_value=True
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS, "get", return_value=4
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=2,
+            ),
+        ):
+            parked = hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                scheduler,
+                [req_a, req_b],
+                running_batch=running,
+                running_bs=6,
+                chunked_req=None,
+            )
+            assert parked is True
+            assert [c[0] for c in tree.load_back_calls] == [301]
+            assert len(ctrl.load_queue) == 0
+            assert len(ctrl.ack_load_queue) == 1
+
+    def test_ack_loading_spans_prunes_stale_ids_and_blocks_unscoped_ack(self):
+        # P0-2 regression: retiring ack A and replacing it with unscoped ack B
+        # must never confuse B with A's stale loading spans even under id reuse.
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=65536, full_evictable=0)
+        tree.tree_core = SimpleNamespace(
+            collect_path_info=lambda ids: [
+                [SimpleNamespace(node_id=k, path_end=16)] for k in ids
+            ]
+        )
+        req_r = _make_req("r_dev", [2] * 32)
+        tree.host_nodes[tuple(req_r.origin_input_ids)] = (22, 16)
+        tree.device_nodes.add(22)
+
+        ack_a = HiCacheAck(NOOP_EVENT, _TrackedEvent("a", done=False), [11])
+        ctrl.ack_load_queue.append(ack_a)
+        hicache_lookahead_load_back._record_ack_loading_spans(ctrl, ack_a, [(11, 0)])
+        ctrl.ack_load_queue.pop()
+
+        # Unscoped synchronous ack B enters queue -> stale A entry is pruned and
+        # B conservatively blocks req_r.
+        ack_b = HiCacheAck(NOOP_EVENT, _TrackedEvent("b", done=False), [22])
+        ctrl.ack_load_queue.append(ack_b)
+        # Even if an adversarial stale dict entry collides on id(ack_b) with a
+        # different ack object, identity check (entry[0] is ack) treats B as unscoped.
+        ctrl._tpu_ack_loading_spans[id(ack_b)] = (ack_a, ((11, 0),))
+        blocking = hicache_lookahead_load_back._overlapping_inflight_acks(
+            tree, ctrl, req_r, last_node_override=22
+        )
+        assert blocking == (ack_b,)
+        assert id(ack_b) not in ctrl._tpu_ack_loading_spans
+
+    def test_whole_batch_park_skips_infeasible_chunk_sharer_copacker(self):
+        # P1-1 regression: when chunked_req is active and a waiting L2 candidate's
+        # post-load work exceeds PrefillChunkSharer's budget-keep cap, it cannot
+        # join this pass and must NOT park chunked_req or issue H2D.
+        from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+            PrefillChunkSharer,
+        )
+
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=200_000, full_evictable=0)
+        chunked = _make_req("chunk_big", [3] * 50_000)
+        chunked.full_untruncated_fill_ids = chunked.origin_input_ids
+        chunked.prefix_len = 8192
+        req_unfit = _make_req("r_unfit", [2] * 18_000)
+        tree.host_nodes[tuple(req_unfit.origin_input_ids)] = (401, 8192)
+        sharer = PrefillChunkSharer(
+            min_tokens=1024,
+            tree_cache=tree,
+            prefill_work=lambda _: 9808,
+            scan_limit=128,
+        )
+        running = SimpleNamespace(reqs=[object()] * 8, batch_is_full=False)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req_unfit],
+            chunked_req=chunked,
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            policy=SimpleNamespace(_chunk_sharer=sharer),
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH, "get", return_value=True
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS, "get", return_value=4
+            ),
+        ):
+            parked = hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                scheduler,
+                [req_unfit],
+                running_batch=running,
+                running_bs=8,
+                chunked_req=chunked,
+            )
+            assert parked is False
+            assert tree.load_back_calls == []
+            assert ctrl.ack_load_queue == []
+
+    def test_whole_batch_park_global_cap_and_slot_exhaustion_wake(self):
+        # P1-5 & P1-6 regressions:
+        # (a) When MAX_INFLIGHT is full on unrelated acks, parking sets
+        # awaiting_slot=True and wakes immediately once ONE slot opens.
+        # (b) Global _tpu_whole_batch_first_park_step stops consecutive re-parks
+        # across distinct requests once DEFER_MAX_STEPS has elapsed.
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=200_000, full_evictable=0)
+        tree.tree_core = SimpleNamespace(
+            collect_path_info=lambda ids: [
+                [SimpleNamespace(node_id=k, path_end=16)] for k in ids
+            ]
+        )
+        ack1 = HiCacheAck(NOOP_EVENT, _TrackedEvent("a1", done=False), [1])
+        ack2 = HiCacheAck(NOOP_EVENT, _TrackedEvent("a2", done=False), [2])
+        ctrl.ack_load_queue = [ack1, ack2]
+        hicache_lookahead_load_back._record_ack_loading_spans(ctrl, ack1, [(1, 0)])
+        hicache_lookahead_load_back._record_ack_loading_spans(ctrl, ack2, [(2, 0)])
+
+        r_ready = _make_req("r_ready", [2] * 64)
+        r_l2 = _make_req("r_l2", [3] * 64)
+        tree.host_nodes[tuple(r_ready.origin_input_ids)] = (2, 16)
+        tree.device_nodes.add(2)
+        tree.host_nodes[tuple(r_l2.origin_input_ids)] = (3, 16)
+        running = SimpleNamespace(reqs=[object()] * 8, batch_is_full=False)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[r_ready, r_l2],
+            chunked_req=None,
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+        tree._tpu_defer_step_epoch = 10
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH, "get", return_value=True
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS, "get", return_value=5
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS, "get", return_value=4
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=2,
+            ),
+        ):
+            assert (
+                hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                    scheduler,
+                    [r_ready, r_l2],
+                    running_batch=running,
+                    running_bs=8,
+                    chunked_req=None,
+                )
+                is True
+            )
+            assert scheduler._tpu_whole_batch_park_state.awaiting_slot is True
+            assert scheduler._tpu_whole_batch_first_park_step == 10
+
+            # Popping ONE unrelated ack frees a slot below MAX_INFLIGHT -> wakes!
+            ctrl.ack_load_queue.pop(0)
+            assert (
+                hicache_lookahead_load_back.check_whole_batch_park_fastpath(
+                    scheduler, running, running_bs=8
+                )
+                is False
+            )
+
+            # Advancing epoch past first_park + max_steps blocks re-parking even
+            # for a brand-new unstarted request until a prefill is admitted.
+            tree._tpu_defer_step_epoch = 15
+            r_fresh = _make_req("r_fresh", [4] * 64)
+            tree.host_nodes[tuple(r_fresh.origin_input_ids)] = (4, 16)
+            assert (
+                hicache_lookahead_load_back.maybe_park_batch_for_host_load(
+                    scheduler,
+                    [r_fresh],
+                    running_batch=running,
+                    running_bs=8,
+                    chunked_req=None,
+                )
+                is False
+            )
+
+    def test_iso_exact_and_late_debt_do_not_alter_non_iso_pd_or_pp8(self):
+        # P1-3 regression: ISO_EXACT one-chunk charge applies only when Iso
+        # ranked the candidates, and post-build late-debt deferral applies only
+        # to single-host non-PD (never PP>1).
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=200_000, full_evictable=0)
+        a = _make_req("pd_a", [2] * 40_000)
+        b = _make_req("pd_b", [3] * 8001)
+        tree.host_nodes[tuple(a.origin_input_ids)] = (2, 8192)
+        tree.device_nodes.add(2)
+        tree.host_nodes[tuple(b.origin_input_ids)] = (3, 8000)
+        sched_pd = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[a, b],
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            pp_size=8,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS, "get", return_value=2
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ISO_EXACT,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS, "get", return_value=0.0
+            ),
+        ):
+            assert (
+                hicache_lookahead_load_back._maybe_start_lookahead_load_back(
+                    sched_pd, tree, ctrl, ctrl.layer_done_counter
+                )
+                is False
+            )
+
+        # PP8 + Strategy Z must NOT skip post-build lookahead.
+        ctrl2 = _make_controller()
+        tree2 = _FakeTreeCache(ctrl2, full_available=200_000, full_evictable=0)
+        r1 = _make_req("pp_r1", [1] * 1001)
+        tree2.host_nodes[tuple(r1.origin_input_ids)] = (99, 1000)
+        rb = SimpleNamespace(reqs=[_make_req(f"d{i}", [i] * 100) for i in range(8)])
+        sched_pp8 = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree2,
+            waiting_queue=[r1],
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            pp_size=8,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U, "get", return_value=0.148
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ON_DEFER_TICK,
+                "get",
+                return_value=True,
+            ),
+        ):
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(
+                    batch_to_run=SimpleNamespace(prefix_lens=[0], extend_lens=[8192]),
+                    running_batch=rb,
+                ),
+                sched_pp8,
+            )
+            assert (
+                hicache_lookahead_load_back._get_lookahead_stats(
+                    tree2
+                ).la_late_debt_skips
+                == 0
+            )
+            assert len(ctrl2.ack_load_queue) == 1
+
 
 if __name__ == "__main__":
     unittest.main()

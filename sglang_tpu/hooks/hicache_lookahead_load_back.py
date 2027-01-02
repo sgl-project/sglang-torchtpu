@@ -113,6 +113,8 @@ class _LookaheadStats:
     defer_cold_start: int = 0
     defer_pack_split: int = 0
     defer_fastpath_skips: int = 0
+    defer_whole_batch_parks: int = 0
+    defer_whole_batch_fastpath: int = 0
     defer_disjoint_admits: int = 0
     defer_cap_fallback: int = 0
     defer_min_bs_bypass: int = 0
@@ -126,7 +128,40 @@ class _LookaheadStats:
     la_skip_resident: int = 0
     la_skip_quota: int = 0
     la_skip_load_back: int = 0
+    la_late_debt_skips: int = 0
+    la_copack_starts: int = 0
     last_log_t: float = 0.0
+
+
+@dataclass(frozen=True)
+class _WholeBatchParkState:
+    """TP-lockstep fast-path state while an entire Iso batch is parked for H2D."""
+
+    parked_reqs: tuple[object, ...]
+    parked_req_ids: frozenset[int]
+    blocking_acks: tuple[object, ...]
+    chunked_req: object
+    start_step: int
+    awaiting_slot: bool
+    inflight_cap: int = 0
+
+
+def _req_token_ids(req) -> object | None:
+    """Return ``req``'s token sequence without copying when ``output_ids`` is empty."""
+    origin_ids = getattr(req, "origin_input_ids", None)
+    if origin_ids is None:
+        return None
+    output_ids = getattr(req, "output_ids", None)
+    return origin_ids + output_ids if output_ids else origin_ids
+
+
+def _is_health_check_req(req) -> bool:
+    rid = getattr(req, "rid", None)
+    if not isinstance(rid, str):
+        return False
+    from sglang.srt.constants import is_health_check_request
+
+    return is_health_check_request(rid)
 
 
 def _get_lookahead_stats(tree_cache) -> _LookaheadStats:
@@ -166,6 +201,8 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
         + stats.defer_cold_start
         + stats.defer_pack_split
         + stats.defer_fastpath_skips
+        + stats.defer_whole_batch_parks
+        + stats.defer_whole_batch_fastpath
         + stats.defer_disjoint_admits
         + stats.defer_cap_fallback
         + stats.defer_chunked_bypass
@@ -174,24 +211,28 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
         + stats.la_skip_resident
         + stats.la_skip_quota
         + stats.la_skip_load_back
+        + stats.la_late_debt_skips
         + counter.wait_sync_count
         + counter.wait_watermark_sync_count
     )
     if total_events == 0:
         return
     logger.info(
-        "TPU HiCache lookahead/defer: starts=%d(defer_tick=%d) host_tok=%d sync_admit=%d "
-        "defer(inflight=%d cold_start=%d pack_split=%d fastpath=%d disjoint=%d cap_fb=%d min_bs_byp=%d) "
+        "TPU HiCache lookahead/defer: starts=%d(defer_tick=%d copack=%d) host_tok=%d sync_admit=%d "
+        "defer(inflight=%d cold_start=%d pack_split=%d fastpath=%d wb_park=%d[fp=%d] disjoint=%d cap_fb=%d min_bs_byp=%d) "
         "gate_wait(sync=%d %.1fms wm=%d %.1fms) "
-        "diag(chunk_byp=%d no_ack_miss=%d[q=%d lb=%d cap=%d oth=%d] la_skip[bud=%d res=%d q=%d lb=%d])",
+        "diag(chunk_byp=%d no_ack_miss=%d[q=%d lb=%d cap=%d oth=%d] la_skip[bud=%d res=%d q=%d lb=%d late=%d])",
         stats.lookahead_starts,
         stats.defer_tick_lookahead_starts,
+        stats.la_copack_starts,
         stats.lookahead_host_tokens,
         stats.admit_sync_loads,
         stats.defer_inflight,
         stats.defer_cold_start,
         stats.defer_pack_split,
         stats.defer_fastpath_skips,
+        stats.defer_whole_batch_parks,
+        stats.defer_whole_batch_fastpath,
         stats.defer_disjoint_admits,
         stats.defer_cap_fallback,
         stats.defer_min_bs_bypass,
@@ -209,7 +250,45 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
         stats.la_skip_resident,
         stats.la_skip_quota,
         stats.la_skip_load_back,
+        stats.la_late_debt_skips,
     )
+
+
+def whole_batch_park_enabled(
+    *,
+    iso_active: bool | None = None,
+    defer_whole_batch: bool | None = None,
+    iso_copack_filter: bool | None = None,
+) -> bool:
+    """Single source of truth for whole-batch park-and-decode activation.
+
+    Requires ``DEFER_UNREADY_LOAD_BACK=1``, ``DEFER_WHOLE_BATCH=1``, active Iso
+    pacing, no kill switch, and ``ISO_COPACK_FILTER=0``.
+    """
+    if tpu_envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get():
+        return False
+    if not tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
+        return False
+    eff_dwb = (
+        bool(tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH.get())
+        if defer_whole_batch is None
+        else bool(defer_whole_batch)
+    )
+    if not eff_dwb:
+        return False
+    eff_iso = (
+        float(tpu_envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.get()) > 0.0
+        if iso_active is None
+        else bool(iso_active)
+    )
+    if not eff_iso:
+        return False
+    eff_filter = (
+        bool(tpu_envs.SGLANG_TPU_SINGLEHOST_ISO_COPACK_FILTER.get())
+        if iso_copack_filter is None
+        else bool(iso_copack_filter)
+    )
+    return not eff_filter
 
 
 def _watermark_gating_enabled() -> bool:
@@ -218,6 +297,7 @@ def _watermark_gating_enabled() -> bool:
     return bool(
         tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get()
         or tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get()
+        or whole_batch_park_enabled()
     )
 
 
@@ -381,15 +461,18 @@ def _compute_deterministic_budgets(
     return full_headroom
 
 
-def _iter_lookahead_candidates(scheduler, running_batch=None):
-    """Yield ``(req, is_bootstrap)`` in deterministic admission order across all
-    TP and PP ranks.
+def _collect_lookahead_candidates(
+    scheduler, running_batch=None
+) -> tuple[list[tuple[object, bool]], bool]:
+    """Return ``(candidates, iso_ranked)`` in deterministic admission order
+    across all TP and PP ranks.
 
-    When single-host Iso pacing is active, yields any live deferred L2 co-pack
-    priority requests first, then follows Iso's deterministic next-admission
-    ranking so lookahead prefetches the requests Iso will actually admit next
-    instead of stalling behind skipped head requests.
+    ``iso_ranked`` is ``True`` iff single-host Iso ranking actually ordered
+    ``waiting_queue``, allowing Iso-specific lookahead budget rules to stay
+    strictly scoped to single-host Iso configs without affecting PD or PP8.
     """
+    out: list[tuple[object, bool]] = []
+    iso_ranked = False
     waiting_queue = getattr(scheduler, "waiting_queue", None)
     if waiting_queue:
         waiting_ids = {id(req) for req in waiting_queue}
@@ -399,7 +482,7 @@ def _iter_lookahead_candidates(scheduler, running_batch=None):
             req_id = id(req)
             if req_id in waiting_ids and req_id not in seen_ids:
                 seen_ids.add(req_id)
-                yield req, False
+                out.append((req, False))
 
         ordered_waiting = None
         try:
@@ -413,18 +496,30 @@ def _iter_lookahead_candidates(scheduler, running_batch=None):
         except Exception:  # noqa: BLE001 - safe fallback to raw waiting_queue order
             ordered_waiting = None
 
+        if ordered_waiting is not None:
+            iso_ranked = True
         source = ordered_waiting if ordered_waiting is not None else waiting_queue
         for req in source:
             req_id = id(req)
             if req_id in waiting_ids and req_id not in seen_ids:
                 seen_ids.add(req_id)
-                yield req, False
+                out.append((req, False))
     if getattr(scheduler, "disaggregation_mode", None) == DisaggregationMode.PREFILL:
         bootstrap_obj = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
         bootstrap_queue = getattr(bootstrap_obj, "queue", None)
         if bootstrap_queue:
             for req in bootstrap_queue:
-                yield req, True
+                out.append((req, True))
+    return out, iso_ranked
+
+
+def _iter_lookahead_candidates(scheduler, running_batch=None):
+    """Yield ``(req, is_bootstrap)`` in deterministic admission order across all
+    TP and PP ranks."""
+    candidates, _ = _collect_lookahead_candidates(
+        scheduler, running_batch=running_batch
+    )
+    yield from candidates
 
 
 def _loaded_start_depth(
@@ -446,6 +541,38 @@ def _loaded_start_depth(
     return min(dev, max(0, dev + host - swa))
 
 
+def _prune_ack_loading_spans(
+    controller: TpuDMAHybridCacheController,
+) -> dict[int, tuple[object, tuple[tuple[object, int], ...]]]:
+    """Prune retired ack entries from ``controller._tpu_ack_loading_spans``.
+
+    Each entry stores ``(ack_obj, spans)`` so holding a strong reference to
+    ``ack_obj`` prevents CPython object-address reuse while the entry exists,
+    and identity checking ``live_by_id.get(k) is ack_obj`` guarantees a newly
+    allocated unscoped ack can never inherit stale spans from a retired ack.
+    """
+    spans_map = getattr(controller, "_tpu_ack_loading_spans", None)
+    if not isinstance(spans_map, dict) or not spans_map:
+        return {}
+    live_acks = controller.ack_load_queue
+    if not live_acks:
+        spans_map.clear()
+        return spans_map
+    live_by_id = {id(a): a for a in live_acks}
+    stale_keys = [
+        k
+        for k, entry in spans_map.items()
+        if not (
+            isinstance(entry, tuple)
+            and len(entry) == 2
+            and live_by_id.get(k) is entry[0]
+        )
+    ]
+    for k in stale_keys:
+        spans_map.pop(k, None)
+    return spans_map
+
+
 def _record_ack_loading_spans(
     controller: TpuDMAHybridCacheController,
     ack: object,
@@ -453,17 +580,14 @@ def _record_ack_loading_spans(
 ) -> None:
     """Attach TP-lockstep ``(node_id, loaded_start_depth)`` spans to ``ack`` on
     ``controller`` (``HiCacheAck`` uses ``slots=True``) and prune retired acks."""
-    spans_map: dict[int, tuple[tuple[object, int], ...]] | None = getattr(
-        controller, "_tpu_ack_loading_spans", None
+    spans_map: dict[int, tuple[object, tuple[tuple[object, int], ...]]] | None = (
+        getattr(controller, "_tpu_ack_loading_spans", None)
     )
     if spans_map is None:
         spans_map = {}
         controller._tpu_ack_loading_spans = spans_map
-    spans_map[id(ack)] = tuple(spans)
-    if len(spans_map) > len(controller.ack_load_queue):
-        live_ids = {id(a) for a in controller.ack_load_queue}
-        for stale_id in [k for k in spans_map if k not in live_ids]:
-            spans_map.pop(stale_id, None)
+    spans_map[id(ack)] = (ack, tuple(spans))
+    _prune_ack_loading_spans(controller)
 
 
 def _overlapping_inflight_acks(
@@ -477,13 +601,14 @@ def _overlapping_inflight_acks(
     in-flight H2D load may overlap ``req``'s matched prefix.
 
     Uses ``tree_core.collect_path_info`` over lockstep radix node IDs and each
-    ack's recorded loading spans so already-resident requests on disjoint
-    branches (even sharing an already-resident system prompt ancestor) admit
-    without false deferral. Conservatively returns all in-flight acks whenever
-    span metadata or path inspection is unavailable.
+    ack's identity-verified loading spans so already-resident requests on
+    disjoint branches (even sharing an already-resident system prompt ancestor)
+    admit without false deferral. Conservatively returns all in-flight acks
+    whenever span metadata or path inspection is unavailable.
     """
     acks = tuple(controller.ack_load_queue)
     if not acks:
+        _prune_ack_loading_spans(controller)
         return ()
     tree_core = getattr(tree_cache, "tree_core", None)
     collect_path_info = getattr(tree_core, "collect_path_info", None)
@@ -498,17 +623,20 @@ def _overlapping_inflight_acks(
         return acks
     req_node_id = getattr(last_node, "id", last_node)
 
-    spans_map: dict[int, tuple[tuple[object, int], ...]] = (
-        getattr(controller, "_tpu_ack_loading_spans", None) or {}
-    )
+    spans_map = _prune_ack_loading_spans(controller)
     span_entries: list[tuple[object, object, int]] = []
     unscoped_acks: list[object] = []
     for ack in acks:
-        ack_spans = spans_map.get(id(ack))
-        if not ack_spans:
+        entry = spans_map.get(id(ack))
+        if (
+            not isinstance(entry, tuple)
+            or len(entry) != 2
+            or entry[0] is not ack
+            or not entry[1]
+        ):
             unscoped_acks.append(ack)
             continue
-        for node_id, start_depth in ack_spans:
+        for node_id, start_depth in entry[1]:
             span_entries.append((ack, node_id, start_depth))
 
     if not span_entries:
@@ -517,7 +645,9 @@ def _overlapping_inflight_acks(
     query_ids = [req_node_id, *(node_id for _, node_id, _ in span_entries)]
     try:
         paths = collect_path_info(query_ids)
-    except Exception:  # noqa: BLE001 - safe fallback on unexpected tree core state
+    except KeyError:
+        # Lockstep radix arena miss (for example an unusual external eviction):
+        # all ranks share identical tree state and fall back conservatively.
         return acks
     if not paths or len(paths) != len(query_ids):
         return acks
@@ -537,11 +667,26 @@ def _overlapping_inflight_acks(
     return tuple(matched)
 
 
+def _late_debt_window_state(scheduler, running_batch) -> bool | None:
+    """Return Strategy Z late-debt lookahead gate state, or ``None`` if inactive."""
+    late_debt_ms = float(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LATE_DEBT_MS.get())
+    if not math.isfinite(late_debt_ms) or late_debt_ms <= 0.0:
+        return None
+    try:
+        from sglang_tpu.hooks.singlehost_p90_pacing import (
+            is_stratz_in_late_debt_window,
+        )
+
+        return is_stratz_in_late_debt_window(scheduler, running_batch, late_debt_ms)
+    except Exception:  # noqa: BLE001 - safe fallback when pacing module unavailable
+        return None
+
+
 def _lookahead_scan_key(
     scheduler, controller: TpuDMAHybridCacheController, running_batch
-) -> tuple[object, object, int, int, int, bool]:
-    """Lockstep signature of queue/ack/running state used to gate decode-tick
-    and full-batch lookahead rescans in O(1)."""
+) -> tuple[object, ...]:
+    """Lockstep signature of queue/ack/running/late-debt state used to gate
+    decode-tick and full-batch lookahead rescans in O(1)."""
     wq = getattr(scheduler, "waiting_queue", None) or ()
     prio = getattr(scheduler, "_tpu_lookahead_priority_reqs", None) or ()
     return (
@@ -551,6 +696,7 @@ def _lookahead_scan_key(
         len(controller.ack_load_queue),
         len(getattr(running_batch, "reqs", ())) if running_batch is not None else -1,
         getattr(scheduler, "chunked_req", None) is not None,
+        _late_debt_window_state(scheduler, running_batch),
     )
 
 
@@ -643,7 +789,14 @@ def _maybe_start_lookahead_load_back(
         else max(0, int(swa_alloc.available_size()) - 2 * page_size)
     )
 
+    iso_exact = bool(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ISO_EXACT.get())
+    copack_first = bool(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_COPACK_FIRST.get())
+    candidates, iso_ranked = _collect_lookahead_candidates(
+        scheduler, running_batch=running_batch
+    )
+    cap_chunk_charge = (iso_exact or copack_first) and iso_ranked and chunk_size > 0
     loaded_any = False
+    copack_loaded_any = False
     scanned_reqs = 0
     loaded_reqs = 0
     resident_reqs = 0
@@ -656,10 +809,212 @@ def _maybe_start_lookahead_load_back(
     host_tokens_accum = 0
     seen_nodes: set[object] = set()
     loaded_spans: list[tuple[object, int]] = []
+    # Cache (match, dev, host, swa, est_new) across Phase 1 -> Phase 2 when no
+    # mutating load_back occurred; cleared immediately after any load_back.
+    match_cache: dict[int, tuple[object, int, int, int, int]] = {}
 
-    for req, is_bootstrap in _iter_lookahead_candidates(
-        scheduler, running_batch=running_batch
-    ):
+    def _match_candidate(req) -> tuple[object, int, int, int, int] | None:
+        req_id = id(req)
+        cached = match_cache.get(req_id)
+        if cached is not None:
+            return cached
+        token_ids = _req_token_ids(req)
+        if not token_ids:
+            return None
+        compute_max = getattr(req, "_compute_max_prefix_len", None)
+        max_prefix_len = (
+            compute_max(len(token_ids)) if compute_max is not None else None
+        )
+        if max_prefix_len is not None and max_prefix_len <= 0:
+            return None
+        key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len=max_prefix_len)
+        match = tree_cache.match_prefix(MatchPrefixParams(key=key))
+        device_hit_tokens = int(getattr(match, "device_prefix_len", 0) or 0)
+        host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
+        window_hits = getattr(match, "window_host_hit_lengths", None) or {}
+        swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
+        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
+        res = (
+            match,
+            device_hit_tokens,
+            host_hit_tokens,
+            swa_host_hit_tokens,
+            est_new_tokens,
+        )
+        match_cache[req_id] = res
+        return res
+
+    # Phase 1 (opt-in via SGLANG_TPU_HICACHE_LOOKAHEAD_COPACK_FIRST=1):
+    # While a continuing chunked_req is active under single-host Iso pacing,
+    # PrefillChunkSharer passes over non-fitting long resident prompts to
+    # co-pack shorter L2-host prompts into the same 8k bucket. Scan for those
+    # exact co-pack partners first without non-fitters tripping token_budget.
+    if copack_first and iso_ranked and chunk_size > 0:
+        chunked_req = getattr(scheduler, "chunked_req", None)
+        if chunked_req is not None:
+            budget = _prefill_pass_budget(scheduler)
+            # Right after get_new_batch_prefill, chunked_req's current chunk
+            # extends through extend_end; project the remaining tokens that
+            # PrefillChunkSharer will see on the NEXT prefill pass.
+            base_rem = _chunked_req_remaining_tokens_local(chunked_req)
+            ext_end = getattr(chunked_req, "extend_end", None)
+            if admitted_batch is not None and isinstance(ext_end, int) and ext_end > 0:
+                admitted_reqs = getattr(admitted_batch, "reqs", ()) or ()
+                if any(r is chunked_req for r in admitted_reqs):
+                    cur_prefix = int(getattr(chunked_req, "prefix_len", 0) or 0)
+                    base_rem = max(0, base_rem - max(0, ext_end - cur_prefix))
+            chunked_rem = base_rem
+            policy = getattr(scheduler, "policy", None)
+            sharer = (
+                getattr(policy, "_chunk_sharer", None) if policy is not None else None
+            )
+            sharer_cap = 0
+            if sharer is not None and budget > 0:
+                min_tokens = int(getattr(sharer, "_min_tokens", 0) or 0)
+                sharer_cap = max(0, budget - _ceil_align(min_tokens, page_size))
+            natural_rem = max(0, budget - chunked_rem) if budget > 0 else 0
+            req_cap = _prefill_pass_req_cap(scheduler, has_chunked_req=True)
+            if (
+                chunked_rem > 0
+                and budget > 0
+                and (sharer_cap > 0 or natural_rem > 0)
+                and (req_cap is None or req_cap > 0)
+            ):
+                sharer_reserved = 0
+                rem_natural = natural_rem
+                copack_admitted = 0
+                cp_scanned = 0
+                cp_resident_tokens = 0
+                for req, is_bootstrap in candidates:
+                    if is_bootstrap:
+                        continue
+                    if (
+                        loaded_reqs >= max_load_reqs
+                        or cp_scanned >= max_scan_reqs
+                        or (req_cap is not None and copack_admitted >= req_cap)
+                    ):
+                        break
+                    if (
+                        sharer_cap > 0
+                        and sharer_reserved >= sharer_cap
+                        and rem_natural <= 0
+                    ) or (sharer_cap <= 0 and rem_natural <= 0):
+                        break
+                    if (
+                        getattr(req, "to_finish", None) is not None
+                        or getattr(req, "positional_embed_overrides", None) is not None
+                        or getattr(req, "session", None) is not None
+                    ):
+                        continue
+                    matched = _match_candidate(req)
+                    if matched is None:
+                        continue
+                    cp_scanned += 1
+                    (
+                        match,
+                        device_hit_tokens,
+                        host_hit_tokens,
+                        swa_host_hit_tokens,
+                        est_new_tokens,
+                    ) = matched
+                    if sharer_cap > 0:
+                        charge = _ceil_align(est_new_tokens, page_size)
+                        if est_new_tokens < chunked_rem and (
+                            sharer_reserved + charge <= sharer_cap
+                        ):
+                            sharer_reserved += charge
+                        elif sharer_reserved == 0 and est_new_tokens <= rem_natural:
+                            rem_natural -= est_new_tokens
+                        else:
+                            continue
+                    else:
+                        if est_new_tokens <= rem_natural:
+                            rem_natural -= est_new_tokens
+                        else:
+                            continue
+
+                    copack_admitted += 1
+                    if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
+                        if device_hit_tokens > 0:
+                            cp_resident_tokens += device_hit_tokens
+                        continue
+
+                    best_node = getattr(match, "best_match_node", None)
+                    node_key = getattr(best_node, "id", best_node)
+                    if (
+                        best_node is None
+                        or node_key in seen_nodes
+                        or node_key in tree_cache.ongoing_load_back
+                    ):
+                        continue
+
+                    live_full, live_swa, _ = _available_deterministic_headroom(
+                        scheduler, tree_cache, extra_full_reserve=extra_full_reserve
+                    )
+                    eff_full = min(
+                        full_remaining, max(0, live_full - cp_resident_tokens)
+                    )
+                    eff_swa = (
+                        None
+                        if swa_remaining is None or live_swa is None
+                        else min(swa_remaining, live_swa)
+                    )
+                    if eff_swa is None and swa_pages_per_id > 0:
+                        if (
+                            host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+                            > eff_full
+                        ):
+                            _get_lookahead_stats(tree_cache).la_skip_quota += 1
+                            continue
+                    else:
+                        if host_hit_tokens > eff_full:
+                            _get_lookahead_stats(tree_cache).la_skip_quota += 1
+                            continue
+                        if (
+                            swa_host_hit_tokens > 0
+                            and eff_swa is not None
+                            and swa_host_hit_tokens > eff_swa
+                        ):
+                            _get_lookahead_stats(tree_cache).la_skip_quota += 1
+                            continue
+
+                    if (
+                        max_host_tokens > 0
+                        and loaded_reqs > 0
+                        and (host_tokens_accum + host_hit_tokens) > max_host_tokens
+                    ):
+                        break
+
+                    if not tree_cache.load_back(
+                        best_node, mem_quota=eff_full, req=None
+                    ):
+                        _get_lookahead_stats(tree_cache).la_skip_load_back += 1
+                        continue
+                    match_cache.clear()
+                    seen_nodes.add(node_key)
+                    loaded_spans.append(
+                        (
+                            node_key,
+                            _loaded_start_depth(
+                                device_hit_tokens, host_hit_tokens, swa_host_hit_tokens
+                            ),
+                        )
+                    )
+                    loaded_any = True
+                    copack_loaded_any = True
+                    loaded_reqs += 1
+                    host_tokens_accum += host_hit_tokens
+                    if eff_swa is None and swa_pages_per_id > 0:
+                        consumed = (
+                            host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+                        )
+                        full_remaining = max(0, full_remaining - consumed)
+                    else:
+                        full_remaining = max(0, full_remaining - host_hit_tokens)
+                        if swa_remaining is not None:
+                            swa_remaining = max(0, swa_remaining - swa_host_hit_tokens)
+
+    for req, is_bootstrap in () if loaded_any else candidates:
         if (
             loaded_reqs >= max_load_reqs
             or (resident_reqs + loaded_reqs) >= max_microbatch_reqs
@@ -682,28 +1037,29 @@ def _maybe_start_lookahead_load_back(
         ):
             continue
 
-        token_ids = req.origin_input_ids + req.output_ids
-        if not token_ids:
-            continue
-        compute_max = getattr(req, "_compute_max_prefix_len", None)
-        max_prefix_len = (
-            compute_max(len(token_ids)) if compute_max is not None else None
-        )
-        if max_prefix_len is not None and max_prefix_len <= 0:
+        matched = _match_candidate(req)
+        if matched is None:
             continue
 
         scanned_reqs += 1
         if is_bootstrap:
             bootstrap_scanned += 1
 
-        key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len=max_prefix_len)
-        match = tree_cache.match_prefix(MatchPrefixParams(key=key))
-
-        device_hit_tokens = int(getattr(match, "device_prefix_len", 0) or 0)
-        host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
-        window_hits = getattr(match, "window_host_hit_lengths", None) or {}
-        swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
-        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
+        (
+            match,
+            device_hit_tokens,
+            host_hit_tokens,
+            swa_host_hit_tokens,
+            est_new_tokens,
+        ) = matched
+        # Under single-host Iso chunked prefill, a single multi-chunk prompt
+        # spends at most one chunk_size in the upcoming prefill pass; capping
+        # its budget charge prevents one 25k-100k resident prompt from
+        # exhausting token_budget and skipping L2-hit co-pack partners behind
+        # it. Scoped strictly to active single-host Iso so PD/PP8 stay unchanged.
+        budget_new_tokens = (
+            min(est_new_tokens, chunk_size) if cap_chunk_charge else est_new_tokens
+        )
 
         if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
             if device_hit_tokens > 0:
@@ -717,7 +1073,7 @@ def _maybe_start_lookahead_load_back(
                 _get_lookahead_stats(tree_cache).la_skip_resident += 1
                 if is_bootstrap:
                     bootstrap_loaded += 1
-                new_tokens_accum += est_new_tokens
+                new_tokens_accum += budget_new_tokens
             # Purely cold prompts need no H2D lookahead; skip without charging
             # so warm turns behind a cold prompt still overlap their H2D load.
             continue
@@ -794,6 +1150,7 @@ def _maybe_start_lookahead_load_back(
         if not tree_cache.load_back(best_node, mem_quota=eff_full, req=None):
             _get_lookahead_stats(tree_cache).la_skip_load_back += 1
             continue
+        match_cache.clear()
         seen_nodes.add(node_key)
         loaded_spans.append(
             (
@@ -808,7 +1165,7 @@ def _maybe_start_lookahead_load_back(
         host_tokens_accum += host_hit_tokens
         if is_bootstrap:
             bootstrap_loaded += 1
-        new_tokens_accum += est_new_tokens
+        new_tokens_accum += budget_new_tokens
 
         if eff_swa is None and swa_pages_per_id > 0:
             consumed = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
@@ -833,6 +1190,8 @@ def _maybe_start_lookahead_load_back(
         )
     stats = _get_lookahead_stats(tree_cache)
     stats.lookahead_starts += 1
+    if copack_loaded_any:
+        stats.la_copack_starts += 1
     stats.lookahead_host_tokens += host_tokens_accum
     return True
 
@@ -924,7 +1283,7 @@ def filter_ready_copack_candidates(
         if origin_ids is None:
             ready.append(req)
             continue
-        token_ids = origin_ids + (output_ids if output_ids is not None else [])
+        token_ids = origin_ids + output_ids if output_ids else origin_ids
         if not token_ids:
             ready.append(req)
             continue
@@ -996,6 +1355,648 @@ def filter_ready_copack_candidates(
         ready.append(req)
 
     return ready, deferred
+
+
+def _ceil_align(tokens: int, page_size: int) -> int:
+    if tokens <= 0:
+        return 0
+    ps = max(1, int(page_size))
+    return ((tokens + ps - 1) // ps) * ps
+
+
+def _prefill_pass_budget(scheduler) -> int:
+    chunk_size = int(getattr(scheduler, "chunked_prefill_size", 0) or 0)
+    max_prefill = int(getattr(scheduler, "max_prefill_tokens", 0) or 0)
+    if chunk_size > 0 and max_prefill > 0:
+        return min(chunk_size, max_prefill)
+    return chunk_size if chunk_size > 0 else max_prefill
+
+
+def _prefill_pass_req_cap(scheduler, *, has_chunked_req: bool) -> int | None:
+    caps: list[int] = []
+    max_prefill_bs = int(getattr(scheduler, "max_prefill_bs", 0) or 0)
+    if max_prefill_bs > 0:
+        caps.append(max_prefill_bs)
+    try:
+        from sglang.srt.runtime_context import get_schedule
+
+        pmr = getattr(get_schedule(), "prefill_max_requests", None)
+        if isinstance(pmr, int) and pmr > 0:
+            caps.append(pmr)
+    except Exception:  # noqa: BLE001 - uninitialized runtime context in unit tests
+        pass
+    if not caps:
+        return None
+    cap = min(caps)
+    return max(0, cap - 1) if has_chunked_req else cap
+
+
+def _chunked_req_remaining_tokens_local(chunked_req) -> int:
+    if chunked_req is None:
+        return 0
+    fill_ids = getattr(chunked_req, "full_untruncated_fill_ids", None)
+    if fill_ids is None:
+        fill_ids = getattr(chunked_req, "fill_ids", None)
+    if fill_ids is None:
+        origin = getattr(chunked_req, "origin_input_ids", None)
+        output = getattr(chunked_req, "output_ids", None)
+        total = (len(origin) if origin is not None else 0) + (
+            len(output) if output is not None else 0
+        )
+    else:
+        total = len(fill_ids)
+    prefix_len = int(getattr(chunked_req, "prefix_len", 0) or 0)
+    return max(0, total - prefix_len)
+
+
+def _single_host_pool_known_empty(pool) -> bool:
+    if pool is None:
+        return False
+    live_fn = getattr(pool, "live_tokens", None)
+    if callable(live_fn):
+        try:
+            return int(live_fn()) == 0
+        except Exception:  # noqa: BLE001 - fall back to scanning
+            return False
+    avail_fn = getattr(pool, "available_size", None)
+    if not callable(avail_fn):
+        return False
+    cap = getattr(pool, "logical_size", None)
+    if not isinstance(cap, int) or cap <= 0:
+        cap = getattr(pool, "size", None)
+    if not isinstance(cap, int) or cap <= 0:
+        page_num = getattr(pool, "page_num", None)
+        page_size = getattr(pool, "page_size", None)
+        if (
+            isinstance(page_num, int)
+            and isinstance(page_size, int)
+            and page_num > 0
+            and page_size > 0
+        ):
+            cap = page_num * page_size
+        else:
+            return False
+    try:
+        return int(avail_fn()) >= cap
+    except Exception:  # noqa: BLE001 - fall back to scanning
+        return False
+
+
+def _host_cache_known_empty(tree_cache, controller=None) -> bool:
+    """Return True only when the host pool explicitly reports zero stored tokens."""
+    ctrl = (
+        controller
+        if controller is not None
+        else getattr(tree_cache, "cache_controller", None)
+    )
+    host_pool = getattr(ctrl, "mem_pool_host", None) if ctrl is not None else None
+    if host_pool is None:
+        return False
+    entries = getattr(host_pool, "entries", None)
+    if entries:
+        return all(
+            _single_host_pool_known_empty(getattr(e, "host_pool", None))
+            for e in entries
+        )
+    return _single_host_pool_known_empty(host_pool)
+
+
+def check_whole_batch_park_fastpath(
+    scheduler,
+    running_batch,
+    *,
+    running_bs: int,
+    min_bs_floor: int = 0,
+) -> bool:
+    """Fast TP-lockstep short-circuit while an Iso-selected batch is parked
+    waiting for its in-flight HiCache H2D ack(s) to land.
+
+    Avoids re-walking ``UnifiedTreeCore`` or re-running Iso candidate selection
+    on every ~15 ms decode step while the parked batch's DMA completes.
+    """
+    park = getattr(scheduler, "_tpu_whole_batch_park_state", None)
+    if not isinstance(park, _WholeBatchParkState):
+        return False
+    if not (
+        tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get()
+        and tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH.get()
+        and not tpu_envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get()
+    ):
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    max_steps = int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS.get())
+    min_bs = max(
+        1,
+        int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS.get()),
+        int(min_bs_floor),
+    )
+    if max_steps <= 0 or running_bs < min_bs:
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    if getattr(scheduler, "chunked_req", None) is not park.chunked_req:
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    if park.chunked_req is None and getattr(running_batch, "batch_is_full", False):
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    waiting_q = getattr(scheduler, "waiting_queue", None)
+    if not waiting_q:
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    matched_parked = 0
+    for req in waiting_q:
+        if _is_health_check_req(req):
+            scheduler._tpu_whole_batch_park_state = None
+            return False
+        if id(req) in park.parked_req_ids:
+            if getattr(req, "to_finish", None) is not None:
+                scheduler._tpu_whole_batch_park_state = None
+                return False
+            matched_parked += 1
+    if matched_parked != len(park.parked_req_ids):
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    ctx = _lookahead_context(scheduler)
+    if ctx is None:
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    tree_cache, controller, _ = ctx
+    stats = _get_lookahead_stats(tree_cache)
+    step_epoch = int(getattr(tree_cache, "_tpu_defer_step_epoch", 0))
+    first_park = getattr(scheduler, "_tpu_whole_batch_first_park_step", None)
+    eff_start = (
+        park.start_step if first_park is None else min(park.start_step, first_park)
+    )
+    if (step_epoch - eff_start) >= max_steps:
+        scheduler._tpu_whole_batch_park_state = None
+        stats.defer_cap_fallback += 1
+        return False
+    live_acks = controller.ack_load_queue
+    if not live_acks:
+        scheduler._tpu_whole_batch_park_state = None
+        return False
+    if park.awaiting_slot:
+        # Wake immediately once ANY inflight slot opens below inflight_cap (or
+        # any snapshotted ack retires) so remaining H2D loads issue in parallel.
+        if (park.inflight_cap > 0 and len(live_acks) < park.inflight_cap) or not all(
+            ack in live_acks for ack in park.blocking_acks
+        ):
+            scheduler._tpu_whole_batch_park_state = None
+            return False
+    else:
+        # Exit once EVERY blocking ack covering the parked batch has landed.
+        if not any(ack in live_acks for ack in park.blocking_acks):
+            scheduler._tpu_whole_batch_park_state = None
+            return False
+    stats.defer_whole_batch_fastpath += 1
+    return True
+
+
+def maybe_park_batch_for_host_load(
+    scheduler,
+    chosen: Sequence[object],
+    *,
+    running_batch=None,
+    running_bs: int,
+    chunked_req=None,
+    cache_stats: dict[int, object] | None = None,
+    min_bs_floor: int = 0,
+) -> bool:
+    """Park the entire Iso-selected prefill pass (without reordering
+    ``waiting_queue``, splitting ``chosen``, or touching ``chunked_req``) when
+    any admissible request in this pass needs a Host-L2 load or overlaps an
+    in-flight H2D ack, starting one merged async ``load_back(..., req=None)``
+    so TPU decode continues overlapping H2D until ready.
+
+    Args:
+        scheduler: Active scheduler holding ``tree_cache`` and lockstep epoch.
+        chosen: Exact Iso-selected waiting requests for this pass.
+        running_batch: Active decode batch (for headroom reservation).
+        running_bs: Number of active non-health-check decode requests.
+        chunked_req: Active continuing ``chunked_req`` if any (left untouched).
+        cache_stats: Optional same-step Iso cache-stats map to bypass duplicate
+            ``match_prefix`` calls on negative (no-host-load, no-ack) passes.
+        min_bs_floor: Optional additional running-batch floor (e.g. Strategy Z
+            ``B_lo``) so starvation refills take precedence over parking.
+
+    Returns:
+        ``True`` if the whole pass is parked (caller returns ``(None, running_batch)``
+        so TPU executes Decode on ``running_batch``), or ``False`` to admit now.
+    """
+    del running_batch
+    scheduler._tpu_whole_batch_park_state = None
+    cand_list = list(chosen)
+    if not cand_list or not (
+        tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get()
+        and tpu_envs.SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH.get()
+        and not tpu_envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get()
+    ):
+        return False
+    max_steps = int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS.get())
+    if max_steps <= 0 or core_envs.SGLANG_RADIX_FORCE_MISS.get():
+        return False
+    ctx = _lookahead_context(scheduler)
+    if ctx is None:
+        return False
+    tree_cache, controller, counter = ctx
+    if (
+        getattr(tree_cache, "buffer_pipeline", None) is not None
+        or getattr(tree_cache, "linker", None) is not None
+        or getattr(tree_cache, "supports_mamba", lambda: False)()
+        or getattr(tree_cache, "_tpu_singlehost_defer_speculative_h2d", False)
+    ):
+        return False
+    if not _is_single_host_non_pd(
+        tree_cache,
+        scheduler=scheduler,
+        kv_awaiting_transfer=bool(
+            getattr(scheduler, "disagg_prefill_transfer_queue", None)
+        ),
+    ):
+        return False
+
+    stats = _get_lookahead_stats(tree_cache)
+    min_bs = max(
+        1,
+        int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS.get()),
+        int(min_bs_floor),
+    )
+    if running_bs < min_bs:
+        stats.defer_min_bs_bypass += 1
+        return False
+
+    step_epoch = int(getattr(tree_cache, "_tpu_defer_step_epoch", 0))
+    first_park_step = getattr(scheduler, "_tpu_whole_batch_first_park_step", None)
+    if first_park_step is not None and (step_epoch - first_park_step) >= max_steps:
+        stats.defer_cap_fallback += 1
+        return False
+
+    inflight_acks = len(controller.ack_load_queue)
+    if inflight_acks == 0:
+        if cache_stats is not None and all(
+            id(r) in cache_stats
+            and not getattr(cache_stats[id(r)], "needs_host_load", True)
+            for r in cand_list
+        ):
+            for req in cand_list:
+                req._tpu_defer_start_step = None
+            return False
+        if _host_cache_known_empty(tree_cache, controller):
+            for req in cand_list:
+                req._tpu_defer_start_step = None
+            return False
+
+    # Mirror PrefillChunkSharer / PrefillAdder admission feasibility so we
+    # never park a runnable continuing chunk (or waste H2D) on a candidate that
+    # cannot join this pass even after its Host-L2 prefix is loaded.
+    budget = _prefill_pass_budget(scheduler)
+    page_size = int(getattr(tree_cache, "page_size", 1) or 1)
+    req_cap = _prefill_pass_req_cap(
+        scheduler, has_chunked_req=(chunked_req is not None)
+    )
+    if req_cap is not None and req_cap <= 0:
+        return False
+
+    sharer_cap = 0
+    chunked_rem = 0
+    natural_rem = budget
+    if chunked_req is not None:
+        chunked_rem = _chunked_req_remaining_tokens_local(chunked_req)
+        policy = getattr(scheduler, "policy", None)
+        sharer = getattr(policy, "_chunk_sharer", None) if policy is not None else None
+        if sharer is not None and budget > 0:
+            min_tokens = int(getattr(sharer, "_min_tokens", 0) or 0)
+            keep = _ceil_align(min_tokens, page_size)
+            sharer_cap = max(0, budget - keep)
+        natural_rem = max(0, budget - chunked_rem) if budget > 0 else 0
+        if budget > 0 and sharer_cap <= 0 and natural_rem <= 0:
+            return False
+
+    # Each unstarted entry carries (req, key, best_node, node_key, dev, host, swa)
+    # so subsequent loads after any mutating load_back re-match live node IDs.
+    unstarted: list[tuple[object, object, object, object, int, int, int]] = []
+    inflight_blocking: list[object] = []
+    unready_reqs: list[object] = []
+    admissible_reqs: list[object] = []
+    resident_tokens = 0
+    sharer_reserved = 0
+    rem_non_chunk_budget = budget
+
+    for req in cand_list:
+        if req_cap is not None and len(admissible_reqs) >= req_cap:
+            break
+        if (
+            chunked_req is None
+            and budget > 0
+            and admissible_reqs
+            and rem_non_chunk_budget <= 0
+        ):
+            break
+        if (
+            getattr(req, "to_finish", None) is not None
+            or getattr(req, "positional_embed_overrides", None) is not None
+            or getattr(req, "session", None) is not None
+        ):
+            continue
+        token_ids = _req_token_ids(req)
+        if not token_ids:
+            continue
+        compute_max = getattr(req, "_compute_max_prefix_len", None)
+        max_prefix_len = (
+            compute_max(len(token_ids)) if compute_max is not None else None
+        )
+        if max_prefix_len is not None and max_prefix_len <= 0:
+            continue
+
+        key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len=max_prefix_len)
+        match = tree_cache.match_prefix(MatchPrefixParams(key=key))
+        device_hit_tokens = int(getattr(match, "device_prefix_len", 0) or 0)
+        host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
+        window_hits = getattr(match, "window_host_hit_lengths", None) or {}
+        swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
+        work_after_load = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
+
+        if chunked_req is not None and budget > 0:
+            if sharer_cap > 0:
+                charge = _ceil_align(work_after_load, page_size)
+                if work_after_load < chunked_rem and (
+                    sharer_reserved + charge <= sharer_cap
+                ):
+                    sharer_reserved += charge
+                elif sharer_reserved == 0 and work_after_load <= natural_rem:
+                    natural_rem -= work_after_load
+                else:
+                    # PrefillChunkSharer passes over non-fitters in queue order.
+                    continue
+            else:
+                if work_after_load <= natural_rem:
+                    natural_rem -= work_after_load
+                else:
+                    continue
+        elif chunked_req is None and budget > 0:
+            rem_non_chunk_budget = max(0, rem_non_chunk_budget - work_after_load)
+
+        admissible_reqs.append(req)
+        needs_load = host_hit_tokens > 0 or swa_host_hit_tokens > 0
+        has_prefix = device_hit_tokens > 0 or needs_load
+
+        if needs_load:
+            best_node = getattr(match, "best_match_node", None)
+            node_key = getattr(best_node, "id", best_node)
+            unready_reqs.append(req)
+            if best_node is not None:
+                unstarted.append(
+                    (
+                        req,
+                        key,
+                        best_node,
+                        node_key,
+                        device_hit_tokens,
+                        host_hit_tokens,
+                        swa_host_hit_tokens,
+                    )
+                )
+            continue
+
+        if inflight_acks > 0 and has_prefix:
+            last_node = getattr(match, "last_device_node", None)
+            if last_node is None:
+                last_node = getattr(match, "best_match_node", None)
+            blocking = _overlapping_inflight_acks(
+                tree_cache, controller, req, last_node_override=last_node
+            )
+            if blocking:
+                unready_reqs.append(req)
+                inflight_blocking.extend(blocking)
+                continue
+            stats.defer_disjoint_admits += 1
+
+        if device_hit_tokens > 0:
+            resident_tokens += device_hit_tokens
+
+    if not unready_reqs:
+        if inflight_acks == 0:
+            for req in admissible_reqs:
+                req._tpu_defer_start_step = None
+        return False
+
+    # Bound total parked steps across every unready request in this pass.
+    for req in unready_reqs:
+        start_step = getattr(req, "_tpu_defer_start_step", None)
+        if start_step is not None and (step_epoch - start_step) >= max_steps:
+            stats.defer_cap_fallback += 1
+            return False
+
+    started_any = False
+    new_ack = None
+    slot_exhausted = False
+    eff_max_inflight = _effective_lookahead_max_inflight(counter)
+
+    if unstarted:
+        ongoing = getattr(tree_cache, "ongoing_load_back", ())
+        extra_reserve = running_bs * page_size
+        full_remaining, swa_remaining, swa_pages_per_id = (
+            _available_deterministic_headroom(
+                scheduler, tree_cache, extra_full_reserve=extra_reserve
+            )
+        )
+        max_host_tokens = max(
+            0, int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS.get())
+        )
+        has_inflight_slot = (
+            not controller.load_queue and inflight_acks < eff_max_inflight
+        )
+        can_launch = has_inflight_slot and full_remaining > 0
+        seen_nodes: set[object] = set()
+        loaded_spans: list[tuple[object, int]] = []
+        host_tokens_accum = 0
+        covered_by_ongoing = False
+
+        try:
+            for (
+                _req,
+                key,
+                best_node,
+                node_key,
+                device_hit_tokens,
+                host_hit_tokens,
+                swa_host_hit_tokens,
+            ) in unstarted:
+                # Re-match after any mutating load_back: an earlier load can
+                # trigger device reclamation whose write-back evicts a later
+                # unpinned host leaf, invalidating its saved node_id.
+                if started_any:
+                    live_match = tree_cache.match_prefix(MatchPrefixParams(key=key))
+                    device_hit_tokens = int(
+                        getattr(live_match, "device_prefix_len", 0) or 0
+                    )
+                    host_hit_tokens = int(
+                        getattr(live_match, "host_hit_length", 0) or 0
+                    )
+                    live_win = (
+                        getattr(live_match, "window_host_hit_lengths", None) or {}
+                    )
+                    swa_host_hit_tokens = sum(int(v) for v in live_win.values())
+                    if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
+                        continue
+                    best_node = getattr(live_match, "best_match_node", None)
+                    if best_node is None:
+                        continue
+                    node_key = getattr(best_node, "id", best_node)
+
+                if node_key in seen_nodes:
+                    continue
+                if node_key in ongoing:
+                    covered_by_ongoing = True
+                    continue
+                if not has_inflight_slot:
+                    slot_exhausted = True
+                    continue
+                if not can_launch:
+                    continue
+
+                if (
+                    max_host_tokens > 0
+                    and started_any
+                    and (host_tokens_accum + host_hit_tokens) > max_host_tokens
+                ):
+                    break
+
+                live_full, live_swa, _ = _available_deterministic_headroom(
+                    scheduler, tree_cache, extra_full_reserve=extra_reserve
+                )
+                eff_full = min(full_remaining, max(0, live_full - resident_tokens))
+                eff_swa = (
+                    None
+                    if swa_remaining is None or live_swa is None
+                    else min(swa_remaining, live_swa)
+                )
+                if eff_swa is None and swa_pages_per_id > 0:
+                    need_full_equiv = (
+                        host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+                    )
+                    if need_full_equiv > eff_full:
+                        stats.defer_start_miss_quota += 1
+                        continue
+                else:
+                    if host_hit_tokens > eff_full:
+                        stats.defer_start_miss_quota += 1
+                        continue
+                    if swa_host_hit_tokens > 0 and eff_swa is not None:
+                        if swa_host_hit_tokens > eff_swa:
+                            stats.defer_start_miss_quota += 1
+                            continue
+
+                if not tree_cache.load_back(best_node, mem_quota=eff_full, req=None):
+                    stats.defer_start_miss_load_back += 1
+                    continue
+                seen_nodes.add(node_key)
+                loaded_spans.append(
+                    (
+                        node_key,
+                        _loaded_start_depth(
+                            device_hit_tokens, host_hit_tokens, swa_host_hit_tokens
+                        ),
+                    )
+                )
+                started_any = True
+                host_tokens_accum += host_hit_tokens + swa_host_hit_tokens
+                if eff_swa is None and swa_pages_per_id > 0:
+                    consumed = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+                    full_remaining = max(0, full_remaining - consumed)
+                else:
+                    full_remaining = max(0, full_remaining - host_hit_tokens)
+                    if swa_remaining is not None:
+                        swa_remaining = max(0, swa_remaining - swa_host_hit_tokens)
+        finally:
+            if started_any and controller.load_queue:
+                prev_ack_len = len(controller.ack_load_queue)
+                tree_cache.ready_to_load_host_cache()
+                if len(controller.ack_load_queue) > prev_ack_len:
+                    new_ack = controller.ack_load_queue[-1]
+                    if loaded_spans:
+                        _record_ack_loading_spans(controller, new_ack, loaded_spans)
+                stats.lookahead_starts += 1
+                stats.lookahead_host_tokens += host_tokens_accum
+                stats.defer_cold_start += 1
+            elif started_any:
+                started_any = False
+
+        if covered_by_ongoing and controller.ack_load_queue:
+            inflight_blocking.extend(controller.ack_load_queue)
+
+    # Deadlock guard: never park if zero H2D acks are in flight and nothing started.
+    if not started_any and not controller.ack_load_queue:
+        if inflight_acks == 0 and not can_launch_if_unstarted(
+            unstarted, controller, counter
+        ):
+            stats.defer_start_miss_inflight_cap += 1
+        stats.defer_no_ack_start_miss += 1
+        return False
+
+    all_blocking: list[object] = []
+    seen_ack_ids: set[int] = set()
+    for ack in inflight_blocking:
+        if id(ack) not in seen_ack_ids:
+            all_blocking.append(ack)
+            seen_ack_ids.add(id(ack))
+    if new_ack is not None and id(new_ack) not in seen_ack_ids:
+        all_blocking.append(new_ack)
+        seen_ack_ids.add(id(new_ack))
+
+    if slot_exhausted:
+        for ack in controller.ack_load_queue:
+            if id(ack) not in seen_ack_ids:
+                all_blocking.append(ack)
+                seen_ack_ids.add(id(ack))
+        awaiting_slot = True
+    else:
+        awaiting_slot = False
+
+    if not all_blocking:
+        # No real dependency ack is in flight and nothing could start (e.g.
+        # permanent quota/threshold rejection): fall through to normal admission
+        # instead of spinning behind unrelated acks.
+        stats.defer_no_ack_start_miss += 1
+        return False
+
+    min_start_step = step_epoch
+    for req in unready_reqs:
+        start_step = getattr(req, "_tpu_defer_start_step", None)
+        if start_step is None:
+            req._tpu_defer_start_step = step_epoch
+            start_step = step_epoch
+        if start_step < min_start_step:
+            min_start_step = start_step
+
+    if getattr(scheduler, "_tpu_whole_batch_first_park_step", None) is None:
+        scheduler._tpu_whole_batch_first_park_step = step_epoch
+
+    parked_tuple = tuple(admissible_reqs)
+    scheduler._tpu_whole_batch_park_state = _WholeBatchParkState(
+        parked_reqs=parked_tuple,
+        parked_req_ids=frozenset(id(r) for r in parked_tuple),
+        blocking_acks=tuple(all_blocking),
+        chunked_req=chunked_req,
+        start_step=min_start_step,
+        awaiting_slot=awaiting_slot,
+        inflight_cap=eff_max_inflight if awaiting_slot else 0,
+    )
+    stats.defer_whole_batch_parks += 1
+    if not started_any:
+        stats.defer_inflight += 1
+    return True
+
+
+def can_launch_if_unstarted(
+    unstarted: Sequence[object],
+    controller: TpuDMAHybridCacheController,
+    counter: BatchGateCounter,
+) -> bool:
+    return bool(
+        not unstarted
+        or len(controller.ack_load_queue) < _effective_lookahead_max_inflight(counter)
+    )
 
 
 def _try_start_head_async_load_back(
@@ -1291,6 +2292,9 @@ def _maybe_lookahead_on_defer_tick(scheduler, running_batch) -> None:
         controller.ack_load_queue
     ) >= _effective_lookahead_max_inflight(counter):
         return
+    if _late_debt_window_state(scheduler, running_batch) is False:
+        _get_lookahead_stats(tree_cache).la_late_debt_skips += 1
+        return
     scan_key = _lookahead_scan_key(scheduler, controller, running_batch)
     if getattr(scheduler, "_tpu_lookahead_last_scan_key", None) == scan_key:
         return
@@ -1416,20 +2420,67 @@ def stamp_and_lookahead_after_prefill_build(result, scheduler, *args, **kwargs):
         if int(getattr(batch, "hicache_consumer_index", -1)) >= 0:
             _get_lookahead_stats(tree_cache).admit_sync_loads += 1
     if tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get():
+        skip_lookahead = False
+        # While an Iso batch is whole-batch parked waiting for its H2D ack(s),
+        # keep every parked decode step strictly O(1) and dedicate 100% of CPU
+        # decompression + PCIe H2D bandwidth to the parked batch.
+        if (
+            batch is None
+            and getattr(scheduler, "_tpu_whole_batch_park_state", None) is not None
+        ):
+            skip_lookahead = True
+
+        # Under Strategy Z late-debt lookahead gating (single-host non-PD only,
+        # matching _maybe_lookahead_on_defer_tick's topology guard so PP8/PD
+        # never suppress post-build lookahead without a replacement trigger),
+        # skip the synchronous post-build radix scan right before run_batch
+        # when the admitted batch will arm decode debt exceeding late_debt_ms.
+        late_debt_ms = float(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LATE_DEBT_MS.get())
+        if (
+            not skip_lookahead
+            and math.isfinite(late_debt_ms)
+            and late_debt_ms > 0.0
+            and tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ON_DEFER_TICK.get()
+            and _is_single_host_non_pd(
+                tree_cache,
+                scheduler=scheduler,
+                kv_awaiting_transfer=bool(
+                    getattr(scheduler, "disagg_prefill_transfer_queue", None)
+                ),
+            )
+        ):
+            if batch is not None:
+                try:
+                    from sglang_tpu.hooks.singlehost_p90_pacing import (
+                        should_defer_post_build_lookahead,
+                    )
+
+                    if should_defer_post_build_lookahead(
+                        scheduler, running_batch, batch, late_debt_ms
+                    ):
+                        _get_lookahead_stats(tree_cache).la_late_debt_skips += 1
+                        scheduler._tpu_lookahead_last_scan_key = None
+                        skip_lookahead = True
+                except Exception:  # noqa: BLE001 - safe fallback
+                    pass
+            elif _late_debt_window_state(scheduler, running_batch) is False:
+                _get_lookahead_stats(tree_cache).la_late_debt_skips += 1
+                skip_lookahead = True
+
         # While running_batch is full (batch is None), get_new_batch_prefill
         # exits early on every decode step; skip re-scanning waiting_queue
         # unless lockstep queue/batch/ack state changed so decode steps do not
         # repeatedly copy 100k-1M token prompt lists and walk the radix tree.
-        skip_empty_rescan = False
         if (
-            batch is None
+            not skip_lookahead
+            and batch is None
             and running_batch is not None
             and getattr(running_batch, "batch_is_full", False)
         ):
             scan_key = _lookahead_scan_key(scheduler, controller, running_batch)
             if getattr(scheduler, "_tpu_lookahead_last_scan_key", None) == scan_key:
-                skip_empty_rescan = True
-        if not skip_empty_rescan:
+                skip_lookahead = True
+        if not skip_lookahead:
             _maybe_start_lookahead_load_back(
                 scheduler,
                 tree_cache,

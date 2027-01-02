@@ -768,6 +768,13 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
 
         hooks.extend(fast_radix_match_hooks())
 
+    if envs.SGLANG_TPU_SINGLEHOST_PREFILL_TIMING_LOG.get():
+        from sglang_tpu.hooks.singlehost_prefill_profiler import (
+            hook_specs as singlehost_prefill_profiler_hooks,
+        )
+
+        hooks.extend(singlehost_prefill_profiler_hooks())
+
     return _compose_around_hooks(hooks)
 
 

@@ -7,6 +7,7 @@ import ast
 import logging
 import sys
 import time
+from array import array
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
@@ -1888,8 +1889,11 @@ def test_compile_cache_ignores_srpt_hbm_cache_ratio_env_knobs():
 
 
 def test_chunked_req_default_preserves_v4_unscoped_copack():
+    # Default config keeps both iso_copack_filter and scope_chunk_sharer OFF
+    # so v4 unscoped PrefillChunkSharer behavior is preserved unless opted in.
     cfg = SingleHostP90Config(iso_t_hi_ms=15.0, iso_t_mid_ms=14.0, iso_t_hard_ms=17.0)
     assert cfg.iso_copack_filter is False
+    assert cfg.scope_chunk_sharer is False
     pacer = make_iso_prefill_pacer(cfg)
     running_heavy = _make_batch([_make_req(f"r{i}", 260_000) for i in range(6)])
     chunked = _make_req("chunk_cold", 150_000)
@@ -1911,16 +1915,250 @@ def test_chunked_req_default_preserves_v4_unscoped_copack():
         policy=_FakePolicy(),
     )
 
-    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+    def orig_prefill_unscoped(s, prefill_delayer_single_pass=None, running_batch=None):
         lim = s.policy.continuing_chunk_limit(
             chunked, s.waiting_queue, 8192, 256, processed_tokens=0
         )
         assert lim == 1024
         return _make_batch([chunked], is_extend=True), running_batch
 
-    pacer(orig_prefill, sched, None, running_heavy)
+    pacer(orig_prefill_unscoped, sched, None, running_heavy)
     assert seen == [["w_big"]]
     assert sched._tpu_lookahead_priority_reqs == ()
+
+    # Explicit scope_chunk_sharer=True scopes PrefillChunkSharer to Iso-approved
+    # co-packers (returning None when chosen is empty so chunked_req keeps its
+    # full chunk budget instead of walking unadmissible tail requests).
+    seen.clear()
+    cfg_scoped = SingleHostP90Config(
+        iso_t_hi_ms=15.0,
+        iso_t_mid_ms=14.0,
+        iso_t_hard_ms=17.0,
+        scope_chunk_sharer=True,
+    )
+    pacer_scoped = make_iso_prefill_pacer(cfg_scoped)
+    sched_scoped = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_big],
+        running_batch=running_heavy,
+        chunked_req=chunked,
+        policy=_FakePolicy(),
+    )
+
+    def orig_prefill_scoped(s, prefill_delayer_single_pass=None, running_batch=None):
+        lim = s.policy.continuing_chunk_limit(
+            chunked, s.waiting_queue, 8192, 256, processed_tokens=0
+        )
+        assert lim is None
+        return _make_batch([chunked], is_extend=True), running_batch
+
+    pacer_scoped(orig_prefill_scoped, sched_scoped, None, running_heavy)
+    assert seen == []
+    assert sched_scoped._tpu_lookahead_priority_reqs == ()
+
+
+@pytest.mark.parametrize(
+    (
+        "allowed_hbm_present",
+        "scan_limit",
+        "already_matched",
+        "expected_events",
+        "expected_lim",
+    ),
+    [
+        # Ready co-packer present: skipped deferred_l2 + tail get touched in
+        # exact reverse queue order BEFORE orig_chunk_limit runs on allowed only.
+        (
+            True,
+            None,
+            False,
+            [
+                ("touch", "w_tail"),
+                ("touch", "w_l2"),
+                ("chunk_limit", ["w_hbm"]),
+            ],
+            1024,
+        ),
+        # No ready co-packer (empty allowed_copack): still preserves reverse-order
+        # LRU touch on skipped waiting requests before returning None.
+        (
+            False,
+            None,
+            False,
+            [
+                ("touch", "w_tail"),
+                ("touch", "w_l2"),
+            ],
+            None,
+        ),
+        # Respects policy._chunk_sharer._scan_limit so tail beyond scan_limit is skipped.
+        (
+            True,
+            2,
+            False,
+            [
+                ("touch", "w_l2"),
+                ("chunk_limit", ["w_hbm"]),
+            ],
+            1024,
+        ),
+        # When waiting_queue_prefix_matched is already True, skips duplicate touches.
+        (
+            True,
+            None,
+            True,
+            [
+                ("chunk_limit", ["w_hbm"]),
+            ],
+            1024,
+        ),
+    ],
+)
+def test_iso_copack_filter_preserves_reverse_lru_for_skipped_waiting_reqs(
+    monkeypatch: pytest.MonkeyPatch,
+    allowed_hbm_present: bool,
+    scan_limit: int | None,
+    already_matched: bool,
+    expected_events: list[tuple],
+    expected_lim: int | None,
+):
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        iso_copack_filter=True,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    running = _make_batch([_make_req(f"r{i}", 260_000) for i in range(6)])
+    chunked = _make_req("chunk_cold", 60_000)
+    chunked.prefix_len = 40_000
+    chunked.extend_input_len = 20_000
+    chunked.full_untruncated_fill_ids = chunked.origin_input_ids
+
+    w_hbm = _make_req("w_hbm", 40_000)
+    w_l2 = _make_req("w_l2", 45_000)
+    # w_tail exceeds Iso decode ceiling so it remains in the waiting tail.
+    w_tail = _make_req("w_tail", 2_500_000)
+    waiting = [w_hbm, w_l2, w_tail] if allowed_hbm_present else [w_l2, w_tail]
+
+    events: list[tuple] = []
+
+    cache = _make_fake_match_cache(
+        {
+            40_000: (0, 0),
+            150_000: (0, 148_500),
+            151_000: (149_500, 0),
+        }
+    )
+    cache.disable = False
+    cache.touch_prefix = lambda *a, **kw: None
+
+    monkeypatch.setattr(
+        "sglang.srt.mem_cache.common.touch_waiting_prefix",
+        lambda req, tc: events.append(("touch", req.rid)),
+    )
+    monkeypatch.setattr(
+        "sglang_tpu.hooks.hicache_lookahead_load_back.filter_ready_copack_candidates",
+        lambda s, cands, running_bs: (
+            [r for r in cands if r.rid != "w_l2"],
+            [r for r in cands if r.rid == "w_l2"],
+        ),
+    )
+
+    class _FakePolicy:
+        def __init__(self):
+            self._chunk_sharer = SimpleNamespace(_scan_limit=scan_limit)
+
+        def waiting_queue_prefix_matched(self, _waiting):
+            return already_matched
+
+        def continuing_chunk_limit(
+            self, c_req, waiting_queue, budget, page_size, *, processed_tokens=0
+        ):
+            events.append(("chunk_limit", [r.rid for r in waiting_queue]))
+            return 1024
+
+    sched = _make_scheduler(
+        max_running_requests=9,
+        waiting=waiting,
+        running_batch=running,
+        chunked_req=chunked,
+        tree_cache=cache,
+        policy=_FakePolicy(),
+    )
+
+    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+        lim = s.policy.continuing_chunk_limit(
+            chunked, s.waiting_queue, 8192, 256, processed_tokens=0
+        )
+        assert lim == expected_lim
+        return _make_batch([chunked], is_extend=True), running_batch
+
+    pacer(orig_prefill, sched, None, running)
+    assert events == expected_events
+
+
+@pytest.mark.parametrize(
+    ("output_ids", "expected_len"),
+    [
+        (None, 6),
+        (array("q"), 6),
+        (array("q", [99, 100]), 8),
+    ],
+)
+def test_filter_ready_copack_candidates_handles_array_and_missing_output_ids(
+    monkeypatch: pytest.MonkeyPatch,
+    output_ids,
+    expected_len: int,
+):
+    from sglang_tpu.hooks import hicache_lookahead_load_back as la_mod
+
+    monkeypatch.setenv("SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK", "1")
+    monkeypatch.setenv("SGLANG_TPU_HICACHE_DEFER_MAX_STEPS", "64")
+    monkeypatch.setenv("SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS", "4")
+
+    seen_keys: list[int] = []
+    controller = object.__new__(la_mod.TpuDMAHybridCacheController)
+    controller.ack_load_queue = []
+    controller.layer_done_counter = object.__new__(la_mod.BatchGateCounter)
+
+    class _FakeTree:
+        def __init__(self):
+            self.cache_controller = controller
+            self._tpu_defer_step_epoch = 10
+
+        def window_reprefill_tail_tokens(self, req):
+            return 0
+
+        def match_prefix(self, params):
+            seen_keys.append(len(params.key.token_ids))
+            return SimpleNamespace(
+                device_prefix_len=4,
+                host_hit_length=2,
+                window_host_hit_lengths={},
+                last_device_node=None,
+                best_match_node=None,
+            )
+
+    req = SimpleNamespace(
+        rid="w_arr",
+        origin_input_ids=array("q", [1, 2, 3, 4, 5, 6]),
+        output_ids=output_ids,
+        extra_key=None,
+        cache_salt=None,
+        to_finish=None,
+        positional_embed_overrides=None,
+        session=None,
+        _compute_max_prefix_len=None,
+    )
+    sched = SimpleNamespace(
+        enable_hierarchical_cache=True,
+        tree_cache=_FakeTree(),
+    )
+    ready, deferred = la_mod.filter_ready_copack_candidates(sched, [req], running_bs=8)
+    assert ready == []
+    assert deferred == [req]
+    assert seen_keys == [expected_len]
 
 
 def test_compile_cache_ignores_stratz_fast_duty_env_knobs():
@@ -2169,6 +2407,321 @@ def test_compose_around_hooks_preserves_non_adjacent_order():
         ("pkg.fn", HookType.AROUND),
         ("other.fn", HookType.AFTER),
     ]
+
+
+def test_compile_cache_ignores_bubble_removal_env_knobs():
+    from sglang_tpu import compile_cache
+
+    for name in (
+        "SGLANG_TPU_HICACHE_LOOKAHEAD_ISO_EXACT",
+        "SGLANG_TPU_HICACHE_LOOKAHEAD_COPACK_FIRST",
+        "SGLANG_TPU_HICACHE_LOOKAHEAD_LATE_DEBT_MS",
+        "SGLANG_TPU_HICACHE_DEFER_WHOLE_BATCH",
+        "SGLANG_TPU_SINGLEHOST_SCOPE_CHUNK_SHARER",
+        "SGLANG_TPU_SINGLEHOST_STRATZ_PARK_CREDIT_FRAC",
+        "SGLANG_TPU_SINGLEHOST_PREFILL_TIMING_LOG",
+    ):
+        assert name in compile_cache._ENV_FIELDS_NOT_KEYED
+
+
+def test_rank_lookahead_iso_exact_places_next_winners_before_aged_rest():
+    cfg_exact = SingleHostP90Config(
+        iso_t_hi_ms=15.0,
+        iso_t_mid_ms=14.5,
+        iso_t_hard_ms=16.5,
+        iso_max_wait_steps=100,
+        iso_queue_slope_ms=0.0,
+        lookahead_iso_exact=True,
+    )
+    cfg_legacy = SingleHostP90Config(
+        iso_t_hi_ms=15.0,
+        iso_t_mid_ms=14.5,
+        iso_t_hard_ms=16.5,
+        iso_max_wait_steps=100,
+        iso_queue_slope_ms=0.0,
+        lookahead_iso_exact=False,
+    )
+    # 7 heavy requests so running step > T_eff (current_winners=[]), and
+    # aged_huge exceeds T_hard at both eff_bs and proj_bs, while w_short wins
+    # post-drain next_winners once running drains by 1.
+    running = _make_batch([_make_req(f"r{i}", 350_000) for i in range(7)])
+    assert p90_mod.predict_decode_step_ms(7, 7 * 350_000, cfg=cfg_exact) > 15.0
+    assert p90_mod.predict_decode_step_ms(7, 6 * 350_000 + 10_000, cfg=cfg_exact) < 15.0
+    w_aged_huge = _make_req("w_aged_huge", 3_500_000)
+    w_short = _make_req("w_short", 10_000)
+    w_med = _make_req("w_med", 120_000)
+
+    for cfg, expected_first in ((cfg_exact, "w_short"), (cfg_legacy, "w_aged_huge")):
+        sched = _make_scheduler(
+            max_running_requests=22,
+            waiting=[w_aged_huge, w_med, w_short],
+            running_batch=running,
+        )
+        st = p90_mod._get_state(sched)
+        st.decode_steps = 500
+        # Only w_aged_huge is aged; last_aged_admit_step is recent so aged
+        # cadence blocks aged override and normal post-drain scoring picks w_short.
+        st.req_first_seen_step["w_aged_huge"] = 0
+        st.req_first_seen_step["w_med"] = 490
+        st.req_first_seen_step["w_short"] = 490
+        st.last_aged_admit_step = 498
+        ranked = p90_mod.rank_lookahead_candidates(sched, running, config=cfg)
+        assert ranked is not None
+        assert ranked[0].rid == expected_first
+
+
+def test_stratz_late_debt_window_and_post_build_deferral():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=350.0,
+    )
+    running_steady = _make_batch([_make_req(f"r{i}", 80_000) for i in range(8)])
+    running_low = _make_batch([_make_req(f"r{i}", 20_000) for i in range(4)])
+    sched = _make_scheduler(
+        max_running_requests=22,
+        waiting=[_make_req("w0", 16_000)],
+        running_batch=running_steady,
+    )
+    st = p90_mod._get_state(sched)
+
+    # Unarmed debt -> None (not gated).
+    assert (
+        p90_mod.is_stratz_in_late_debt_window(sched, running_steady, 300.0, config=cfg)
+        is None
+    )
+
+    # Armed 900ms debt: accum=200 -> remaining=700 > 300 -> False; accum=650 -> remaining=250 <= 300 -> True.
+    st.stratz_debt_ms = 900.0
+    st.stratz_accum_ms = 200.0
+    assert (
+        p90_mod.is_stratz_in_late_debt_window(sched, running_steady, 300.0, config=cfg)
+        is False
+    )
+    st.stratz_accum_ms = 650.0
+    assert (
+        p90_mod.is_stratz_in_late_debt_window(sched, running_steady, 300.0, config=cfg)
+        is True
+    )
+
+    # Under B_lo (bs=4 < 7), early refill threshold is ~350ms: at accum=100,
+    # remaining_refill = 250 <= 300 -> enters late-debt window early!
+    st.stratz_accum_ms = 100.0
+    assert (
+        p90_mod.is_stratz_in_late_debt_window(sched, running_low, 300.0, config=cfg)
+        is True
+    )
+
+    # Post-build deferral: 8192-token prefill arms ~989ms > 300ms -> True.
+    big_prefill = _make_batch([_make_req("p_big", 8192)], is_extend=True)
+    big_prefill.prefix_lens = [0]
+    big_prefill.extend_lens = [8192]
+    assert (
+        p90_mod.should_defer_post_build_lookahead(
+            sched, running_steady, big_prefill, 300.0, config=cfg
+        )
+        is True
+    )
+    # Tiny 512-token prefill arms ~225ms <= 300ms -> False (run post-build immediately).
+    tiny_prefill = _make_batch([_make_req("p_tiny", 512)], is_extend=True)
+    tiny_prefill.prefix_lens = [0]
+    tiny_prefill.extend_lens = [512]
+    assert (
+        p90_mod.should_defer_post_build_lookahead(
+            sched, running_steady, tiny_prefill, 300.0, config=cfg
+        )
+        is False
+    )
+
+
+def test_stratz_park_credit_frac_credits_parked_decode_capped_by_refill_min():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=350.0,
+        stratz_park_credit_frac=1.0,
+        stratz_fast_duty_u=0.35,
+        stratz_fast_ceil_ms=22.0,
+    )
+    arm_hook = p90_mod.make_stratz_arm_hook(cfg)
+    defer_hook = p90_mod.make_stratz_defer_hook(cfg)
+    dec_batch = _make_batch([_make_req(f"r{i}", 80_000) for i in range(8)])
+    sched = _make_scheduler(
+        max_running_requests=22,
+        waiting=[_make_req("w0", 10_000)],
+        running_batch=dec_batch,
+    )
+    st = p90_mod._get_state(sched)
+
+    # Simulate 5 parked decode steps (~13ms each = ~65ms).
+    for _ in range(5):
+        st.parked_prefill_this_step = True
+        arm_hook(lambda *a, **k: None, sched, dec_batch)
+    assert st.stratz_parked_decode_ms > 50.0
+    recorded_park_ms = st.stratz_parked_decode_ms
+
+    # Next extend batch arms debt (~989ms) and stores park credit separately
+    # from post-arm accum_ms so refill/fast floors stay protected.
+    ext_batch = _make_batch([_make_req("p0", 8192)], is_extend=True)
+    ext_batch.prefix_lens = [0]
+    ext_batch.extend_lens = [8192]
+    arm_hook(lambda *a, **k: None, sched, ext_batch)
+    assert st.stratz_debt_ms > 900.0
+    assert st.stratz_accum_ms == 0.0
+    assert st.stratz_park_credit_ms == pytest.approx(recorded_park_ms)
+    assert st.stratz_parked_decode_ms == 0.0
+    assert st.stratz_park_credit_count == 1
+
+    # Huge parked decode (2000ms) must STILL enforce >= stratz_refill_min_ms
+    # (350ms) of actual post-arm decode across normal, B_lo, and fast-duty paths.
+    for bs in (4, 6, 8):
+        rb = _make_batch([_make_req(f"b{i}", 20_000) for i in range(bs)])
+        sched_case = _make_scheduler(
+            max_running_requests=22,
+            waiting=[_make_req("w0", 10_000)],
+            running_batch=rb,
+        )
+        st_case = p90_mod._get_state(sched_case)
+        st_case.stratz_parked_decode_ms = 2000.0
+        assert (
+            p90_mod.should_defer_post_build_lookahead(
+                sched_case, rb, ext_batch, 300.0, config=cfg
+            )
+            is True
+        )
+        arm_hook(lambda *a, **k: None, sched_case, ext_batch)
+        assert st_case.stratz_accum_ms == 0.0
+        assert st_case.stratz_debt_ms - st_case.stratz_park_credit_ms == pytest.approx(
+            350.0
+        )
+        # First post-arm tick MUST defer (cannot fire immediate back-to-back prefill
+        # under B_lo refill or fast-duty clear).
+        assert defer_hook(lambda *a, **k: False, sched_case, rb) is True
+        assert st_case.stratz_refill_count == 0
+        assert st_case.stratz_fast_clear_count == 0
+
+
+def test_singlehost_prefill_profiler_tp0_only_and_non_invasive():
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.runtime_context import get_parallel
+    from sglang_tpu.hooks import _collect_runtime_hooks
+    from sglang_tpu.hooks import singlehost_prefill_profiler as prof
+
+    specs = prof.hook_specs()
+    assert len(specs) == 13
+    # Must NEVER register AROUND hooks on _should_defer_prefill or
+    # _process_hicache_events so existing AROUND/AFTER hook ordering is invariant.
+    for target, _hook, ht in specs:
+        if target in (
+            p90_mod._TARGET_DEFER_PREFILL,
+            p90_mod._TARGET_HICACHE_EVENTS,
+        ):
+            assert ht is not HookType.AROUND
+
+    # Verify enabling PREFILL_TIMING_LOG=1 preserves Strategy-Z AROUND before
+    # lookahead AFTER on _should_defer_prefill.
+    with ExitStack() as stack:
+        stack.enter_context(envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.override(0.148))
+        stack.enter_context(
+            envs.SGLANG_TPU_SINGLEHOST_PREFILL_TIMING_LOG.override(True)
+        )
+        all_specs = _collect_runtime_hooks()
+    defer_specs = [
+        (idx, ht)
+        for idx, (t, _h, ht) in enumerate(all_specs)
+        if t == p90_mod._TARGET_DEFER_PREFILL
+    ]
+    around_idx = [idx for idx, ht in defer_specs if ht is HookType.AROUND]
+    after_idx = [idx for idx, ht in defer_specs if ht is HookType.AFTER]
+    assert around_idx and after_idx and max(around_idx) < min(after_idx)
+
+    # Real Scheduler objects store parallel ranks in RuntimeContext, not attrs.
+    real_sched = object.__new__(Scheduler)
+    with get_parallel().override(tp_rank=5, pp_rank=0):
+        assert prof._is_tp0_scheduler(real_sched) is False
+    with get_parallel().override(tp_rank=0, pp_rank=0):
+        assert prof._is_tp0_scheduler(real_sched) is True
+
+    sched_tp0 = _make_scheduler(max_running_requests=22, waiting=[_make_req("w0", 100)])
+    sched_tp0.tp_rank = 0
+    sched_tp0.pp_rank = 0
+    sched_tp1 = _make_scheduler(max_running_requests=22, waiting=[_make_req("w0", 100)])
+    sched_tp1.tp_rank = 1
+    sched_tp1.pp_rank = 0
+
+    ext_h0 = _make_batch([_make_req("p0", 100)], is_extend=True)
+    ext_h0.hicache_consumer_index = -1
+    ext_h0.prefill_stats = SimpleNamespace(log_host_hit_tokens=0)
+    plan_h0 = SimpleNamespace(batch_to_run=ext_h0, running_batch=None)
+
+    # consumer_index == 0 (falsy int) OR log_host_hit_tokens > 0 must classify as host_pos.
+    ext_hpos = _make_batch([_make_req("p1", 100)], is_extend=True)
+    ext_hpos.hicache_consumer_index = 0
+    ext_hpos.prefill_stats = SimpleNamespace(log_host_hit_tokens=2048)
+    plan_hpos = SimpleNamespace(batch_to_run=ext_hpos, running_batch=None)
+
+    raw_wrap = prof._make_substage_wrapper("prefill_raw_ns")
+    sharer_wrap = prof._make_substage_wrapper("chunk_sharer_ns")
+
+    def fake_get_next(plan_obj):
+        def _inner(s):
+            raw_wrap(lambda: sharer_wrap(lambda: None))
+            return plan_obj
+
+        return _inner
+
+    assert prof._wrap_get_next_batch(fake_get_next(plan_h0), sched_tp0) is plan_h0
+    assert prof._wrap_get_next_batch(fake_get_next(plan_hpos), sched_tp0) is plan_hpos
+    assert prof._wrap_get_next_batch(fake_get_next(plan_h0), sched_tp1) is plan_h0
+    st0 = prof._get_prof_state(sched_tp0)
+    assert st0.host0.count == 1
+    assert st0.host_pos.count == 1
+    assert getattr(sched_tp1, "_tpu_singlehost_prefill_prof_state", None) is None
+
+
+def test_b_lo_refill_takes_precedence_over_whole_batch_park(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    seen_min_bs_floors: list[int] = []
+
+    def _capture_park(scheduler, chosen, **kwargs):
+        seen_min_bs_floors.append(int(kwargs.get("min_bs_floor", 0)))
+        return False
+
+    monkeypatch.setattr(
+        "sglang_tpu.hooks.hicache_lookahead_load_back.maybe_park_batch_for_host_load",
+        _capture_park,
+    )
+    running = _make_batch([_make_req(f"r{i}", 50_000) for i in range(6)])
+    sched = _make_scheduler(
+        max_running_requests=22,
+        waiting=[_make_req("w0", 20_000)],
+        running_batch=running,
+    )
+    pacer(
+        lambda s, prefill_delayer_single_pass=None, running_batch=None: (
+            _make_batch([s.waiting_queue.pop(0)], is_extend=True),
+            running_batch,
+        ),
+        sched,
+        None,
+        running,
+    )
+    assert seen_min_bs_floors == [7]
 
 
 if __name__ == "__main__":
