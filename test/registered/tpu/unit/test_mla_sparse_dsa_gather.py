@@ -179,6 +179,39 @@ class CsaGatherTest(parameterized.TestCase):
         self.assertEqual(rope_out.shape, (n, kv_cache_utils.TILE_LANE_BYTES))
         self.assertFalse(np.asarray(rope_out).any())
 
+    @parameterized.named_parameters(
+        # One top-k row per subcore chunk; live counts on and off the 64-row
+        # step, zero, and full. gather_rope=False as the DCP owned-rows pass.
+        dict(testcase_name="one_block", rows=32, gather_rope=False),
+        dict(testcase_name="partial_block_with_rope", rows=40, gather_rope=True),
+    )
+    def test_chunk_live_rows_gathers_each_rows_live_prefix(self, rows, gather_rope):
+        pages = 16
+        width = 512
+        nope_cache, rope_cache, nope_bytes, rope_bytes = self._make_caches(pages)
+        indices = self.rng.integers(0, pages * PAGE_SIZE, rows * width)
+        live = self.rng.integers(0, width + 1, rows).astype(np.int32)
+        live[:4] = [0, 1, 64, width]
+        nope_out, rope_out = dsa_gather.dsa_gather(
+            nope_cache,
+            rope_cache,
+            jnp.asarray(indices.astype(np.int32)),
+            gather_rope=gather_rope,
+            chunk_live_rows=jnp.asarray(live),
+        )
+        nope_out = np.asarray(nope_out).reshape(rows, width, -1)
+        rope_out = np.asarray(rope_out).reshape(rows, width, -1)
+        indices = indices.reshape(rows, width)
+        for r in range(rows):
+            n = live[r]
+            np.testing.assert_array_equal(nope_out[r, :n], nope_bytes[indices[r, :n]])
+            if gather_rope:
+                np.testing.assert_array_equal(
+                    rope_out[r, :n], rope_bytes[indices[r, :n]]
+                )
+            else:
+                self.assertFalse(rope_out[r, :n].any())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,6 +35,45 @@ def main_kernel(
     rope_in_hbm_ref: Any,
     indices_hbm_ref: Any,
     valid_indices_ref: Any,
+    *refs: Any,
+    core_axis_name: str,
+    subcore_axis_name: str,
+    num_row_subchunks: int,
+    num_streams: int,
+    exact_out_size: int | None = None,
+    gather_rope: bool = True,
+    chunk_live: bool = False,
+):
+    # chunk_live: an extra input gives each subcore row chunk its count of live
+    # leading rows (repeated over the lanes); the chunk gathers only the
+    # pipeline steps that hold them, and leaves the rest of its rows unwritten.
+    live_rows_ref = refs[0] if chunk_live else None
+    nope_out_hbm_ref, rope_out_hbm_ref, nope_sem, *scratch = refs[int(chunk_live) :]
+    _main_kernel(
+        nope_in_hbm_ref,
+        rope_in_hbm_ref,
+        indices_hbm_ref,
+        valid_indices_ref,
+        live_rows_ref,
+        nope_out_hbm_ref,
+        rope_out_hbm_ref,
+        nope_sem,
+        *scratch,
+        core_axis_name=core_axis_name,
+        subcore_axis_name=subcore_axis_name,
+        num_row_subchunks=num_row_subchunks,
+        num_streams=num_streams,
+        exact_out_size=exact_out_size,
+        gather_rope=gather_rope,
+    )
+
+
+def _main_kernel(
+    nope_in_hbm_ref: Any,
+    rope_in_hbm_ref: Any,
+    indices_hbm_ref: Any,
+    valid_indices_ref: Any,
+    live_rows_ref: Any,
     nope_out_hbm_ref: Any,
     rope_out_hbm_ref: Any,
     nope_sem: Any,
@@ -100,8 +139,13 @@ def main_kernel(
                 packed = jnp.bitwise_or(packed, jnp.left_shift(val, 8 * sub))
             out_ref[pl.ds(out_row_base + rg, 1), :] = packed
 
-    def outer_pipeline(idx_ref, valid_ref):
+    def outer_pipeline(idx_ref, valid_ref, live_ref=None):
         valid_indices = valid_ref[pl.ds(0, row_subchunk_size)][0]
+        num_steps = num_row_subchunks // num_streams
+        if live_ref is not None:
+            live_rows = live_ref[pl.ds(0, row_subchunk_size)][0]
+            step_rows = num_streams * row_subchunk_size
+            num_steps = jnp.minimum((live_rows + step_rows - 1) // step_rows, num_steps)
         b = pl.program_id(0)
         out_row_base = (b * num_cores + core_index) * num_row_subchunks
 
@@ -223,14 +267,14 @@ def main_kernel(
         out_kwargs = {} if exact_out_size else {"out_specs": (rope_out_spec,)}
         out_refs = () if exact_out_size else (rope_out_i32,)
 
-        @pl.when(core_start_idx < valid_indices)
+        @pl.when((core_start_idx < valid_indices) & (num_steps > 0))
         def _run_gather():
             # Without rope reads, only the nope gathers are pipeline inputs.
             rope_specs = rope_in_specs if gather_rope else ()
             rope_inputs = [rope_in_i32] * num_streams if gather_rope else []
             pltpu.emit_pipeline(
                 functools.partial(_body, nope_sem, nope_out_i32),
-                grid=(num_row_subchunks // num_streams,),
+                grid=(num_steps,),
                 in_specs=nope_in_specs + rope_specs,
                 **out_kwargs,
             )(
@@ -239,20 +283,30 @@ def main_kernel(
                 *out_refs,
             )
 
+    outer_specs = (
+        pl.BlockSpec(
+            (row_chunk_size,),
+            lambda b: (b * num_cores + core_index,),
+        ),
+        pl.BlockSpec(
+            (row_subchunk_size,),
+            lambda b: (0,),
+        ),
+    )
+    outer_inputs = (indices_hbm_ref, valid_indices_ref)
+    if live_rows_ref is not None:
+        outer_specs += (
+            pl.BlockSpec(
+                (row_subchunk_size,),
+                lambda b: (b * num_cores + core_index,),
+            ),
+        )
+        outer_inputs += (live_rows_ref,)
     pltpu.emit_pipeline(
         outer_pipeline,
         grid=(num_blocks,),
-        in_specs=(
-            pl.BlockSpec(
-                (row_chunk_size,),
-                lambda b: (b * num_cores + core_index,),
-            ),
-            pl.BlockSpec(
-                (row_subchunk_size,),
-                lambda b: (0,),
-            ),
-        ),
-    )(indices_hbm_ref, valid_indices_ref)
+        in_specs=outer_specs,
+    )(*outer_inputs)
 
 
 @functools.partial(jax.jit, static_argnames=("num_row_subchunks", "gather_rope"))
@@ -263,6 +317,7 @@ def dsa_gather(
     num_valid_indices: jax.Array | None = None,
     num_row_subchunks: int | None = None,
     gather_rope: bool = True,
+    chunk_live_rows: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Fused SparseCore gather of the nope and rope caches.
 
@@ -283,6 +338,12 @@ def dsa_gather(
       gather_rope: False skips the rope cache reads and writes zero rope rows,
         for a model whose rope lane is identically zero. Halves the gather's
         indirect reads and drops the rope unpacking.
+      chunk_live_rows: Optional i32[C]: the N indices are C equal chunks (a
+        top-k row each), and chunk c's first chunk_live_rows[c] indices are
+        live. Each chunk becomes one subcore's rows of a block, and only the
+        pipeline steps holding live rows are gathered; the other output rows
+        (nope and rope) are left unwritten, for callers that never read them
+        (a top-k row whose -1 tail the attention masks).
 
     The kernel walks whole blocks, so the index list is padded to a multiple
     of the block size. When N is a multiple of one pipeline step's rows
@@ -322,6 +383,19 @@ def dsa_gather(
     num_cores = sc_info.num_cores * sc_info.num_subcores
     row_subchunk_size = num_simd_lanes
 
+    if chunk_live_rows is not None:
+        (num_live_chunks,) = chunk_live_rows.shape
+        chunk_rows = out_size // num_live_chunks
+        if (
+            chunk_rows * num_live_chunks != out_size
+            or chunk_rows % (row_subchunk_size * NUM_STREAMS)
+            or num_row_subchunks not in (None, chunk_rows // row_subchunk_size)
+        ):
+            raise ValueError(
+                f"{out_size} indices are not {num_live_chunks} chunks of whole "
+                f"{row_subchunk_size * NUM_STREAMS}-row gather steps"
+            )
+        num_row_subchunks = chunk_rows // row_subchunk_size
     if num_valid_indices is None:
         valid_indices = jnp.full((row_subchunk_size,), out_size, dtype=jnp.int32)
     else:
@@ -361,6 +435,14 @@ def dsa_gather(
             pltpu.VMEM((rope_rows, rope_out_cols), jnp.int32),
             pltpu.SemaphoreType.DMA((1,)),
         )
+    live_inputs = ()
+    if chunk_live_rows is not None:
+        num_chunks = (out_size + out_pad_size) // row_chunk_size
+        live = jnp.pad(
+            chunk_live_rows.astype(jnp.int32),
+            (0, num_chunks - chunk_live_rows.shape[0]),
+        )
+        live_inputs = (jnp.repeat(live, row_subchunk_size),)
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
         num_subcores=sc_info.num_subcores,
@@ -378,6 +460,7 @@ def dsa_gather(
                 num_streams=num_streams,
                 exact_out_size=out_size if exact else None,
                 gather_rope=gather_rope,
+                chunk_live=chunk_live_rows is not None,
             ),
             out_type=(
                 jax.ShapeDtypeStruct(
@@ -396,7 +479,7 @@ def dsa_gather(
             ),
             mesh=vector_mesh,
             name="sc_dsa_gather",
-        )(nope_cache, rope_cache, indices, valid_indices),
+        )(nope_cache, rope_cache, indices, valid_indices, *live_inputs),
     )  # pyrefly: ignore[not-iterable]
     if exact:
         return nope_out.reshape(-1, word_bytes, tile_lane_bytes), rope_out

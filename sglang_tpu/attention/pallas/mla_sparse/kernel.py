@@ -1517,6 +1517,7 @@ def sparse_attention_owned_rows_dcp(
         live_gather_all_chunks=True,
         topk_override=width,
         gather_rope=gather_rope,
+        gather_live_rows=nope_only,
     )
 
     def q_of(start, size):
@@ -1638,6 +1639,7 @@ def sparse_attention_chunk(
     gather_rope: bool = True,
     out: jax.Array | None = None,
     alias_q: bool = True,
+    gather_live_rows: bool = False,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1654,6 +1656,10 @@ def sparse_attention_chunk(
     the chunk's top-k window-major in `topk_cap`-slot windows, bounded to the
     windows its live rows reach, and attends window 0 per token with an
     in-kernel fix-up over all windows for tokens holding more live entries.
+
+    `gather_live_rows` (TensorCore layout; each token's live rows a prefix of
+    its `topk`, as `kv_lens` counts them) gathers only those rows: the rest
+    of the gathered buffer stays unwritten, which the kernel never reads.
     """
     return_lse = lse is not None
     if topk_override is not None:
@@ -1928,12 +1934,16 @@ def sparse_attention_chunk(
         )
     else:
         assert indices is not None
+        live_kwargs = {}
+        if gather_live_rows:
+            live_kwargs = dict(chunk_live_rows=kv_lens[start_pos:end_pos])
         gathered_nope_buffer, gathered_rope_buffer = dsa_gather.dsa_gather(
             cache_kv_nope,
             cache_kv_rope,
             indices.reshape(-1),
             num_valid_indices=num_valid_indices,
             gather_rope=gather_rope,
+            **live_kwargs,
         )
         gathered_nope_buffer = gathered_nope_buffer.reshape(
             chunk_size,
