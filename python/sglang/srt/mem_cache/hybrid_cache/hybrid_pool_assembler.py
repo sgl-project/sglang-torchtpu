@@ -34,6 +34,10 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import (
+    host_memory_allocating_ranks_scope,
+    pp_stage_ranks_per_host,
+)
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -509,31 +513,33 @@ def _draft_swa_entry(
     # packing their bytes into either target pool.
     first, *rest = drafts
     device_pool_host_cls = _device_pool_host_cls(first)
-    if device_pool_host_cls is not None:
-        draft_host_pool = _build_device_pool_host(
-            device_pool_host_cls,
-            first,
-            host_to_device_ratio=kv_host_pool.size / first.size,
-            host_size=0,
-            page_size=page_size,
-            layout=get_memory().hicache_mem_layout,
-            allocator_type=_get_allocator_type(),
-            pool_label="draft_swa",
-            drafts=tuple(rest),
-        )
-    else:
-        host_input = first.get_device_pool_infos()[0].buffer_info
-        host_cls, host_kwargs = _mha_host_inputs(first, host_input, tuple(rest))
-        draft_host_pool = host_cls(
-            host_input,
-            host_to_device_ratio=kv_host_pool.size / first.size,
-            host_size=0,
-            page_size=page_size,
-            layout=get_memory().hicache_mem_layout,
-            allocator_type=_get_allocator_type(),
-            **host_kwargs,
-            pool_label="draft_swa",
-        )
+    # Under PP > 1, speculative draft pools live only on the last PP stage.
+    with host_memory_allocating_ranks_scope(pp_stage_ranks_per_host()):
+        if device_pool_host_cls is not None:
+            draft_host_pool = _build_device_pool_host(
+                device_pool_host_cls,
+                first,
+                host_to_device_ratio=kv_host_pool.size / first.size,
+                host_size=0,
+                page_size=page_size,
+                layout=get_memory().hicache_mem_layout,
+                allocator_type=_get_allocator_type(),
+                pool_label="draft_swa",
+                drafts=tuple(rest),
+            )
+        else:
+            host_input = first.get_device_pool_infos()[0].buffer_info
+            host_cls, host_kwargs = _mha_host_inputs(first, host_input, tuple(rest))
+            draft_host_pool = host_cls(
+                host_input,
+                host_to_device_ratio=kv_host_pool.size / first.size,
+                host_size=0,
+                page_size=page_size,
+                layout=get_memory().hicache_mem_layout,
+                allocator_type=_get_allocator_type(),
+                **host_kwargs,
+                pool_label="draft_swa",
+            )
     return build_pool_entry(
         name=PoolName.DRAFT_SWA,
         host_pool=draft_host_pool,
@@ -2111,20 +2117,23 @@ def build_hicache_draft_sidecars(
 
     assert len(draft_device_pools) == 1
     draft_kv_pool = draft_device_pools[0]
-    if (
-        draft_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
-        or isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
-        or draft_kv_pool.follows_target_swa_ids
-    ):
-        return build_swa_draft_pools(
+    # Under PP > 1, speculative draft workers live only on the last PP stage,
+    # so only that stage's local ranks allocate the draft host sidecar.
+    with host_memory_allocating_ranks_scope(pp_stage_ranks_per_host()):
+        if (
+            draft_kv_pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
+            or isinstance(draft_kv_pool, DeepSeekV4TokenToKVPool)
+            or draft_kv_pool.follows_target_swa_ids
+        ):
+            return build_swa_draft_pools(
+                draft_kv_pool=draft_kv_pool,
+                tree_cache=tree_cache,
+                target_window_host=target_window_host_pool(tree_cache),
+            )
+        return build_full_draft_pools(
             draft_kv_pool=draft_kv_pool,
             tree_cache=tree_cache,
-            target_window_host=target_window_host_pool(tree_cache),
         )
-    return build_full_draft_pools(
-        draft_kv_pool=draft_kv_pool,
-        tree_cache=tree_cache,
-    )
 
 
 _COMPONENT_HOST_ATTR: dict[ComponentType, tuple[str, str]] = {

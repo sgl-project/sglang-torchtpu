@@ -2270,5 +2270,45 @@ class TestHybridSwaHostSplit(CustomTestCase):
                 )
 
 
+class TestDraftSidecarAllocatingRanksScope(CustomTestCase):
+    """Draft sidecar host pools under PP > 1 preflight against one PP stage's
+    local ranks instead of all ranks on the host."""
+
+    def test_build_hicache_draft_sidecars_sets_pp_stage_allocating_ranks(self):
+        from sglang.srt.mem_cache.pool_host import base as pool_host_base
+
+        observed_ranks = []
+
+        def fake_build_swa(**_kwargs):
+            observed_ranks.append(pool_host_base._host_memory_allocating_ranks.get())
+            return [], []
+
+        draft_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(sub_pool=lambda _kind: object()),
+            follows_target_swa_ids=True,
+        )
+        with (
+            patch.object(
+                hybrid_pool_assembler, "pp_stage_ranks_per_host", return_value=1
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "target_window_host_pool",
+                return_value="swa",
+            ),
+            patch.object(
+                hybrid_pool_assembler,
+                "build_swa_draft_pools",
+                side_effect=fake_build_swa,
+            ),
+        ):
+            hybrid_pool_assembler.build_hicache_draft_sidecars(
+                draft_device_pools=(draft_pool,),
+                tree_cache=SimpleNamespace(),
+            )
+        self.assertEqual(observed_ranks, [1])
+        self.assertIsNone(pool_host_base._host_memory_allocating_ranks.get())
+
+
 if __name__ == "__main__":
     unittest.main()

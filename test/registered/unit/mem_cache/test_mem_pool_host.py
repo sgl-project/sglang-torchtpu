@@ -1749,5 +1749,201 @@ class TestMambaXpuBackupDispatch(CustomTestCase):
         self.assertEqual([tuple(s.shape[:2]) for s in sources], [(3, 1)] * 6)
 
 
+class TestHostMemoryAllocatingRanks(CustomTestCase):
+    """Preflight math when only a subset k < L of local ranks allocates a pool."""
+
+    def test_scope_single_rank_draft_pool_uses_remaining_host_ram(self):
+        # Reproduces PP8 rank-7 draft_swa failure under equal-per-rank budget:
+        # 8 local ranks, 109.59 GB/rank initial budget, full=67.08 GB and
+        # swa=15.77 GB on all 8 ranks (leaving 26.74 GB/rank = 213.92 GB on the
+        # host), then a 31.54 GB draft_swa pool owned only by rank 7.
+        gb = 10**9
+        rank_budget = int(109.59 * gb)
+        full_bytes = int(67.08 * gb)
+        swa_bytes = int(15.77 * gb)
+        draft_bytes = int(31.54 * gb)
+        rem_after_target = rank_budget - full_bytes - swa_bytes
+
+        # Default 8-rank preflight rejects draft_swa (31.54 > 26.74 GB).
+        with (
+            unittest.mock.patch.object(base, "ranks_per_host", return_value=8),
+            base.host_memory_budget_scope(rank_budget),
+        ):
+            self.assertLessEqual(
+                base.host_memory_preflight([full_bytes]).allocation_bytes,
+                rank_budget,
+            )
+            self.assertLessEqual(
+                base.host_memory_preflight([swa_bytes]).allocation_bytes,
+                rank_budget - full_bytes,
+            )
+            rejected = base.host_memory_preflight([draft_bytes])
+            self.assertEqual(rejected.allocation_bytes, draft_bytes)
+            self.assertEqual(rejected.available_bytes, rem_after_target)
+            self.assertGreater(rejected.allocation_bytes, rejected.available_bytes)
+
+            # With 1 allocating rank, the host has 8 * rem_after_target left.
+            with base.host_memory_allocating_ranks_scope(1):
+                accepted = base.host_memory_preflight([draft_bytes])
+                self.assertEqual(accepted.allocation_bytes, draft_bytes)
+                self.assertEqual(accepted.available_bytes, 8 * rem_after_target)
+                self.assertLessEqual(
+                    accepted.allocation_bytes, accepted.available_bytes
+                )
+
+            # Scope debited ceil(draft_bytes / 8) from rank 7's per-rank share.
+            expected_debit = (draft_bytes + 7) // 8
+            after = base.host_memory_preflight([])
+            self.assertEqual(after.available_bytes, rem_after_target - expected_debit)
+
+            # A subsequent 1-rank allocation exceeding remaining host RAM still fails.
+            remaining_host = 8 * (rem_after_target - expected_debit)
+            with base.host_memory_allocating_ranks_scope(1):
+                overflow = base.host_memory_preflight([remaining_host + 1])
+                self.assertEqual(overflow.allocation_bytes, remaining_host + 1)
+                self.assertEqual(overflow.available_bytes, remaining_host)
+                self.assertGreater(overflow.allocation_bytes, overflow.available_bytes)
+
+    def test_scope_subset_ranks_clamping_override_and_nesting(self):
+        gib = 1024**3
+        with (
+            unittest.mock.patch.object(base, "ranks_per_host", return_value=8),
+            base.host_memory_budget_scope(10 * gib),
+        ):
+            # k=4 of 8 local ranks (e.g. PP2 TP4): 2x per-rank share, ceil(4/8) debit.
+            with base.host_memory_allocating_ranks_scope(4):
+                pf = base.host_memory_preflight([15 * gib])
+                self.assertEqual(pf.available_bytes, 20 * gib)
+                # Explicit kwarg overrides enclosing scope (16 clamps to local_ranks=8).
+                kw_pf = base.host_memory_preflight(
+                    [1 * gib], book=False, num_allocating_ranks=16
+                )
+                # After debiting ceil(15 * 4 / 8) = 7.5 GiB -> 2.5 GiB left per rank.
+                self.assertEqual(
+                    kw_pf.available_bytes, 10 * gib - (15 * gib * 4 + 7) // 8
+                )
+                # Inner scope nests and restores cleanly even on exception.
+                try:
+                    with base.host_memory_allocating_ranks_scope(1):
+                        inner_pf = base.host_memory_preflight([], book=False)
+                        self.assertEqual(
+                            inner_pf.available_bytes,
+                            8 * (10 * gib - (15 * gib * 4 + 7) // 8),
+                        )
+                        raise RuntimeError("boom")
+                except RuntimeError:
+                    pass
+                restored_pf = base.host_memory_preflight([], book=False)
+                self.assertEqual(
+                    restored_pf.available_bytes,
+                    (8 * (10 * gib - (15 * gib * 4 + 7) // 8)) // 4,
+                )
+
+            # Exiting outer scope restores default 8-rank share.
+            outer_pf = base.host_memory_preflight([], book=False)
+            self.assertEqual(
+                outer_pf.available_bytes, 10 * gib - (15 * gib * 4 + 7) // 8
+            )
+
+    def test_unscoped_and_hugetlb_subset_ranks(self):
+        gib = 1024**3
+        reserve = base.HICACHE_HOST_MEMORY_RESERVE_BYTES
+        allocator = unittest.mock.Mock(
+            free_hugetlb_bytes=unittest.mock.Mock(return_value=16 * gib),
+            supports_hugetlb=unittest.mock.Mock(return_value=True),
+        )
+        with (
+            unittest.mock.patch.object(base, "ranks_per_host", return_value=8),
+            unittest.mock.patch.object(
+                base, "available_host_memory_bytes", return_value=reserve + 80 * gib
+            ),
+            envs.SGLANG_HUGEPAGE_MODE.override("prefer"),
+            envs.SGLANG_HUGEPAGE_SIZE.override("1GB"),
+        ):
+            # Default 8-rank split.
+            self.assertEqual(
+                base.host_memory_budget_plain_hugetlb(allocator, "cuda"),
+                (10 * gib, 2 * gib),
+            )
+            # Single-rank split divides host total by 1, not 8.
+            self.assertEqual(
+                base.host_memory_budget_plain_hugetlb(
+                    allocator, "cuda", num_allocating_ranks=1
+                ),
+                (80 * gib, 16 * gib),
+            )
+            pf_unscoped = base.host_memory_preflight(
+                [12 * gib], allocator, "cuda", num_allocating_ranks=1
+            )
+            self.assertEqual(pf_unscoped.allocation_bytes, 12 * gib)
+            self.assertEqual(pf_unscoped.available_bytes, 80 * gib)
+
+            # Inside a scope with prefer-mode hugetlb: k=1 gets 8x the pool share.
+            with (
+                base.host_memory_budget_scope((10 * gib, 2 * gib)),
+                base.host_memory_allocating_ranks_scope(1),
+            ):
+                # 12 GiB fits inside 8 * 2 GiB = 16 GiB hugetlb pool; debits ceil(12/8)=2 GiB.
+                pf_huge = base.host_memory_preflight([12 * gib], allocator, "cuda")
+                self.assertEqual(pf_huge.allocation_bytes, 12 * gib)
+                self.assertEqual(pf_huge.available_bytes, 80 * gib)
+            # Verify the hugetlb bucket was debited by ceil(12 GiB / 8) = 1.5 GiB.
+            with (
+                base.host_memory_budget_scope((10 * gib, 2 * gib)),
+                envs.SGLANG_HUGEPAGE_MODE.override("required"),
+            ):
+                with base.host_memory_allocating_ranks_scope(1):
+                    pf_req = base.host_memory_preflight([12 * gib], allocator, "cuda")
+                    self.assertEqual(pf_req.allocation_bytes, 12 * gib)
+                    self.assertEqual(pf_req.available_bytes, 16 * gib)
+                # Remaining per-rank hugetlb is 2 GiB - 1.5 GiB = 0.5 GiB -> 0 whole 1 GiB pages.
+                rem_req = base.host_memory_preflight([], allocator, "cuda", book=False)
+                self.assertEqual(rem_req.available_bytes, 0)
+
+    def test_invalid_allocating_ranks_rejected(self):
+        for bad in (0, -1, True, False, 1.5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    with base.host_memory_allocating_ranks_scope(bad):
+                        pass
+                with self.assertRaises(ValueError):
+                    base.host_memory_preflight([], num_allocating_ranks=bad)
+
+    def test_pp_stage_ranks_per_host_topologies(self):
+        cases = (
+            ("pp1_tp8_single_host", 8, 1, 1, 8),
+            ("pp8_tp1_single_host", 8, 8, 1, 1),
+            ("pp2_tp4_single_host", 8, 2, 1, 4),
+            ("pp4_tp4_two_hosts", 16, 4, 2, 4),
+            ("pp8_tp8_eight_hosts", 64, 8, 8, 8),
+            ("pp2_tp16_four_hosts", 32, 2, 4, 8),
+        )
+        for name, world, pp_size, nnodes, expected in cases:
+            with (
+                self.subTest(case=name),
+                unittest.mock.patch.object(
+                    torch.distributed, "is_available", return_value=True
+                ),
+                unittest.mock.patch.object(
+                    torch.distributed, "is_initialized", return_value=True
+                ),
+                unittest.mock.patch.object(
+                    base,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        launch_world_size=world,
+                        nnodes=nnodes,
+                        pp_size=pp_size,
+                    ),
+                ),
+            ):
+                self.assertEqual(base.pp_stage_ranks_per_host(), expected)
+
+        with unittest.mock.patch.object(
+            torch.distributed, "is_initialized", return_value=False
+        ):
+            self.assertEqual(base.pp_stage_ranks_per_host(), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
